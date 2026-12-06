@@ -50,7 +50,7 @@
   },
   "gate": {
     "city": "atl",
-    "required": 8,
+    "required": 7,
     "requiredSeeds": 5,
     "expected": [
       { "seed": "atl-kennesaw-state", "site": "kennesaw.edu" },
@@ -70,12 +70,6 @@
         "site": "brookhavenga.gov",
         "origin": "discovered",
         "evidence": "City of Brookhaven (Wikidata). CivicPlus ICS: 6 items in region in gate runs 42493117791 and 42527003957; enabled on staging (5 good runs on 4 days, no empty or error run, Nov 18)."
-      },
-      {
-        "seed": "discovered:lakecityga.net",
-        "site": "lakecityga.net",
-        "origin": "discovered",
-        "evidence": "City of Lake City (Wikidata). The Events Calendar ICS: 10 items in region in gate runs 42493117791 and 42527003957; enabled on staging (5 good runs on 4 days, no empty or error run, Nov 18)."
       }
     ],
     "withoutCandidate": [

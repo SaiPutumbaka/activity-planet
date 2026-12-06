@@ -503,6 +503,7 @@ const OPS_ALERTS: Record<string, string> = {
   cron_failures: "Scheduled jobs failed in the last day.",
   no_upcoming_events: "There are no upcoming plans in the feed.",
   site_down: "The site or the app did not answer the uptime check.",
+  geo_search_cap: "Address search used up today's lookups. Members type addresses until tomorrow.",
 };
 
 /** "2 reports overdue. 1 takedowns due within 4 hours" (zero counts left out). */

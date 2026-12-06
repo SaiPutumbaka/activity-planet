@@ -27,8 +27,8 @@ import {
   parseDiscoveryConfig,
 } from "../src/discovery/config.ts";
 import {
-  adoptableGate,
   foundCalendar,
+  gateRecordFromReport,
   gateReport,
   maxPerHost,
   probeAll,
@@ -104,7 +104,7 @@ describe("discovery config", () => {
     // Discovered sources are not city-file seeds (an enabled seed would be expected as a seed).
     const seedSites = new Set(atl.seeds.map((s) => siteOf(hostOf(s.url))));
     const discovered = cfg.gate.expected.filter((e) => e.origin === "discovered");
-    expect(discovered).toHaveLength(3);
+    expect(discovered).toHaveLength(2);
     for (const e of discovered) {
       expect(seedSites.has(e.site), e.site).toBe(false);
       expect(e.seed).toBe(`discovered:${e.site}`);
@@ -115,9 +115,10 @@ describe("discovery config", () => {
       "contradance.org",
       "parkpride.org",
     ]);
-    expect(cfg.gate.expected).toHaveLength(9);
-    // One miss in all, and the discovered three cannot carry a pass: 5 of the 6 seeds (Nov 19).
-    expect(cfg.gate.required).toBe(8);
+    expect(cfg.gate.expected).toHaveLength(8);
+    // One miss in all, and the two discovered sources cannot carry a pass: 5 of the 6 seeds.
+    // (lakecityga.net left the list on Dec 6: it answers GitHub's runners with a bot check.)
+    expect(cfg.gate.required).toBe(7);
     expect(cfg.gate.requiredSeeds).toBe(5);
     expect(cfg.caps.requestsPerHostPerProbe).toBe(8);
   });
@@ -127,14 +128,14 @@ describe("discovery config", () => {
       gate: { expected: Record<string, unknown>[] };
     };
     const bad1 = structuredClone(base);
-    delete bad1.gate.expected[8]!.evidence;
+    delete bad1.gate.expected[7]!.evidence;
     expect(() => parseDiscoveryConfig(JSON.stringify(bad1))).toThrow(/evidence/);
     const bad2 = structuredClone(base);
-    bad2.gate.expected[8]!.seed = "discovered:other.org";
+    bad2.gate.expected[7]!.seed = "discovered:other.org";
     expect(() => parseDiscoveryConfig(JSON.stringify(bad2))).toThrow(/discovered/);
     const bad3 = structuredClone(base);
-    bad3.gate.expected[7]!.site = bad3.gate.expected[8]!.site;
-    bad3.gate.expected[7]!.seed = `discovered:${String(bad3.gate.expected[8]!.site)}`;
+    bad3.gate.expected[6]!.site = bad3.gate.expected[7]!.site;
+    bad3.gate.expected[6]!.seed = `discovered:${String(bad3.gate.expected[7]!.site)}`;
     expect(() => parseDiscoveryConfig(JSON.stringify(bad3))).toThrow(/distinct/);
   });
 
@@ -156,7 +157,7 @@ describe("discovery config", () => {
     ) as Record<string, Record<string, unknown>>;
     const bad = { ...base, caps: { ...base.caps, requestsPerHostPerProbe: 12 } };
     expect(() => parseDiscoveryConfig(JSON.stringify(bad))).toThrow(/2\.\.8/);
-    const req = { ...base, gate: { ...base.gate, required: 10 } };
+    const req = { ...base, gate: { ...base.gate, required: 9 } };
     expect(() => parseDiscoveryConfig(JSON.stringify(req))).toThrow(/required/);
     const noSeeds = structuredClone(base) as { gate: Record<string, unknown> };
     delete noSeeds.gate.requiredSeeds;
@@ -164,7 +165,7 @@ describe("discovery config", () => {
     const tooMany = { ...base, gate: { ...base.gate, requiredSeeds: 7 } };
     expect(() => parseDiscoveryConfig(JSON.stringify(tooMany))).toThrow(/requiredSeeds/);
     // The database decides passed from found >= required alone, so required must imply the floor.
-    const loose = { ...base, gate: { ...base.gate, required: 7 } };
+    const loose = { ...base, gate: { ...base.gate, required: 6 } };
     expect(() => parseDiscoveryConfig(JSON.stringify(loose))).toThrow(/plus the discovered/);
   });
 });
@@ -742,32 +743,66 @@ describe("gate report", () => {
     expect(gateReport([], [], expected, 3).passed).toBe(false);
   });
 
-  it("copies only a passing staging run of this workflow that meets this code's bar", () => {
-    const gate = { city: "atl", required: 8, expected: new Array(9).fill(0) };
-    const last = {
-      run_id: "gh-44373594652-1-gate",
-      region: "atl",
-      expected: 9,
-      required: 8,
-      found: 9,
-      passed: true,
+  it("records on the target only this job's own passing report at this code's bar", () => {
+    const hash = "ab".repeat(16);
+    const gate = {
+      city: "atl",
+      required: 3,
+      requiredSeeds: 2,
+      expected: [{ site: "a.org" }, { site: "b.org" }, { site: "c.org" }, { site: "d.org" }],
     };
-    const ok = adoptableGate({ open: true, last }, "ab".repeat(16), gate);
-    expect(ok).toMatchObject({ run_id: last.run_id, found: 9, required: 8, expected: 9 });
-    expect(adoptableGate({ open: false, last }, "x", gate)).toBe("not open");
-    expect(adoptableGate({ open: true, last: { ...last, run_id: "manual-1" } }, "x", gate)).toBe(
-      "not a workflow run id",
+    const row = (site: string, found: boolean, discovered = false) => ({
+      seed: site,
+      site,
+      discovered,
+      found,
+    });
+    const report = {
+      expected: 4,
+      required: 3,
+      requiredSeeds: 2,
+      foundSeeds: 2,
+      found: 3,
+      passed: true,
+      rows: [row("a.org", true), row("b.org", true), row("c.org", true, true), row("d.org", false)],
+    };
+    const file = {
+      probe_hash: hash,
+      report,
+      counts: { probed: 150, seconds: 61, ratio: 0.5, "x-y": 1 },
+    };
+    const rec = gateRecordFromReport(file, hash, gate);
+    expect(rec).toEqual({
+      probe_hash: hash,
+      region: "atl",
+      expected: 4,
+      required: 3,
+      found: 3,
+      found_sites: ["a.org", "b.org", "c.org"],
+      // Whole numbers under plain keys only (what the route accepts), plus the marker.
+      counts: { probed: 150, seconds: 61, gate_on_staging: 1 },
+    });
+    const bad = (over: Record<string, unknown>, f: Record<string, unknown> = {}) =>
+      gateRecordFromReport({ ...file, ...f, report: { ...report, ...over } }, hash, gate);
+    expect(gateRecordFromReport(file, "cd".repeat(16), gate)).toBe("other probe hash");
+    expect(gateRecordFromReport(null, hash, gate)).toBe("other probe hash");
+    expect(bad({ passed: false })).toBe("the run did not pass");
+    expect(bad({ expected: 9 })).toBe("other expected count");
+    // A report made at an easier bar (an older checkout) is not this code's pass.
+    expect(bad({ required: 2 })).toBe("other required count");
+    expect(bad({ requiredSeeds: 0 })).toBe("other seed floor");
+    expect(bad({ found: 4 })).toBe("bad found count");
+    expect(bad({ rows: [...report.rows.slice(0, 3), row("evil.org", true)], found: 4 })).toBe(
+      "a found site is not on the expected list",
     );
-    expect(adoptableGate({ open: true, last: { ...last, required: 6 } }, "x", gate)).toBe(
-      "lower required",
-    );
-    expect(adoptableGate({ open: true, last: { ...last, region: "nyc" } }, "x", gate)).toBe(
-      "other region",
-    );
-    expect(adoptableGate({ open: true, last: { ...last, passed: false } }, "x", gate)).toBe(
-      "best run did not pass",
-    );
-    expect(adoptableGate({ open: true, last: { ...last, found: 7 } }, "x", gate)).toBe("bad found");
+    // Three found, but only one of them a hand-written seed.
+    expect(
+      bad({
+        rows: [row("a.org", true), row("b.org", true, true), row("c.org", true, true)],
+        foundSeeds: 1,
+      }),
+    ).toBe("seed floor not met");
+    expect(bad({ foundSeeds: 3 })).toBe("seed floor not met");
   });
 
   it("needs requiredSeeds hand-written seeds: discovered sources cannot carry a pass alone", () => {

@@ -73,14 +73,27 @@ export function imageLoadable(m: Pick<ChatMessage, "kind" | "image" | "mine">): 
 /** The states in which the sender's photo is still being checked. */
 const CHECKING = new Set(["pending", "classifying", "queued"]);
 
-/** How often an open conversation re-reads the sender's photos that are still being checked. */
+/** How soon an open conversation re-reads the sender's photos that are still being checked. */
 export const CHECKING_REFRESH_MS = 10_000;
 
 /**
- * The seqs of the viewer's own photos still being checked, oldest first (at most `max`). The
- * open conversation re-reads these rows on a timer, so the "being checked" label clears even
- * when the msg_update signal was missed or the channel is down (the poll fallback only reads
- * newer messages).
+ * The wait before re-read number `tick` (0 is the first). The automatic check answers within
+ * seconds, so the first two minutes re-read every CHECKING_REFRESH_MS. A photo still waiting
+ * then is waiting for a moderator (past the sender's or the day's check limit), which can take
+ * hours: once a minute for ten minutes, then every five minutes.
+ */
+export function checkingRefreshDelay(tick: number): number {
+  if (tick < 12) return CHECKING_REFRESH_MS;
+  if (tick < 22) return 60_000;
+  return 5 * 60_000;
+}
+
+/**
+ * The seqs of the viewer's own photos still being checked: the newest `max` of them, oldest
+ * first. The open conversation re-reads these rows on a timer, so the "being checked" label
+ * clears even when the msg_update signal was missed or the channel is down (the poll fallback
+ * only reads newer messages). The newest are kept so a photo just sent is always in the set
+ * (and changes it), even while older photos still wait for a moderator.
  */
 export function checkingImageSeqs(
   messages: readonly Pick<ChatMessage, "kind" | "image" | "mine" | "seq">[],
@@ -90,5 +103,5 @@ export function checkingImageSeqs(
     .filter((m) => m.mine && m.kind === "image" && CHECKING.has(m.image?.state ?? ""))
     .map((m) => m.seq)
     .sort((a, b) => a - b)
-    .slice(0, Math.max(0, max));
+    .slice(max > 0 ? -max : 0, max > 0 ? undefined : 0);
 }

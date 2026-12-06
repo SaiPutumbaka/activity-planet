@@ -53,3 +53,23 @@ export function MapAttribution({
     </p>
   );
 }
+
+/**
+ * "Powered by Geoapify" under address and city suggestions that came from Geoapify's autocomplete
+ * (through the geo-search Edge Function). Its free plan asks for this credit wherever its results
+ * are shown, so the pickers show it while such suggestions are on screen.
+ */
+export function GeoapifyCredit({ className }: { className?: string }) {
+  return (
+    <p className={cn("text-[11px] leading-[14px] text-text-2", className)}>
+      <a
+        href="https://www.geoapify.com/"
+        target="_blank"
+        rel="noopener noreferrer"
+        className="underline decoration-text-3/50 underline-offset-2 hover:text-text"
+      >
+        Powered by Geoapify
+      </a>
+    </p>
+  );
+}

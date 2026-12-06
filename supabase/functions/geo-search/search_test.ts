@@ -138,14 +138,23 @@ Deno.test(
       take: () => Promise.resolve({ allowed: true, cached: [{ place_id: "c" }] }),
     });
     const a = await handle("good", { kind: "city", text: "Lisbon" }, cached);
-    assertEquals(a.body, { enabled: true, results: [{ place_id: "c" }], cached: true });
+    // No "cached" flag: the answer must not say whether someone searched this before.
+    assertEquals(a.body, { enabled: true, results: [{ place_id: "c" }] });
     assertEquals(cached.fetched.length, 0);
 
+    // An address answer is fetched and trimmed but never stored (typed addresses stay private).
     const miss = deps();
     const b = await handle("good", { kind: "address", text: "25 park pl" }, miss);
     assertEquals(b.status, 200);
     assertEquals(miss.fetched.length, 1);
-    assertEquals(miss.stored.length, 1);
+    assertEquals(miss.stored.length, 0);
+    assertEquals("cached" in b.body, false);
+    // A city answer is stored.
+    const city = deps();
+    const c = await handle("good", { kind: "city", text: "Lisbon" }, city);
+    assertEquals(c.status, 200);
+    assertEquals(city.fetched.length, 1);
+    assertEquals(city.stored.length, 1);
     const results = b.body.results as Record<string, unknown>[];
     assertEquals(results.length, 1);
     assertEquals(Object.keys(results[0]).sort(), [

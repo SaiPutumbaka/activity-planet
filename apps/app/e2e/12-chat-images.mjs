@@ -118,6 +118,8 @@ const caption = `Photo check ${stamp}`;
 const newBubble = (page) => history(page).getByRole("listitem").filter({ hasText: caption });
 const isPending = async (page) =>
   (await newBubble(page).getByText("Photo is being checked").count()) > 0;
+// Whether A's own copy ever showed the checking label for the new photo.
+let sawLabel = false;
 
 await r.step("A sends a plain landscape photo; A sees it as being checked", async () => {
   // B's copy of the conversation is open first, so B's look right after the send is quick.
@@ -137,25 +139,37 @@ await r.step("A sends a plain landscape photo; A sees it as being checked", asyn
     .then(() => true)
     .catch(() => false);
   await shot(pa, "chatimg-02-sender-pending");
+  sawLabel = pending;
   if (!pending)
     console.log("NOTE chat-images / pending: the verdict came before the label was seen");
 });
 
 await r.step("B does not see it while it is being checked", async () => {
-  // B looks first (after its history has rendered), then A's copy is read again: when A's copy
-  // is still labelled after B's look, B's look happened before the verdict, so B must not have
-  // had the photo; that is the one failure. When the verdict came first (the classifier can
-  // answer within seconds) nothing is proven either way and the run says so in a NOTE.
+  // B looks first (after its history has rendered), then A's state is read fresh from the
+  // server: when it is still labelled after B's look, B's look happened before the verdict, so
+  // B must not have had the photo. When the verdict came first (the classifier can answer
+  // within seconds) the hide rule is not proven by this run and the run says so in a NOTE; the
+  // rule itself is enforced and tested in the database (supabase/tests, get_messages and the
+  // storage policy).
   await pb.reload();
   await composer(pb).waitFor({ timeout: 20000 });
   await history(pb).getByRole("listitem").first().waitFor({ timeout: 20000 });
   const early = await newBubble(pb).count();
-  await pa.reload();
-  await composer(pa).waitFor({ timeout: 20000 });
-  await newBubble(pa).first().waitFor({ timeout: 20000 });
-  const stillPending = await isPending(pa);
+  // The fresh read happens in a second tab of A, so A's first tab is never reloaded and the next
+  // step really tests that an open copy clears by itself.
+  const pa2 = await A.context.newPage();
+  await pa2.goto(`${env.base}${convPath}`);
+  await composer(pa2).waitFor({ timeout: 20000 });
+  await newBubble(pa2).first().waitFor({ timeout: 20000 });
+  const stillPending = await isPending(pa2);
+  await pa2.close();
   if (stillPending && early > 0)
     throw new Error("B saw the new photo while A's copy was still being checked");
+  // Never labelled for A and already with B at B's first look: the check did not run at all.
+  if (!sawLabel && early > 0)
+    throw new Error(
+      "B had the new photo at its first look and A's copy never showed the checking label: the photo check looks bypassed",
+    );
   if (!stillPending)
     console.log(
       "NOTE chat-images / hidden while checked: the verdict came before B's first look, not proven this run",
@@ -173,8 +187,16 @@ await r.step("A's open copy clears by itself once it passes (no reload)", async 
     .waitFor({ state: "detached", timeout: VERDICT_MS })
     .then(() => true)
     .catch(() => false);
+  // A photo also stays labelled, by design, while it waits for a moderator: past 5 checked
+  // photos per sender in 24 hours, or once the project's daily check budget is spent (migration
+  // 78; staging allows 20 operations a day, about 5 photos). The flow cannot tell that from a
+  // broken check, so the failure says so.
   if (!cleared)
-    throw new Error(`A's open copy is still labelled after ${VERDICT_MS / 1000}s without a reload`);
+    throw new Error(
+      `A's open copy is still labelled after ${VERDICT_MS / 1000}s without a reload. ` +
+        "If account A sent 5 photos in the last 24 hours, or today's photo-check budget is spent, " +
+        "the photo is waiting for a moderator by design: run this flow again tomorrow",
+    );
   await newBubble(pa).getByRole("img", { name: "Photo" }).waitFor({ timeout: 20000 });
   await shot(pa, "chatimg-04-sender-visible");
 });

@@ -3,8 +3,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const invoke = vi.fn();
 vi.mock("../supabase", () => ({ supabase: { functions: { invoke } } }));
 
-const { geoSearch, geoSearchAvailable, parseGeoSearchAnswer, resetGeoSearchAvailability } =
-  await import("../geo-search");
+const {
+  GEO_SEARCH_CAPPED,
+  GEO_SEARCH_FAILED,
+  geoSearch,
+  geoSearchAvailable,
+  parseGeoSearchAnswer,
+  resetGeoSearchAvailability,
+} = await import("../geo-search");
 const { geoapifyAutocomplete } = await import("../venues");
 const { geoapifyCitySearch } = await import("../location");
 
@@ -67,9 +73,26 @@ describe("geo-search", () => {
     expect(invoke).toHaveBeenCalledTimes(1);
   });
 
-  it("turns a cap into a readable error", async () => {
+  it("turns a cap into a readable error and stops asking for ten minutes", async () => {
     invoke.mockResolvedValue({ data: null, error: { context: { status: 429 } } });
-    await expect(geoSearch("city", "Lisbon")).rejects.toThrow("Too many searches");
+    await expect(geoSearch("city", "Lisbon")).rejects.toThrow(GEO_SEARCH_CAPPED);
     expect(geoSearchAvailable()).toBe(true);
+    // The next search is refused here, without another request.
+    await expect(geoSearch("address", "25 park place")).rejects.toThrow(GEO_SEARCH_CAPPED);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    // Ten minutes later the tab asks again.
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 11 * 60_000);
+    invoke.mockResolvedValue({ data: { enabled: true, results: [] }, error: null });
+    expect(await geoSearch("city", "Lisbon")).toEqual({ enabled: true, results: [] });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    clock.mockRestore();
+  });
+
+  it("says so when the lookup fails for another reason, and keeps asking", async () => {
+    invoke.mockResolvedValue({ data: null, error: { context: { status: 502 } } });
+    await expect(geoSearch("address", "25 park place")).rejects.toThrow(GEO_SEARCH_FAILED);
+    await expect(geoSearch("address", "25 park place")).rejects.toThrow(GEO_SEARCH_FAILED);
+    expect(invoke).toHaveBeenCalledTimes(2);
   });
 });

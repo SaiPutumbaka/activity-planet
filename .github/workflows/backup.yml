@@ -239,6 +239,20 @@ jobs:
           # age output always starts with this header; anything else is not encrypted.
           head -c 21 "$out" | grep -q '^age-encryption.org/v1' || { rm -f "$out"; echo "::error::the output is not an age file"; exit 1; }
           echo "Encrypted: $(du -h "$out" | cut -f1)"
+          # The checksum of the encrypted file, in this run's own log and summary. The staging
+          # bucket can be written by any branch workflow, and anyone can encrypt to a public
+          # key, so SHA256SUMS in the bucket proves only that a download is complete. This line,
+          # in a run from main, is what a restore compares against (docs/ops/backup-restore.md).
+          # A checksum of ciphertext says nothing about the content.
+          sum=$(sha256sum "$out" | cut -d' ' -f1)
+          echo "Encrypted archive sha256: $sum ($stamp)"
+          {
+            echo "### Backup $stamp"
+            echo ""
+            echo "Encrypted archive sha256: \`$sum\`"
+            echo ""
+            echo "Before restoring, compare this value with \`sha256sum\` of the joined file (docs/ops/backup-restore.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
           { echo "stamp=$stamp"; echo "out=$out"; } >> "$GITHUB_OUTPUT"
 
       - name: Upload to the staging bucket

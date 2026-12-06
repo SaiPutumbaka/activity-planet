@@ -5,7 +5,9 @@ import {
   CHAT_IMAGE_MAX_SIDE,
   canAttachImages,
   chatImagePath,
+  CHECKING_REFRESH_MS,
   checkingImageSeqs,
+  checkingRefreshDelay,
   fitWithin,
   imageLabel,
   imageLoadable,
@@ -119,8 +121,29 @@ describe("checkingImageSeqs", () => {
   });
   it("is empty once every photo has a verdict, and capped", () => {
     expect(checkingImageSeqs([m(1, "visible"), m(2, "removed")])).toEqual([]);
-    expect(checkingImageSeqs([m(1, "pending"), m(2, "pending"), m(3, "pending")], 2)).toEqual([
-      1, 2,
-    ]);
+    // The newest are kept, so a photo just sent is in the set while older ones still wait.
+    expect(checkingImageSeqs([m(1, "queued"), m(2, "queued"), m(3, "pending")], 2)).toEqual([2, 3]);
+    const waiting = [10, 11, 12, 13, 14].map((s) => m(s, "queued"));
+    expect(checkingImageSeqs([...waiting, m(60, "pending")])).toEqual([11, 12, 13, 14, 60]);
+    expect(checkingImageSeqs([m(1, "pending")], 0)).toEqual([]);
+  });
+});
+
+describe("checkingRefreshDelay", () => {
+  it("re-reads every ten seconds for two minutes, then slows down for photos awaiting a moderator", () => {
+    expect(checkingRefreshDelay(0)).toBe(CHECKING_REFRESH_MS);
+    expect(checkingRefreshDelay(11)).toBe(CHECKING_REFRESH_MS);
+    expect(checkingRefreshDelay(12)).toBe(60_000);
+    expect(checkingRefreshDelay(21)).toBe(60_000);
+    expect(checkingRefreshDelay(22)).toBe(300_000);
+    expect(checkingRefreshDelay(5000)).toBe(300_000);
+    // The first hour: 12 quick reads, 10 a minute apart, then 9 or 10 five minutes apart.
+    let t = 0;
+    let reads = 0;
+    for (let i = 0; t + checkingRefreshDelay(i) <= 3_600_000; i += 1) {
+      t += checkingRefreshDelay(i);
+      reads += 1;
+    }
+    expect(reads).toBeLessThanOrEqual(32);
   });
 });

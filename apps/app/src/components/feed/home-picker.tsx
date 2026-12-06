@@ -9,6 +9,7 @@ import {
   starterCityLabel,
 } from "@ap/core/places";
 
+import { GeoapifyCredit } from "@/components/map/attribution";
 import { Button } from "@/components/ui/button";
 import { inputClassName } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
@@ -179,17 +180,21 @@ export function HomePicker({
 
       {query.trim() ? (
         results.length > 0 ? (
-          <div role="radiogroup" aria-label="Places" className="flex flex-col gap-2">
-            {results.map((c) => (
-              <PlaceRow
-                key={c.key}
-                label={c.label ?? ""}
-                checked={c.key === selectedKey}
-                disabled={busy}
-                onSelect={() => onPick(c)}
-              />
-            ))}
-          </div>
+          <>
+            <div role="radiogroup" aria-label="Places" className="flex flex-col gap-2">
+              {results.map((c) => (
+                <PlaceRow
+                  key={c.key}
+                  label={c.label ?? ""}
+                  checked={c.key === selectedKey}
+                  disabled={busy}
+                  onSelect={() => onPick(c)}
+                />
+              ))}
+            </div>
+            {/* Rows keyed geo: came from Geoapify's autocomplete; its free plan asks for the credit. */}
+            {results.some((c) => c.key.startsWith("geo:")) ? <GeoapifyCredit /> : null}
+          </>
         ) : searching ? null : (
           <p className="text-[14px] text-text-2">
             {remote.isSuccess && remote.data.enabled

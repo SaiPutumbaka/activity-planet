@@ -406,6 +406,11 @@ describe("moderator alerts (migration 77)", () => {
       payload: parsePayload({ alert: "site_down", count: 2 }),
     });
     expect(notificationCopy(down, NOW).body).toContain("uptime check");
+    const cap = item("ops_alert", {
+      event_id: null,
+      payload: parsePayload({ alert: "geo_search_cap", count: 1100 }),
+    });
+    expect(notificationCopy(cap, NOW).body).toContain("Address search");
     const col = item("collector_alert", {
       event_id: null,
       payload: parsePayload({ alert: "sources_stale" }),

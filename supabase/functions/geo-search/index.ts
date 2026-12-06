@@ -7,11 +7,12 @@
 //   2. geo_search_take (service role) counts the search: per member and UTC day
 //      (meta.geo_search_user_daily_cap) and, on a cache miss, one Geoapify credit of the day for
 //      the project (meta.geo_search_daily_cap). A cached answer (30 days) needs no credit.
+//      Only city answers are cached; an address search always asks Geoapify.
 //   3. On a miss it asks Geoapify with GEOAPIFY_SERVER_KEY, keeps only the fields the app reads,
 //      caches the answer (geo_search_store) and returns it.
 //
 // Responses
-//   200 { enabled: true, results, cached? }   results: Geoapify fields the app reads (search.ts)
+//   200 { enabled: true, results }            results: Geoapify fields the app reads (search.ts)
 //   200 { enabled: false, results: [] }       no GEOAPIFY_SERVER_KEY on this project: the app
 //                                             uses its starter city list and typed addresses
 //   400 { error: invalid_body | invalid_kind | invalid_text | invalid_bias }

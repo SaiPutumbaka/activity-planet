@@ -86,3 +86,4 @@ launch_audit_ops.sql
 launch_audit_safety.sql
 launch_audit_followups.sql
 ops_geo_backups.sql
+geo_search_hardening.sql

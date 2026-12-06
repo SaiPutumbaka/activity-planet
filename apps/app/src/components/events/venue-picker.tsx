@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Lock, MapPin, Search } from "lucide-react";
 import { toast } from "sonner";
 
+import { GeoapifyCredit } from "@/components/map/attribution";
 import { Button } from "@/components/ui/button";
 import { Field, inputClassName } from "@/components/ui/field";
 import { SegmentedControl } from "@/components/ui/segmented";
@@ -331,27 +332,35 @@ function AddPlaceForm({
           autoComplete="street-address"
           disabled={busy}
           hint={
-            geoSearchAvailable()
-              ? "Start typing and pick a match to place it on the map."
-              : undefined
+            // A failed lookup says so (over today's limit, or not answering), so the missing
+            // list is explained; the typed address still saves.
+            !picked && suggestions.isError && suggestions.error instanceof Error
+              ? suggestions.error.message
+              : geoSearchAvailable()
+                ? "Start typing and pick a match to place it on the map."
+                : undefined
           }
         />
         {!picked && suggestions.data && suggestions.data.length > 0 ? (
-          <ul className="divide-y divide-border overflow-hidden rounded-input border border-border">
-            {suggestions.data.map((s) => (
-              <li key={s.place_id}>
-                <button
-                  type="button"
-                  onClick={() => applySuggestion(s)}
-                  disabled={busy}
-                  className="flex min-h-11 w-full items-center gap-3 px-4 py-2 text-left text-[14px] hover:bg-surface-2"
-                >
-                  <MapPin className="size-4 shrink-0 text-text-3" aria-hidden="true" />
-                  <span className="truncate">{s.label}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
+          <>
+            <ul className="divide-y divide-border overflow-hidden rounded-input border border-border">
+              {suggestions.data.map((s) => (
+                <li key={s.place_id}>
+                  <button
+                    type="button"
+                    onClick={() => applySuggestion(s)}
+                    disabled={busy}
+                    className="flex min-h-11 w-full items-center gap-3 px-4 py-2 text-left text-[14px] hover:bg-surface-2"
+                  >
+                    <MapPin className="size-4 shrink-0 text-text-3" aria-hidden="true" />
+                    <span className="truncate">{s.label}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+            {/* These matches come from Geoapify's autocomplete; its free plan asks for the credit. */}
+            <GeoapifyCredit />
+          </>
         ) : null}
       </div>
       <div className="grid grid-cols-2 gap-3">

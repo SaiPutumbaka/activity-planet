@@ -273,44 +273,61 @@ export function gateReport(
   };
 }
 
-/** A passing gate run on staging that production may copy (discover gate-source / gate-adopt). */
-export interface AdoptedGate {
-  run_id: string;
+/** What `discover gate-adopt` posts to the target's POST /collector/discovery/gate. */
+export interface GateRecord {
   probe_hash: string;
   region: string;
   expected: number;
   required: number;
   found: number;
+  found_sites: string[];
+  counts: Record<string, number>;
 }
 
-const GATE_RUN_ID = /^gh-[0-9]{1,20}-[0-9]{1,5}-gate$/;
-
 /**
- * Reads GET /collector/discovery/gate?hash= from staging and returns its best run when production
- * may copy it: open for this hash, a passing run of this workflow (run id gh-<run>-<attempt>-gate),
- * of the gate city, with this code's expected list and at least this code's required count.
+ * The gate record for the target project, from the report file `discover gate --out` wrote in
+ * this same job (the production nightly runs the gate against staging and records its own
+ * result on production; nothing stored on staging is trusted). The report must be a pass of
+ * this probe code at this code's bar: the same expected list length and required counts, the
+ * seed floor met, and found sites that are all on the expected list. Returns the reason
+ * otherwise.
  */
-export function adoptableGate(
-  body: unknown,
+export function gateRecordFromReport(
+  file: unknown,
   hash: string,
-  gate: { city: string; required: number; expected: unknown[] },
-): AdoptedGate | string {
-  const b = (body ?? {}) as { open?: unknown; last?: Record<string, unknown> | null };
-  if (b.open !== true) return "not open";
-  const l = b.last ?? {};
-  if (l.passed !== true) return "best run did not pass";
-  if (typeof l.run_id !== "string" || !GATE_RUN_ID.test(l.run_id)) return "not a workflow run id";
-  if (l.region !== gate.city) return "other region";
-  if (l.expected !== gate.expected.length) return "other expected count";
-  if (typeof l.required !== "number" || l.required < gate.required) return "lower required";
-  if (typeof l.found !== "number" || l.found < l.required || l.found > gate.expected.length)
-    return "bad found";
+  gate: { city: string; required: number; requiredSeeds?: number; expected: { site: string }[] },
+): GateRecord | string {
+  const f = (file ?? {}) as { probe_hash?: unknown; report?: unknown; counts?: unknown };
+  if (f.probe_hash !== hash) return "other probe hash";
+  const r = (f.report ?? {}) as Partial<GateReport>;
+  if (r.passed !== true) return "the run did not pass";
+  if (r.expected !== gate.expected.length) return "other expected count";
+  if (r.required !== gate.required) return "other required count";
+  const needSeeds = gate.requiredSeeds ?? 0;
+  if (r.requiredSeeds !== needSeeds) return "other seed floor";
+  const rows = Array.isArray(r.rows) ? r.rows : [];
+  const sites = new Set(gate.expected.map((e) => e.site));
+  const foundRows = rows.filter((x) => x && x.found === true);
+  if (foundRows.some((x) => typeof x.site !== "string" || !sites.has(x.site)))
+    return "a found site is not on the expected list";
+  const foundSites = [...new Set(foundRows.map((x) => x.site))];
+  const foundSeeds = foundRows.filter((x) => x.discovered !== true).length;
+  if (typeof r.found !== "number" || r.found !== foundSites.length || r.found < gate.required)
+    return "bad found count";
+  if (r.foundSeeds !== foundSeeds || foundSeeds < needSeeds) return "seed floor not met";
+  const counts: Record<string, number> = {};
+  for (const [k, v] of Object.entries((f.counts ?? {}) as Record<string, unknown>))
+    if (typeof v === "number" && Number.isInteger(v) && v >= 0 && /^[a-z0-9_]{1,40}$/.test(k))
+      counts[k] = v;
+  // Marks the row: this gate read staging's tiles and was recorded here by the same job.
+  counts.gate_on_staging = 1;
   return {
-    run_id: l.run_id,
     probe_hash: hash,
     region: gate.city,
     expected: gate.expected.length,
-    required: l.required,
-    found: l.found,
+    required: gate.required,
+    found: r.found,
+    found_sites: foundSites,
+    counts,
   };
 }

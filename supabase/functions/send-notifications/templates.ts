@@ -319,6 +319,8 @@ const OPS_ALERTS: Record<string, string> = {
   no_upcoming_events: "There are no upcoming plans in the feed. Check the collector.",
   site_down:
     "The site or the app did not answer the uptime check. Check Vercel and the keepalive run.",
+  geo_search_cap:
+    "Address search used up today's Geoapify lookups, so members type addresses by hand until midnight UTC. Check the health page for unusual use.",
 };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

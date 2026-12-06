@@ -9,7 +9,7 @@ import {
 } from "@tanstack/react-query";
 import {
   CHAT_POLL_MS,
-  CHECKING_REFRESH_MS,
+  checkingRefreshDelay,
   MESSAGES_PAGE,
   TYPING_SEND_MS,
   TYPING_TTL_MS,
@@ -260,10 +260,24 @@ export async function fetchNewer(
   if (shown.length > 0) {
     const lo = shown[0]!;
     const hi = shown[shown.length - 1]!;
+    // Bounded on both sides: get_messages hides some rows from the viewer (another member's
+    // photo that is still being checked, a blocked author), so a read with only an upper bound
+    // and a count would run past lo into history that is not loaded and merge it out of order.
+    const inSpan = (rows: ChatMessage[], from: number, to: number) =>
+      rows.filter((m) => m.seq >= from && m.seq <= to);
     if (hi - lo + 1 <= MESSAGES_PAGE)
-      tasks.push(chat.messages(conversationId, { before: hi + 1, limit: hi - lo + 1 }));
+      tasks.push(
+        chat
+          .messages(conversationId, { before: hi + 1, after: lo - 1, limit: hi - lo + 1 })
+          .then((rows) => inSpan(rows, lo, hi)),
+      );
     else
-      for (const s of shown) tasks.push(chat.messages(conversationId, { before: s + 1, limit: 1 }));
+      for (const s of shown)
+        tasks.push(
+          chat
+            .messages(conversationId, { before: s + 1, after: s - 1, limit: 1 })
+            .then((rows) => inSpan(rows, s, s)),
+        );
   }
   const results = (await Promise.all(tasks)).flat();
   // An updated row the reader may no longer see (a block, a ban) is dropped from the cache.
@@ -374,10 +388,13 @@ export function useConversationLive(
 }
 
 /**
- * Re-reads the viewer's own photos that are still being checked every CHECKING_REFRESH_MS while
- * the tab is visible, so their "Photo is being checked" label clears once image-guard's verdict
- * is stored even when the msg_update signal was missed (the poll fallback reads only newer
- * messages). Stops as soon as no photo of theirs is being checked.
+ * Re-reads the viewer's own photos that are still being checked while the tab is visible, so
+ * their "Photo is being checked" label clears once image-guard's verdict is stored even when the
+ * msg_update signal was missed (the poll fallback reads only newer messages). The automatic check
+ * answers within seconds, so the first reads come ten seconds apart; a photo that waits
+ * for a moderator can wait for hours, so the reads then slow down (checkingRefreshDelay) instead
+ * of asking every ten seconds all day. Starts over when the set of waiting photos changes, and
+ * stops as soon as no photo of theirs is being checked.
  */
 export function useRefreshCheckingImages(conversationId: string, messages: readonly ChatMessage[]) {
   const queryClient = useQueryClient();
@@ -385,12 +402,17 @@ export function useRefreshCheckingImages(conversationId: string, messages: reado
   useEffect(() => {
     if (!seqs) return;
     const list = seqs.split(",").map(Number);
-    const t = window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
-      // One call a tick: the newer-messages read once, and the pending photos in one range read.
-      void fetchNewer(queryClient, conversationId, list).catch(() => {});
-    }, CHECKING_REFRESH_MS);
-    return () => window.clearInterval(t);
+    let tick = 0;
+    let t = 0;
+    const run = () => {
+      // One call a tick: the newer-messages read once, and the waiting photos in one range read.
+      if (document.visibilityState === "visible")
+        void fetchNewer(queryClient, conversationId, list).catch(() => {});
+      tick += 1;
+      t = window.setTimeout(run, checkingRefreshDelay(tick));
+    };
+    t = window.setTimeout(run, checkingRefreshDelay(0));
+    return () => window.clearTimeout(t);
   }, [conversationId, queryClient, seqs]);
 }
 

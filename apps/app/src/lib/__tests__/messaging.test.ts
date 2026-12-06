@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import type { InfiniteData } from "@tanstack/react-query";
+import { QueryClient, type InfiniteData } from "@tanstack/react-query";
 import type { ChatMessage } from "@ap/core/messaging";
 
 vi.mock("../supabase", () => ({ supabase: { rpc: vi.fn() } }));
 
-const { contextLink, mergeIntoPages, messagesQuery } = await import("../messaging");
+const { chat, chatKeys, contextLink, fetchNewer, mergeIntoPages, messagesQuery } =
+  await import("../messaging");
 
 const msg = (seq: number, body = `m${seq}`): ChatMessage => ({
   id: `id${seq}`,
@@ -42,6 +43,77 @@ describe("mergeIntoPages", () => {
     const data = pages([msg(1)]);
     expect(mergeIntoPages(data, [])).toBe(data);
     expect(mergeIntoPages(undefined, [msg(1)])).toBeUndefined();
+  });
+});
+
+describe("fetchNewer", () => {
+  // get_messages as the viewer sees it: `hidden` rows are left out (another member's photo that
+  // is still being checked, a blocked author); newest first unless only `after` is given.
+  function fakeServer(total: number, hidden: ReadonlySet<number>, changed: ReadonlySet<number>) {
+    const calls: { before?: number | null; after?: number | null; limit?: number }[] = [];
+    const spy = vi.spyOn(chat, "messages").mockImplementation((_id, opts = {}) => {
+      calls.push(opts);
+      let rows = Array.from({ length: total }, (_, i) => i + 1).filter(
+        (seq) =>
+          !hidden.has(seq) &&
+          (opts.before == null || seq < opts.before) &&
+          (opts.after == null || seq > opts.after),
+      );
+      const asc = opts.after != null && opts.before == null;
+      rows = asc ? rows : rows.reverse();
+      return Promise.resolve(
+        rows
+          .slice(0, opts.limit ?? 50)
+          .map((seq) => msg(seq, changed.has(seq) ? "new" : `m${seq}`)),
+      );
+    });
+    return { calls, spy };
+  }
+  const loaded = (from: number, to: number, hidden: ReadonlySet<number>) =>
+    Array.from({ length: from - to + 1 }, (_, i) => from - i)
+      .filter((seq) => !hidden.has(seq))
+      .map((seq) => msg(seq));
+
+  it("re-reads several rows in one read bounded on both sides, never pulling in older history", async () => {
+    // 200 messages, 200 down to 98 loaded; 120 to 122 are hidden from this viewer.
+    const hidden = new Set([120, 121, 122]);
+    const { calls, spy } = fakeServer(200, hidden, new Set([99, 145]));
+    const qc = new QueryClient();
+    const key = chatKeys.messages("c1");
+    qc.setQueryData(key, pages(loaded(200, 151, hidden), loaded(150, 98, hidden)));
+    const before = qc
+      .getQueryData<InfiniteData<ChatMessage[]>>(key)!
+      .pages.flat()
+      .map((m) => m.seq);
+
+    await fetchNewer(qc, "c1", [145, 99]);
+
+    const after = qc.getQueryData<InfiniteData<ChatMessage[]>>(key)!.pages.flat();
+    // Same rows in the same order: nothing below 98 came in, nothing moved.
+    expect(after.map((m) => m.seq)).toEqual(before);
+    expect(after.find((m) => m.seq === 145)?.body).toBe("new");
+    expect(after.find((m) => m.seq === 99)?.body).toBe("new");
+    expect(calls).toContainEqual({ before: 146, after: 98, limit: 47 });
+    spy.mockRestore();
+  });
+
+  it("reads rows more than a page apart one by one, and drops a row the viewer can no longer see", async () => {
+    const hidden = new Set([40]);
+    const { calls, spy } = fakeServer(200, hidden, new Set([190]));
+    const qc = new QueryClient();
+    const key = chatKeys.messages("c2");
+    // 40 is still in the cache from before it was hidden.
+    qc.setQueryData(key, pages(loaded(200, 151, new Set()), [msg(40)]));
+
+    await fetchNewer(qc, "c2", [40, 190]);
+
+    const after = qc.getQueryData<InfiniteData<ChatMessage[]>>(key)!.pages.flat();
+    expect(after.some((m) => m.seq === 40)).toBe(false);
+    expect(after.some((m) => m.seq === 39)).toBe(false);
+    expect(after.find((m) => m.seq === 190)?.body).toBe("new");
+    expect(calls).toContainEqual({ before: 41, after: 39, limit: 1 });
+    expect(calls).toContainEqual({ before: 191, after: 189, limit: 1 });
+    spy.mockRestore();
   });
 });
 

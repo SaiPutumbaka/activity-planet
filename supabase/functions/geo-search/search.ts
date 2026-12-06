@@ -164,8 +164,10 @@ export async function handle(token: string | null, body: unknown, deps: Deps): P
       body: { error: "too_many_searches", limit: grant.limit === "global" ? "global" : "user" },
     };
   }
+  // The answer does not say whether it came from the cache: with a shared cache that flag would
+  // tell one member that someone else searched the same text.
   if (Array.isArray(grant.cached)) {
-    return { status: 200, body: { enabled: true, results: grant.cached, cached: true } };
+    return { status: 200, body: { enabled: true, results: grant.cached } };
   }
   let res: Response;
   try {
@@ -185,7 +187,10 @@ export async function handle(token: string | null, body: unknown, deps: Deps): P
   const results = pickResults(raw);
   // Only non-empty answers are cached: an empty one may be a passing upstream hiccup, and the
   // next member's search simply asks again (still counted against both daily limits).
-  if (results.length > 0) {
+  // Only city answers are cached: what a member types into an address field (a home address,
+  // often) must not be visible to other members through a shared cache, not even as a hit or a
+  // faster answer. Address searches always ask Geoapify, within both daily limits.
+  if (req.kind === "city" && results.length > 0) {
     try {
       await deps.store(key, results);
     } catch {

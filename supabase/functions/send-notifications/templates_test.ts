@@ -281,6 +281,12 @@ Deno.test("moderator alerts name the queue and open it", () => {
   assertStringIncludes(copyFor(ops).body ?? "", "no upcoming plans");
   const down = n({ kind: "ops_alert", event_id: null, payload: { alert: "site_down", count: 2 } });
   assertStringIncludes(copyFor(down).body ?? "", "uptime check");
+  const cap = n({
+    kind: "ops_alert",
+    event_id: null,
+    payload: { alert: "geo_search_cap", count: 1100 },
+  });
+  assertStringIncludes(copyFor(cap).body ?? "", "Address search");
   assertEquals(pathFor(ops), "/admin/health");
 });
 
