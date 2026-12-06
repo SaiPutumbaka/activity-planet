@@ -106,7 +106,10 @@ jobs:
           # (UTC), so a backup that cannot be restored is noticed without anyone remembering to
           # look. A failed check ends the run red but never stops that night's upload.
           verify=false
-          if [ "$INPUT_VERIFY" = true ] || [ "$(date -u +%d)" = 01 ]; then verify=true; fi
+          if [ "$INPUT_VERIFY" = true ]; then verify=true; fi
+          # Scheduled runs can start many hours late, so the 2nd counts too (at most one extra
+          # check a month).
+          case "$(date -u +%d)" in 01|02) verify=true ;; esac
           echo "verify=$verify" >> "$GITHUB_OUTPUT"
           RECIPIENT=$(printf '%s' "$RECIPIENT" | tr -d '[:space:]')
           if [ -z "$RECIPIENT" ]; then
@@ -207,6 +210,8 @@ jobs:
         id: verify
         if: steps.cfg.outputs.ready == 'true' && steps.cfg.outputs.verify == 'true'
         continue-on-error: true
+        # A hung local stack must not use up the job's time: the upload comes after this step.
+        timeout-minutes: 15
         run: |
           set -uo pipefail
           umask 077
@@ -299,13 +304,21 @@ jobs:
           # Housekeeping before the upload, so a full bucket frees itself: a stamp without
           # SHA256SUMS never finished (a failed upload) and goes; then the oldest beyond the
           # newest keep - 1 (this run adds one). Stamp folders sort by time.
+          # Cleanup is best effort: a stamp that cannot be listed or removed is left for the next
+          # run and never stops tonight's upload.
           kept=0
           for st in $(list_names "" | grep -E '^[0-9]{8}T[0-9]{4}Z$' | sort -r || true); do
-            mapfile -t names < <(list_names "$st/" | sed '/^$/d')
-            if ! printf '%s\n' "${names[@]}" | grep -qx 'SHA256SUMS'; then why=unfinished
+            listing=$(list_names "$st/") || { echo "::warning::could not list $st; left as it is"; continue; }
+            mapfile -t names < <(printf '%s\n' "$listing" | sed '/^$/d')
+            [ "${#names[@]}" -gt 0 ] || continue
+            # A plain loop, not grep -q on a pipe: under pipefail an early exit of grep could
+            # report a finished stamp as unfinished.
+            finished=false
+            for x in "${names[@]}"; do [ "$x" != SHA256SUMS ] || finished=true; done
+            if [ "$finished" != true ]; then why=unfinished
             elif [ "$kept" -ge $((keep - 1)) ]; then why=old
             else kept=$((kept + 1)); continue; fi
-            [ "${#names[@]}" -eq 0 ] || remove_paths "${names[@]/#/$st/}"
+            remove_paths "${names[@]/#/$st/}" || { echo "::warning::could not remove $st ($why); the next run tries again"; continue; }
             echo "removed $st ($why)"
           done
           parts="$RUNNER_TEMP/parts"; rm -rf "$parts"; mkdir -p "$parts"

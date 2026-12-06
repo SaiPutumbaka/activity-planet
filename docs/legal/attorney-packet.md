@@ -20,7 +20,7 @@ All are live with a "DRAFT: pending review by an attorney" banner. The version s
 | Page                 | Link                                     | Version                                                                      |
 | -------------------- | ---------------------------------------- | ---------------------------------------------------------------------------- |
 | Terms of Service     | https://activityplanet.app/terms         | `terms 2026-11.2`                                                            |
-| Privacy Policy       | https://activityplanet.app/privacy       | `privacy 2026-12`                                                            |
+| Privacy Policy       | https://activityplanet.app/privacy       | `privacy 2026-12.1`                                                          |
 | Community Guidelines | https://activityplanet.app/guidelines    | `guidelines 2026-11`                                                         |
 | Coach Terms          | https://activityplanet.app/coach-terms   | `coach-terms 2026-12`                                                        |
 | Refund Policy        | https://activityplanet.app/refund-policy | `refund-policy 2026-12`                                                      |

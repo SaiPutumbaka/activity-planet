@@ -40,8 +40,9 @@ name: Source discovery
 # other (see concurrency below), every mode first asks the database whether this probe code
 # already passed (discover status) and skips the gate when it did, and each project records at
 # most 2 gate runs in 24 hours (migration 50): discover gate --record, and the nightly's status
-# check, stop before fetching anything once they are spent (exit 4). In the worst day that is 2
-# recorded runs on staging plus 2 on production.
+# check, stop before fetching anything once they are spent (exit 4). A production night records
+# its gate run on production whether it passed or not, so in the worst day that is 2 recorded runs
+# on staging plus 2 on production. (A run that broke before its report is not recorded.)
 #   * PRODUCTION for the nightly schedule and for nightly, rescore and rescore-dry dispatches from
 #     main, by default (Sai's yes of Nov 18). The repository variable DISCOVERY_PRODUCTION set to
 #     "false" (or off, no, 0; any case, spaces ignored) is the off switch: those runs then go to
@@ -252,7 +253,24 @@ jobs:
             exit 1
           fi
           if [ "$rc" != 0 ]; then
-            echo "::error::The gate ran and did not pass (exit $rc). Production discovery stays closed for this probe code; the next nightly tries again."
+            # The failed run is recorded on production too, so production's limit of 2 recorded
+            # gate runs in 24 hours counts failed attempts and the status check above stops a
+            # third before it reads any site. The database decides passed from found >= required,
+            # so only a run that found fewer than required is posted (config.ts guarantees a
+            # failed run has: required covers the seed floor).
+            region=$(jq -r '.gate.city' packages/collector/data/discovery.json 2> /dev/null || true)
+            body=$(jq -c --arg run "$RUN_ID-gate" --arg region "$region" '
+              select((.report.found | type) == "number" and (.report.required | type) == "number" and .report.found < .report.required)
+              | {run_id: $run, probe_hash: .probe_hash, region: $region, expected: .report.expected,
+                 required: .report.required, found: .report.found,
+                 found_sites: [.report.rows[]? | select(.found == true) | .site],
+                 counts: (((.counts // {}) | with_entries(select((.value | type) == "number" and .value >= 0 and (.value | floor) == .value and (.key | test("^[a-z0-9_]{1,40}$"))))) + {gate_on_staging: 1})}' "$report" 2> /dev/null || true)
+            if [ -n "$body" ]; then
+              code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -X POST -H "Content-Type: application/json" \
+                -H "x-collector-secret: $COLLECTOR_SECRET" -d "$body" "$COLLECTOR_BASE/discovery/gate" || true)
+              echo "failed gate run recorded on production: HTTP $code"
+            fi
+            echo "::error::The gate ran and did not pass (exit $rc). Production discovery stays closed for this probe code; the next nightly tries again (at most 2 gate runs are recorded on production in 24 hours)."
             rm -f "$report"
             exit 1
           fi
