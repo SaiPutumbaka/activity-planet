@@ -21,9 +21,11 @@
 //
 //   pnpm --filter collector discover gate-adopt --from <base> --source-file <file> --run-id <id>
 //       Production nightly (discovery.yml): the gate never reads the Atlanta sites from
-//       production. The job runs `gate --from <staging base> --record --out <file>` and, when it
-//       passed, gate-adopt records that same run on production from the report file written in
-//       this job. Nothing stored on staging is trusted, and no site is fetched here.
+//       production. The job runs `gate --from <staging base> --out <file>` (staging's tiles,
+//       nothing recorded on staging) and, when it passed, gate-adopt records that same run on
+//       production from the report file written in this job. Nothing stored on staging is
+//       trusted, and no site is fetched here. Production's own limit of 2 recorded gate runs in
+//       24 hours applies (discover status exits 4 when it is spent).
 //
 //   pnpm --filter collector discover candidates --from <base> [--limit 10]
 //       Builds candidates for the collector regions due (GET /collector/discovery/regions: never
@@ -127,9 +129,14 @@ async function main(argv: string[]): Promise<number> {
   if (command === "status") {
     const gate = await call(svc, `/discovery/gate?hash=${hash}`);
     if (gate.status !== 200) throw new Error(`GET /discovery/gate failed: ${gate.status}`);
-    const open = (gate.body as { open?: unknown })?.open === true;
-    console.log(`[gate] probe_hash=${hash} open=${open}`);
-    return open ? 0 : 3;
+    const b = (gate.body ?? {}) as { open?: unknown; runs_24h?: unknown; max_runs_24h?: unknown };
+    const open = b.open === true;
+    const runs = typeof b.runs_24h === "number" ? b.runs_24h : 0;
+    const max = typeof b.max_runs_24h === "number" ? b.max_runs_24h : 2;
+    console.log(`[gate] probe_hash=${hash} open=${open} runs_24h=${runs} max_runs_24h=${max}`);
+    // 0: open. 3: closed, and a gate run can be recorded on this project now. 4: closed, and its
+    // gate runs for 24 hours are spent, so a run now could not be recorded (nothing is fetched).
+    return open ? 0 : runs >= max ? 4 : 3;
   }
 
   if (command === "gate-adopt") {

@@ -27,8 +27,9 @@ New in Release B (release A's scope table still applies):
 | PWA polish           | Install card (Chromium prompt, iPhone instructions, hidden when installed), "A new version is ready" toast, app badge, the full manifest and iOS splash screens                                                                      |
 | Site pages           | `/bot`, `/bot/remove`, `/support`, `/terms` (draft), `/privacy` (draft), `/guidelines` (draft), `/coach-terms` (draft), `/refund-policy` (draft), `/safety`, `/safety/intimate-images`, `/map-data`, `/account/delete`, the 404 page |
 
-Out of scope: chat images (built, off until the Sightengine keys exist, section 6), live payments, the
-assistant, store apps, and email or push delivery before the keys exist (FOUNDER-TODO, top).
+Out of scope: live payments, the assistant and store apps. Chat photos were out of scope on Nov 5
+and are in scope since the keys went in (on in production since Nov 8); section 4 has their
+lines under "Added Dec 6".
 
 ## 2. Environments
 
@@ -318,6 +319,29 @@ second address or a friend's phone) on production unless a line says staging.
       scroll; the five policy pages carry the DRAFT banner. A wrong address shows the 404 with a
       way home.
 
+**Added Dec 6: what the December update ships** (production, `https://app.activityplanet.app`)
+
+- [ ] **Chat photo.** In a chat with your second account, tap the photo button and send a photo
+      from the camera roll. Your copy shows "Photo is being checked" for a few seconds and then
+      clears by itself, without a reload. The second phone sees the photo only after that.
+- [ ] **Photo limit.** A sixth photo from one account inside 24 hours stays on "Photo is being
+      checked": it waits for a moderator (you). It shows up in `/admin`, on the reports page,
+      under "Chat photos to check". Approve it there and the label clears on the sender's phone
+      within a few minutes.
+- [ ] **Address search.** Post a plan, add a place, start typing a street address: matches
+      appear under the field with a small "Powered by Geoapify" line. Pick one and the map pin
+      lands on it. Clear the field and type an address by hand instead: it still saves.
+- [ ] **City search.** On Home, tap your location at the top to open the location sheet and
+      type a city outside Atlanta (for example "Lisbon"). It appears in the list, with the same
+      "Powered by Geoapify" line, and choosing it changes what Home shows.
+- [ ] **Links open on the live site.** On the sign-in page tap Terms: the address bar shows
+      `activityplanet.app`, not a vercel.app address. Share a plan to yourself: the link starts
+      with `https://activityplanet.app`.
+- [ ] **Download my data.** On the You tab, "Download my data" gives you a file with your own
+      profile, plans and messages.
+- [ ] **Health and alerts.** `/admin/health` opens for you (you are the admin). If you ever get
+      a "health alert" notification, tell Claude what it says.
+
 ## 5. Release criteria (go or no-go on Jan 3)
 
 Release B ships by Jan 4 only when all of these hold on the release candidate merged to `main`:
@@ -350,8 +374,8 @@ Release B ships by Jan 4 only when all of these hold on the release candidate me
   footer (Nov 5, written from TRUST-SAFETY-LEGAL, D-031 retention, the processors the code uses
   and the data the schema stores). Release criterion 5 is met in form; the attorney read
   (FOUNDER-TODO item 13) is what turns them from drafts into the terms in effect.
-- **Chat images are built and stay off.** `meta.chat_images` is `off` and the composer has no
-  photo button. Built Nov 6 (migrations 71 and 72, schema 2.68): image-guard's `classify` op
+- **Chat images: on since Nov 8 (this entry is history).** At the time of this list
+  `meta.chat_images` was `off` and the composer had no photo button. Built Nov 6 (migrations 71 and 72, schema 2.68): image-guard's `classify` op
   (Sightengine `nudity-2.1`, `weapon`, `offensive-2.0`, `gore-2.0`; only with
   `SIGHTENGINE_API_USER` and `SIGHTENGINE_API_SECRET`), shown only after the pHash check and the
   classifier pass, blocked at high confidence, queued for a moderator at medium (Moderation,

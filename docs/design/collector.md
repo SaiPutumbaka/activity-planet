@@ -62,7 +62,7 @@ A `localist` seed reads `https://<calendar>/api/2/events?days=<window>&pp=100&pa
 
 All of it lives in `src/net/fetcher.ts`, and nothing else in the collector touches the network.
 
-- User-Agent `ActivityPlanetBot/0.1 (+https://activity-planet.vercel.app/bot)`, with no email. The `/bot` page still has to be written.
+- User-Agent `ActivityPlanetBot/0.1 (+https://activityplanet.app/bot)`, with no email. The `/bot` page still has to be written.
 - **robots.txt** (RFC 9309) is fetched once per host per run, and conditional GET keeps it cheap across runs. The group for `ActivityPlanetBot` beats `*`. Within a group the longest match wins, and Allow wins a tie. `*` and `$` work. A 4xx means no rules. A 5xx or a network failure means nothing is fetched from that host (`robots_unavailable`). `Crawl-delay` is honoured when it is longer than 2 s. A delay over 60 s is waited out too, inside a per-host budget for the run (`--slow-host-minutes`, default 10): the host gets `floor(budget / delay) + 1` requests at that spacing, and later ones are skipped as `crawl_budget_spent`. A delay longer than the whole budget skips the host (`crawl_delay_too_long`). Keep `maxPages` small on such a seed. The API lane does not read robots.txt, because the API terms govern it.
 - **At most one request per 2 seconds per host**, measured from request start to request start. Seeds run four at a time, and per-host spacing still holds across them.
 - **Conditional GET**: ETag and Last-Modified are stored in `.cache/http.json` (gitignored; the Actions job can keep it with `actions/cache`), and a 304 is served from the cache. API-lane responses are never cached, because their URLs carry `apikey=` and `client_id=`.

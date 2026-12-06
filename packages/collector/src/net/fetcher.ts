@@ -21,7 +21,9 @@ import { ALLOW_ALL, DISALLOW_ALL, type Robots, robotsForStatus } from "../policy
 import { publicHostProblem, safeLookup } from "./address.ts";
 import { type HttpCache, MemoryHttpCache } from "./cache.ts";
 
-export const USER_AGENT = "ActivityPlanetBot/0.1 (+https://activity-planet.vercel.app/bot)";
+// The link is the bot's only contact point: it must be the public site (the vercel.app hosts sit
+// behind Vercel Authentication and answer 401 to a site owner who follows it).
+export const USER_AGENT = "ActivityPlanetBot/0.1 (+https://activityplanet.app/bot)";
 export const MIN_INTERVAL_MS = 2000;
 export const TIMEOUT_MS = 20_000;
 export const MAX_BYTES = 3_000_000;

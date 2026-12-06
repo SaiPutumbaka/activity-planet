@@ -8,14 +8,19 @@ name: Back up production
 #   staging   the private Storage bucket prod-backups on the STAGING project (migration 80, staging
 #             only, no policies: service role only). Needs no new token: the staging access token
 #             the other workflows already use reads the staging service key at run time. Parts of
-#             at most 45 MB (the Free plan's file limit is 50 MB) under <stamp>/, with SHA256SUMS;
-#             the newest 14 stamps are kept. Turn it off with vars.BACKUP_STAGING = "false".
+#             at most 45 MB (the Free plan's file limit is 50 MB) under <stamp>/, with SHA256SUMS
+#             last (a stamp without it never finished). Before each upload unfinished stamps and
+#             the oldest beyond the newest 14 are removed; fewer are kept when 14 copies of the
+#             current size would pass 800 MB of staging's 1 GB Storage. A failed upload removes
+#             its own partial stamp. Turn it off with vars.BACKUP_STAGING = "false".
 #   repo      a release asset of a PRIVATE GitHub repository (vars.BACKUP_REPO and
 #             secrets.BACKUP_REPO_TOKEN, optional). The newest 30 releases are kept.
 #
 # The only required setting is vars.BACKUP_AGE_RECIPIENT, the age public key (age1...); the
 # private key stays offline with Sai and is never in GitHub, Supabase or this repository. Until it
-# is set the job only says what is missing. Fail-safe: the recipient is checked by encrypting a
+# is set the job only says what is missing. The restore check (the dump restored into a throwaway
+# database on the runner, pass or fail only) runs when asked for by hand and by itself on the 1st
+# of each month; a failed check ends the run red after the upload. Fail-safe: the recipient is checked by encrypting a
 # test string before anything is dumped; every step runs with set -euo pipefail; the plaintext only
 # ever exists in the runner's temporary disk (umask 077) and is deleted before upload; tar's output
 # goes straight into age, so no unencrypted archive is written; a run with no working target fails.
@@ -95,7 +100,14 @@ jobs:
           REPO_TOKEN: ${{ secrets.BACKUP_REPO_TOKEN }}
           STAGING: ${{ vars.BACKUP_STAGING }}
           STAGING_TOKEN: ${{ secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN }}
+          INPUT_VERIFY: ${{ inputs.verify_restore }}
         run: |
+          # The restore check runs when asked for by hand, and by itself on the 1st of each month
+          # (UTC), so a backup that cannot be restored is noticed without anyone remembering to
+          # look. A failed check ends the run red but never stops that night's upload.
+          verify=false
+          if [ "$INPUT_VERIFY" = true ] || [ "$(date -u +%d)" = 01 ]; then verify=true; fi
+          echo "verify=$verify" >> "$GITHUB_OUTPUT"
           RECIPIENT=$(printf '%s' "$RECIPIENT" | tr -d '[:space:]')
           if [ -z "$RECIPIENT" ]; then
             echo "::warning::Backups are off until the BACKUP_AGE_RECIPIENT variable (an age1... public key) is set (docs/ops/backup-restore.md)."
@@ -192,9 +204,12 @@ jobs:
       # where it stopped: the file and line, and the error text for roles.sql and schema.sql
       # (schema, never rows). For data.sql only the line number is printed (rows stay hidden).
       - name: Restore into a throwaway local database (pass or fail only)
-        if: steps.cfg.outputs.ready == 'true' && inputs.verify_restore == true
+        id: verify
+        if: steps.cfg.outputs.ready == 'true' && steps.cfg.outputs.verify == 'true'
+        continue-on-error: true
         run: |
           set -uo pipefail
+          umask 077
           dir="$RUNNER_TEMP/ap-backup"
           work="$RUNNER_TEMP/ap-restore"
           rm -rf "$work"; mkdir -p "$work"; cd "$work"
@@ -209,9 +224,13 @@ jobs:
             echo "RESTORE PASS"
             ok=1
           else
-            where=$(grep -m1 -o 'psql:[^:]*/\(roles\|schema\|data\)\.sql:[0-9]*' "$log" | sed 's|.*/||')
+            # The file, the line and the text all come from one line, the first ERROR or FATAL, so
+            # a NOTICE from an earlier file can never label a data.sql error as schema.sql (whose
+            # text is printed). For data.sql only the position is printed: its errors hold rows.
+            errline=$(grep -m1 -E '^psql:[^:]*/(roles|schema|data)\.sql:[0-9]+: (ERROR|FATAL):' "$log" || true)
+            where=$(printf '%s' "$errline" | grep -o '\(roles\|schema\|data\)\.sql:[0-9]*' | head -1 || true)
             case "$where" in
-              roles.sql:*|schema.sql:*) msg=$(grep -m1 -o 'ERROR: .*' "$log" | cut -c1-200) ;;
+              roles.sql:*|schema.sql:*) msg=$(printf '%s' "$errline" | sed 's/^.*\(ERROR\|FATAL\): *//' | cut -c1-200) ;;
               *) msg="(error text hidden: it can contain row data)" ;;
             esac
             echo "::error::RESTORE FAIL at ${where:-unknown}: $msg"
@@ -268,24 +287,50 @@ jobs:
           umask 077
           source .github/scripts/backup-staging.sh
           staging_key
+          # How many backups fit: at most BACKUP_KEEP_STAGING, and fewer when that many copies of
+          # this size would pass 800 MB of the staging project's 1 GB Storage (never under 2).
+          size_mb=$(( ($(stat -c %s "$OUT") + 1048575) / 1048576 ))
+          keep=$BACKUP_KEEP_STAGING
+          fit=$(( 800 / size_mb )); [ "$fit" -ge 2 ] || fit=2
+          if [ "$fit" -lt "$keep" ]; then
+            keep=$fit
+            echo "::warning::This backup is $size_mb MB: keeping the newest $keep in the staging bucket instead of $BACKUP_KEEP_STAGING, to stay inside its 1 GB Storage. Set up the private repository copy (docs/ops/backup-restore.md)."
+          fi
+          # Housekeeping before the upload, so a full bucket frees itself: a stamp without
+          # SHA256SUMS never finished (a failed upload) and goes; then the oldest beyond the
+          # newest keep - 1 (this run adds one). Stamp folders sort by time.
+          kept=0
+          for st in $(list_names "" | grep -E '^[0-9]{8}T[0-9]{4}Z$' | sort -r || true); do
+            mapfile -t names < <(list_names "$st/" | sed '/^$/d')
+            if ! printf '%s\n' "${names[@]}" | grep -qx 'SHA256SUMS'; then why=unfinished
+            elif [ "$kept" -ge $((keep - 1)) ]; then why=old
+            else kept=$((kept + 1)); continue; fi
+            [ "${#names[@]}" -eq 0 ] || remove_paths "${names[@]/#/$st/}"
+            echo "removed $st ($why)"
+          done
           parts="$RUNNER_TEMP/parts"; rm -rf "$parts"; mkdir -p "$parts"
           split -b 45M -d -a 3 "$OUT" "$parts/part-"
           (cd "$parts" && sha256sum part-* > SHA256SUMS && sha256sum "$OUT" | sed "s|  .*|  activity-planet-prod-$STAMP.tar.gz.age|" >> SHA256SUMS)
-          n=0
+          n=0; ok=true
           for p in "$parts"/part-*; do
-            put "$STAMP/$(basename "$p")" "$p" application/octet-stream; n=$((n + 1))
+            put "$STAMP/$(basename "$p")" "$p" application/octet-stream || { ok=false; break; }
+            n=$((n + 1))
           done
-          put "$STAMP/SHA256SUMS" "$parts/SHA256SUMS" text/plain
+          # SHA256SUMS goes last: its presence marks the stamp as complete.
+          if [ "$ok" = true ]; then put "$STAMP/SHA256SUMS" "$parts/SHA256SUMS" text/plain || ok=false; fi
           rm -rf "$parts"
-          got=$(list_names "$STAMP/" | grep -c '^part-' || true)
-          [ "$got" = "$n" ] || { echo "::error::uploaded $n parts but the bucket lists $got"; exit 1; }
-          echo "Uploaded $n parts as $STAMP."
-          # Keep the newest 14 stamps (folder names sort by time).
-          list_names "" | grep -E '^[0-9]{8}T[0-9]{4}Z$' | sort -r | tail -n +$((BACKUP_KEEP_STAGING + 1)) | while read -r old; do
-            files=$(list_names "$old/" | sed "s|^|$old/|")
-            [ -z "$files" ] || remove_paths $files
-            echo "removed $old"
-          done
+          if [ "$ok" = true ]; then
+            got=$(list_names "$STAMP/" | grep -c '^part-' || true)
+            [ "$got" = "$n" ] || { echo "::error::uploaded $n parts but the bucket lists $got"; ok=false; }
+          fi
+          if [ "$ok" != true ]; then
+            # A partial stamp is not a backup: take this run's objects out again.
+            mapfile -t names < <(list_names "$STAMP/" | sed '/^$/d' || true)
+            [ "${#names[@]}" -eq 0 ] || remove_paths "${names[@]/#/$STAMP/}" || true
+            echo "::error::The upload to the staging bucket failed; the partial copy was removed."
+            exit 1
+          fi
+          echo "Uploaded $n parts as $STAMP ($size_mb MB; the newest $keep are kept)."
 
       - name: Upload to the private repository
         id: up_repo
@@ -298,13 +343,16 @@ jobs:
           OUT: ${{ steps.enc.outputs.out }}
         run: |
           set -euo pipefail
+          # gh's error text names the repository in its API address, and this log is public:
+          # only pass or fail is printed.
           gh release create "backup-$STAMP" "$OUT" --repo "$REPO" --title "Production backup $STAMP" \
-            --notes "Encrypted with age (docs/ops/backup-restore.md)." > /dev/null
+            --notes "Encrypted with age (docs/ops/backup-restore.md)." > /dev/null 2>&1 \
+            || { echo "::error::The upload to the private repository failed (is BACKUP_REPO_TOKEN still valid?)."; exit 1; }
           echo "Uploaded $(du -h "$OUT" | cut -f1) as backup-$STAMP."
           # Keep the newest 30.
-          gh release list --repo "$REPO" --limit 200 --json tagName --jq '.[].tagName' \
-            | grep '^backup-' | sort -r | tail -n +31 \
-            | while read -r tag; do gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag > /dev/null; done
+          { gh release list --repo "$REPO" --limit 200 --json tagName --jq '.[].tagName' 2> /dev/null || true; } \
+            | { grep '^backup-' || true; } | sort -r | tail -n +31 \
+            | while read -r tag; do gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag > /dev/null 2>&1 || echo "::warning::an old release could not be removed"; done
 
       # Both uploads are continue-on-error so one failing target does not stop the other; this
       # turns any failed target red, so a missed backup is never a green run.
@@ -313,10 +361,12 @@ jobs:
         env:
           STAGING: ${{ steps.up_staging.outcome }}
           REPO: ${{ steps.up_repo.outcome }}
+          VERIFY: ${{ steps.verify.outcome }}
         run: |
-          echo "staging bucket: ${STAGING:-skipped}, private repository: ${REPO:-skipped}"
-          [ "$STAGING" != failure ] && [ "$REPO" != failure ]
+          echo "staging bucket: ${STAGING:-skipped}, private repository: ${REPO:-skipped}, restore check: ${VERIFY:-skipped}"
+          if [ "$STAGING" = failure ] || [ "$REPO" = failure ]; then echo "::error::a backup target failed"; exit 1; fi
           [ "$STAGING" = success ] || [ "$REPO" = success ] || { echo "::error::no target received the backup"; exit 1; }
+          if [ "$VERIFY" = failure ]; then echo "::error::the backup was uploaded, but the restore check failed"; exit 1; fi
 
       - name: Clean up
         if: always()

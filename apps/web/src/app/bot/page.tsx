@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 };
 
 /** The collector's User-Agent (packages/collector/src/net/fetcher.ts), shown so sites can match it. */
-const USER_AGENT = "ActivityPlanetBot/0.1 (+https://activity-planet.vercel.app/bot)";
+const USER_AGENT = "ActivityPlanetBot/0.1 (+https://activityplanet.app/bot)";
 
 const link = "font-semibold text-text underline-offset-2 hover:underline";
 const code =

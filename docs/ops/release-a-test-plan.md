@@ -40,7 +40,7 @@ payments, recommendations, the assistant, store apps, and email delivery before 
 | --------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | Local throwaway stack | Fresh Postgres from `supabase/migrations` and the seed (the `rehearse` job in `migrate.yml`) | none                                                                                              | Proving every migration applies from scratch                                                    |
 | Staging               | `gzrscndzzggxmcwnvvcq`                                                                       | A local build pointed at staging (`apps/app/.env.local`, git-ignored), served with `vite preview` | SQL regression suite, Playwright flows, demo walkthrough                                        |
-| Production            | `gtesfiqxqontescqpllo`                                                                       | `activity-planet-app.vercel.app`                                                                  | The iPhone checklist (section 4) and the release itself; changes only through a merge to `main` |
+| Production            | `gtesfiqxqontescqpllo`                                                                       | `app.activityplanet.app`                                                                          | The iPhone checklist (section 4) and the release itself; changes only through a merge to `main` |
 
 Rules:
 
@@ -148,9 +148,9 @@ Walkthrough:
 
 ## 4. Manual checklist: Sai's iPhone, installed web app
 
-Use Safari on the iPhone with the production app (`activity-planet-app.vercel.app`, or
-`app.activityplanet.app` once attached; Vercel Authentication must allow it, FOUNDER-TODO 3) and
-your own account. Tick each line, and file anything else in Discord with a screenshot.
+Use Safari on the iPhone with the production app, `https://app.activityplanet.app` (the
+vercel.app address is behind Vercel Authentication and is not for members), and your own account.
+Tick each line, and tell Claude anything else that looks wrong, with a screenshot.
 
 **Install**
 

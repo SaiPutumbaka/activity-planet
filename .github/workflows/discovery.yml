@@ -10,13 +10,14 @@ name: Source discovery
 #     calendar on at least 7 of the 8 Atlanta sources that work today, 5 of them hand-written
 #     seeds (packages/collector/data/discovery.json). The job fails when it does not. The result
 #     is recorded on staging under the probe code's hash (POST /collector/discovery/gate). The
-#     gate only ever reads staging's tiles and counts against staging's 2-runs-a-day limit.
+#     gate only ever reads staging's tiles.
 #   * nightly: on the target project, (1) the gate for the current probe code unless a passing run
 #     of the same code is on record there from the last 30 days (on production: this job runs the
-#     gate against staging and, when it passed, records that same result on production from the
-#     report it just wrote; nothing stored on staging is trusted, and production's 30 days start
-#     at the real run. So production never reads the Atlanta sites from its own project, and a
-#     probe-code change reads them once more on its first production night),
+#     gate against staging's tiles and, when it passed, records that same result on production
+#     from the report it just wrote; nothing stored on staging is trusted, nothing is recorded on
+#     staging, and production's 30 days start at the real run. So production never reads the
+#     Atlanta sites from its own tiles, and a probe-code change reads them once more on its first
+#     production night),
 #     then (2) candidates for the collector regions due (10 a night, never in the EU gate's
 #     countries), then (3) probes of the queue the database offers (150 hosts a region a day, 8 requests a host), each result
 #     posted to the lifecycle (probation after one good day; the nightly collector run enables a
@@ -35,18 +36,20 @@ name: Source discovery
 #     trigger: the branch push already ran the gate for that commit, and a second copy would read
 #     the same Atlanta sites again in parallel.
 #
-# Politeness of the gate (it reads about 150 Atlanta hosts): every run waits for any other run of
-# this workflow (one concurrency group), gate mode first asks the database whether this probe
-# code already passed (discover status) and skips the gate when it did, and the database records
-# at most 2 gate runs in 24 hours (migration 50): discover gate --record stops before fetching
-# anything once they are spent (exit 4).
+# Politeness of the gate (it reads about 150 Atlanta hosts): runs of the same group wait for each
+# other (see concurrency below), every mode first asks the database whether this probe code
+# already passed (discover status) and skips the gate when it did, and each project records at
+# most 2 gate runs in 24 hours (migration 50): discover gate --record, and the nightly's status
+# check, stop before fetching anything once they are spent (exit 4). In the worst day that is 2
+# recorded runs on staging plus 2 on production.
 #   * PRODUCTION for the nightly schedule and for nightly, rescore and rescore-dry dispatches from
 #     main, by default (Sai's yes of Nov 18). The repository variable DISCOVERY_PRODUCTION set to
 #     "false" (or off, no, 0; any case, spaces ignored) is the off switch: those runs then go to
 #     staging as before. The gate never reads production's tiles (see nightly above), branch runs
 #     always stay on staging, and the EU gate is untouched. A production night whose gate does
-#     not pass (or cannot run because staging's 2 runs are spent) ends red, so GitHub emails the
-#     owner; production discovery stays closed for that probe code until a later night passes.
+#     not pass, cannot run, or finds production's 2 runs in 24 hours spent ends red, so GitHub
+#     emails the owner; production discovery stays closed for that probe code until a later
+#     night passes.
 #
 # Secrets: none of its own; like collector-ingest.yml it reads the collector secret from the
 # target project's vault and masks it. A production night that needs the gate also reads
@@ -80,9 +83,12 @@ on:
 permissions:
   contents: read
 
-# One group for every ref and event, so two runs never probe the same sites at once.
+# Two groups: runs from main (the production nightly) and runs from every other ref. GitHub keeps
+# only one pending run per group and cancels an older pending one, so with a single group a
+# second branch push could silently cancel a waiting production nightly. Within each group runs
+# still never overlap; one main run and one branch run can, each within 8 requests a host.
 concurrency:
-  group: discovery
+  group: discovery-${{ github.ref == 'refs/heads/main' && 'main' || 'branches' }}
   cancel-in-progress: false
 
 env:
@@ -158,9 +164,9 @@ jobs:
           if [ "$PRODUCTION" = "true" ]; then ref="$PROD_PROJECT_REF"; pw="$PROD_DB_PASSWORD"; else ref="$STAGING_PROJECT_REF"; pw="$STAGING_DB_PASSWORD"; fi
           SUPABASE_DB_PASSWORD="$pw" supabase link --project-ref "$ref" > /dev/null
           out=$(supabase db query --linked "select 'CSECRET:' || ds.decrypted_secret as v from vault.decrypted_secrets ds where ds.name = 'collector_secret'" 2>/dev/null || true)
-          secret=$(printf '%s' "$out" | grep -o 'CSECRET:[0-9a-f]\{64\}' | head -1 | cut -d: -f2)
+          secret=$(printf '%s' "$out" | grep -o 'CSECRET:[0-9a-f]\{64\}' | head -1 | cut -d: -f2 || true)
           unset out
-          if [ -z "$secret" ]; then echo "collector_secret not found in the vault"; exit 1; fi
+          if [ -z "$secret" ]; then echo "::error::collector_secret not found in the vault (can the token read it?)"; exit 1; fi
           echo "::add-mask::$secret"
           echo "COLLECTOR_SECRET=$secret" >> "$GITHUB_ENV"
           echo "COLLECTOR_BASE=https://$ref.supabase.co/functions/v1/collector" >> "$GITHUB_ENV"
@@ -180,8 +186,10 @@ jobs:
           if [ -n "$HOSTS" ]; then set -- "$@" --max-hosts "$HOSTS"; fi
           pnpm --silent --filter collector discover gate "$@"
 
-      # 0 from discover status: a passing run of this probe code is on record on the target from
-      # the last 30 days. 3: none. Anything else (the target did not answer) stops the job.
+      # discover status: 0 = a passing run of this probe code is on record on the target from the
+      # last 30 days; 3 = none, and a gate run can be recorded there now; 4 = none, and the
+      # target's 2 gate runs in 24 hours are spent. Anything else (the target did not answer)
+      # stops the job.
       - name: Nightly, is the gate open for this probe code
         id: gate
         if: steps.mode.outputs.mode == 'nightly'
@@ -191,6 +199,7 @@ jobs:
           case "$rc" in
             0) echo "Gate already passed for this probe code."; echo "open=true" >> "$GITHUB_OUTPUT" ;;
             3) echo "open=false" >> "$GITHUB_OUTPUT" ;;
+            4) echo "::error::No pass for this probe code, and the target's 2 gate runs in 24 hours are spent, so the gate is not run tonight (no site was read). The next nightly tries again."; exit 1 ;;
             *) echo "::error::discover status failed (exit $rc)"; exit 1 ;;
           esac
 
@@ -202,12 +211,15 @@ jobs:
           RUN_ID: ${{ steps.mode.outputs.run_id }}
         run: pnpm --silent --filter collector discover gate --from "$COLLECTOR_BASE" --record --run-id "$RUN_ID-gate"
 
-      # A production nightly never reads the Atlanta sites from production: the gate runs against
-      # staging (staging's tiles, staging's limit of 2 gate runs in 24 hours) in this same job, and
-      # only this job's own passing result is then recorded on production. Nothing stored on
-      # staging is trusted. Staging's collector secret is read here, in its own step, so the step
-      # that crawls outside sites holds no management token and no database password.
+      # A production nightly never reads the Atlanta sites from production's own tiles: the gate
+      # runs against staging's tiles in this same job, and only this job's own passing result is
+      # then recorded, on production. Nothing stored on staging is trusted and nothing is
+      # recorded there, so branch runs cannot spend production's chance to run: production's own
+      # limit of 2 recorded gate runs in 24 hours applies (checked above, before any site is
+      # read). Staging's collector secret is read here, in its own step, so the step that crawls
+      # outside sites holds no management token and no database password.
       - name: Production nightly, read staging's collector secret
+        id: ssecret
         if: steps.mode.outputs.mode == 'nightly' && steps.gate.outputs.open == 'false' && steps.mode.outputs.production == 'true'
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN }}
@@ -215,34 +227,39 @@ jobs:
         run: |
           supabase link --project-ref "$STAGING_PROJECT_REF" > /dev/null
           out=$(supabase db query --linked "select 'CSECRET:' || ds.decrypted_secret as v from vault.decrypted_secrets ds where ds.name = 'collector_secret'" 2>/dev/null || true)
-          ssecret=$(printf '%s' "$out" | grep -o 'CSECRET:[0-9a-f]\{64\}' | head -1 | cut -d: -f2)
+          ssecret=$(printf '%s' "$out" | grep -o 'CSECRET:[0-9a-f]\{64\}' | head -1 | cut -d: -f2 || true)
           unset out
-          if [ -z "$ssecret" ]; then echo "staging collector_secret not found"; exit 1; fi
+          if [ -z "$ssecret" ]; then echo "::error::staging collector_secret not found (can the staging token read the vault?)"; exit 1; fi
           echo "::add-mask::$ssecret"
           echo "STAGING_COLLECTOR_SECRET=$ssecret" >> "$GITHUB_ENV"
           echo "Staging collector secret read (masked)."
 
-      - name: Production nightly, gate on staging, then record the pass on production
+      - name: Production nightly, gate on staging's tiles, then record the pass on production
         if: steps.mode.outputs.mode == 'nightly' && steps.gate.outputs.open == 'false' && steps.mode.outputs.production == 'true'
         env:
           RUN_ID: ${{ steps.mode.outputs.run_id }}
         run: |
           sbase="https://$STAGING_PROJECT_REF.supabase.co/functions/v1/collector"
+          report="$RUNNER_TEMP/gate.json"
+          rm -f "$report"
           rc=0
           COLLECTOR_SECRET="$STAGING_COLLECTOR_SECRET" pnpm --silent --filter collector discover gate \
-            --from "$sbase" --record --run-id "$RUN_ID-gate" --out "$RUNNER_TEMP/gate.json" || rc=$?
-          if [ "$rc" = 4 ]; then
-            echo "::error::Staging's 2 gate runs in 24 hours are spent, so the gate did not run. Production discovery waits for the next nightly."
+            --from "$sbase" --out "$report" || rc=$?
+          # Staging's secret is not needed after this line: later steps talk to production only.
+          echo "STAGING_COLLECTOR_SECRET=" >> "$GITHUB_ENV"
+          if [ "$rc" != 0 ] && [ ! -s "$report" ]; then
+            echo "::error::The gate could not run (exit $rc): staging did not answer or the run broke before its report. This is not a verdict on the probe code; the next nightly tries again."
             exit 1
           fi
           if [ "$rc" != 0 ]; then
-            echo "::error::The gate did not pass (exit $rc). Production discovery stays closed for this probe code; the next nightly tries again."
+            echo "::error::The gate ran and did not pass (exit $rc). Production discovery stays closed for this probe code; the next nightly tries again."
+            rm -f "$report"
             exit 1
           fi
           # This job's own report, checked again against this code's bar, recorded on production.
           pnpm --silent --filter collector discover gate-adopt --from "$COLLECTOR_BASE" \
-            --source-file "$RUNNER_TEMP/gate.json" --run-id "$RUN_ID-gate"
-          rm -f "$RUNNER_TEMP/gate.json"
+            --source-file "$report" --run-id "$RUN_ID-gate"
+          rm -f "$report"
 
       - name: Nightly, candidates for due regions
         if: steps.mode.outputs.mode == 'nightly'

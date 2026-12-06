@@ -95,7 +95,8 @@ jobs:
           # One probe: the HTTP code only (bodies go to /dev/null; the health body holds the schema
           # version and nothing else, but nothing from a response is printed). Retried once after
           # a minute so one slow cold start is not an outage.
-          probe() { curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -A "activity-planet-uptime/1" "$1" 2>/dev/null || echo "000"; }
+          # curl prints 000 itself when it cannot connect.
+          probe() { curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -A "activity-planet-uptime/1" "$1" 2>/dev/null || true; }
           failed=0
           for target in "site health|$HEALTH_URL" "app|$APP_URL"; do
             name=${target%%|*}; url=${target#*|}

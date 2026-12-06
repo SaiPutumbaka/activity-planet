@@ -172,6 +172,10 @@ jobs:
     if: ${{ !cancelled() && needs.rehearse.result != 'failure' && (vars.MIGRATIONS_ENABLED == 'true' || inputs.dry_run == true) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # The staging deploy of geo-search is continue-on-error (below); the production job's last
+    # step reads this, so a failed staging deploy still ends the run red.
+    outputs:
+      geo_staging: ${{ steps.deploy_geo_search_staging.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
@@ -385,7 +389,9 @@ jobs:
           echo "----- END database.ts -----"
 
   # Launch audit H5: production steps run in their own job under the GitHub Environment
-  # "production" (Settings, Environments: limited to main, required reviewers, and the
+  # "production" (Settings, Environments: limited to main, with NO required reviewers, because
+  # the nightly backup, the uptime alert and the nightly collector use the same environment and
+  # would wait for approval every night; and the
   # SUPABASE_PROD_DB_PASSWORD and VERCEL_DEPLOY_HOOK_* secrets moved there), so a workflow on any
   # other branch never receives them. Until the environment is configured, GitHub creates it
   # unprotected on first use and the repository secrets still apply.
@@ -647,8 +653,12 @@ jobs:
         if: ${{ !cancelled() && inputs.dry_run != true && inputs.staging_only != true && github.ref == 'refs/heads/main' }}
         env:
           STEPS: ${{ toJSON(steps) }}
+          GEO_STAGING: ${{ needs.migrate.outputs.geo_staging }}
         run: |
           failed=$(echo "$STEPS" | jq -r 'to_entries[] | select(.key | startswith("deploy_")) | select(.value.outcome == "failure") | .key')
+          # The one staging deploy that runs in the migrate job (its steps are not in this job's
+          # steps context).
+          if [ "$GEO_STAGING" = failure ]; then failed=$(printf '%s\n%s' "$failed" "deploy_geo_search_staging" | sed '/^$/d'); fi
           if [ -n "$failed" ]; then
             echo "::error::Function deploys failed:"; echo "$failed"
             exit 1

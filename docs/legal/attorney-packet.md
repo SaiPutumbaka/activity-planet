@@ -5,10 +5,11 @@ Prepared Nov 19, 2026 for a first (free or low-cost) legal read. Everything belo
 ## 1. What the product is
 
 - **Activity Planet** is a free web app (installable on a phone home screen) at `https://app.activityplanet.app`, with a public site at `https://activityplanet.app`. It helps adults (18 and over) anywhere in the world find people and things to do near them: interest groups ("hubs"), plans that members post and RSVP to, group and one-to-one chat (text and photos), a map of public places (courts, parks, stores) built from OpenStreetMap, and a feed of public events near the member.
-- **Public events** come from an automated collector (`ActivityPlanetBot`): official APIs (Ticketmaster Discovery, SeatGeek Platform), public open-data portals (for example the City of Calgary, with its required attribution), public calendar feeds (ICS/RSS), and a reader for schema.org `Event` markup on public web pages. It stores facts (title, time, place), a short excerpt (up to about 300 characters) and a link back to the source; it honors robots.txt and every listing has a removal link. Since Nov 18 it also finds new public calendars by itself in new areas (outside the EU, EEA and UK; see question 1).
+- **Public events** come from an automated collector (`ActivityPlanetBot`): official APIs (Ticketmaster Discovery, SeatGeek Platform), public open-data portals (for example the City of Calgary, with its required attribution), public calendar feeds (ICS/RSS), and a reader for schema.org `Event` markup on public web pages. It stores facts (title, time, place), a short excerpt (up to about 300 characters) and a link back to the source; it honors robots.txt and every listing has a removal link. From December 2026 it also finds new public calendars by itself in new areas (outside the EU, EEA and UK; see question 1).
 - **Coaching marketplace** (built, payments switched off on production): coaches list sessions, members request and book them. Payments would run through Stripe Connect Express, with a 12% platform fee (at least US$3). Until the questions in section 4 are answered, coaches arrange payment directly and the app says so.
 - **Moderation**: reports, blocks, a moderator queue, automatic checks on chat photos (Sightengine), hash-blocking of removed abuse images, a CSAM reporting runbook (NCMEC CyberTipline, one-year preservation) and a Take It Down Act removal page for intimate images.
 - **Operator**: the founder, Sai, as a sole proprietor, Georgia, United States. No LLC yet (planned at the first paid booking or 100 weekly active members). Postal address: a P.O. box or virtual mailbox is being set up (not a home address).
+- **Recommendations** use a small text-embedding model that runs inside our own Supabase project on hub, plan and coach-listing text. No outside AI service receives member data.
 - **Where data lives**: Supabase (database, auth, file storage; United States, AWS us-west-2), Vercel (web hosting), Resend (email), GitHub (Actions for scheduled jobs; GitHub Pages for public place files). Other processors are listed on the Privacy Policy page.
 - **Scale today**: pre-launch. Testing with the founder and a few friends; no revenue.
 
@@ -19,7 +20,7 @@ All are live with a "DRAFT: pending review by an attorney" banner. The version s
 | Page                 | Link                                     | Version                                                                      |
 | -------------------- | ---------------------------------------- | ---------------------------------------------------------------------------- |
 | Terms of Service     | https://activityplanet.app/terms         | `terms 2026-11.2`                                                            |
-| Privacy Policy       | https://activityplanet.app/privacy       | `privacy 2026-11.2`                                                          |
+| Privacy Policy       | https://activityplanet.app/privacy       | `privacy 2026-12`                                                            |
 | Community Guidelines | https://activityplanet.app/guidelines    | `guidelines 2026-11`                                                         |
 | Coach Terms          | https://activityplanet.app/coach-terms   | `coach-terms 2026-12`                                                        |
 | Refund Policy        | https://activityplanet.app/refund-policy | `refund-policy 2026-12`                                                      |
@@ -50,11 +51,11 @@ The app shows Ticketmaster and SeatGeek events ("Shows and games") from their fr
 
 ### 3. The D-040 collector posture (United States)
 
-The collector uses, in order: official APIs, public feeds (ICS/RSS) and open data, then a reader for schema.org `Event` markup on public pages. It identifies itself (`ActivityPlanetBot/0.1 (+https://activity-planet.vercel.app/bot)`), honors robots.txt, limits itself to a few requests per site, stores facts, an excerpt of up to about 300 characters and a link, and offers organizer claim and one-click removal on every item. Event cover images from sources may be shown (the Privacy Policy and Terms mention "imported covers").
+The collector uses, in order: official APIs, public feeds (ICS/RSS) and open data, then a reader for schema.org `Event` markup on public pages. It identifies itself (`ActivityPlanetBot/0.1 (+https://activityplanet.app/bot)`), honors robots.txt, waits at least two seconds between requests to one site, makes at most 60 requests to one site in a nightly run (8 when it is only checking whether a new site has a calendar), stores facts, an excerpt of up to about 300 characters and a link, and offers organizer claim and one-click removal on every item. Event cover images from sources may be shown (the Privacy Policy and Terms mention "imported covers").
 
 - (a) Is this posture reasonable for copyright (descriptions and images can be protected even though facts are not), for website terms of use that forbid automated access, and for computer-access laws?
 - (b) Are imported cover images a problem, and should they be dropped or only linked?
-- (c) Is the Section 230 posture (we host and display third-party listings; we do not author them; an AI step only adds tags) described accurately in the Terms?
+- (c) Is the Section 230 posture (we host and display third-party listings; we do not author them; they are stored as read and sorted into interests by fixed rules, with no AI writing or rewriting them) described accurately in the Terms?
 - (d) Should the `/bot` page or the Terms say anything more?
 
 ### 4. Coach Terms and Refund Policy
@@ -88,7 +89,7 @@ The app is open to adults anywhere, so EU and UK residents can sign up. Built so
 
 ### 7. CAN-SPAM classification of notification emails
 
-Every email has a working unsubscribe link and, once the postal address exists, the address in the footer. Members choose per type in the app. The emails are:
+Notification emails (about a member's activity, their groups, and operations) have a working unsubscribe link and, once the postal address exists, the address in the footer. Account and security emails (sent through Supabase Auth), verification codes and the internal scorecard have neither today. Members choose per type in the app. The emails are:
 
 - Account and security: sign-up confirmation, magic link, password reset, email change, verification codes.
 - About a member's own activity: RSVP confirmed or approved, waitlist promoted, event updated or cancelled, event reminder, check-in prompt, booking requested, confirmed, declined, cancelled, payment due, reminder, no-show, review prompt, review received or replied to, coach payout action needed, new message and message request.
@@ -96,7 +97,7 @@ Every email has a working unsubscribe link and, once the postal address exists, 
 - Operations (moderators only): new report, new takedown, moderation due, health alert.
 - Internal: a weekly scorecard to the founder.
 
-Questions: (a) which of these are "transactional or relationship" messages and which are "commercial"? (b) Are the hub new-event emails and organizer broadcasts commercial? (c) Is a P.O. box or virtual mailbox a valid "physical postal address" for the footer?
+Questions: (a) which of these are "transactional or relationship" messages and which are "commercial"? (b) Are the hub new-event emails and organizer broadcasts commercial? (c) Is a P.O. box or virtual mailbox a valid "physical postal address" for the footer? (d) Do the account and security emails need the postal address or an unsubscribe link?
 
 ### 8. Sightengine processing
 

@@ -40,7 +40,7 @@ describe("PoliteFetcher", () => {
       "https://a.example.org/events",
     ]);
     expect(log[1]?.headers["user-agent"]).toBe(USER_AGENT);
-    expect(USER_AGENT).toBe("ActivityPlanetBot/0.1 (+https://activity-planet.vercel.app/bot)");
+    expect(USER_AGENT).toBe("ActivityPlanetBot/0.1 (+https://activityplanet.app/bot)");
     expect(USER_AGENT).not.toMatch(/@/);
   });
 

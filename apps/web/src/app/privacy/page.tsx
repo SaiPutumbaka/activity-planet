@@ -63,7 +63,7 @@ const PROCESSORS: [string, React.ReactNode][] = [
   ],
   [
     "Geoapify",
-    "Address and city search. When you type into a place or city search, the text you type and your IP address go to Geoapify, and to rank results near you, the rough point of your saved home. Our servers also send it the addresses of imported venues to place them on the map, with no member data.",
+    "Address and city search. When you type into a place or city search, our servers pass the text you type to Geoapify and, for an address search, the rough area of your saved home (to about one kilometer) so nearby results come first. Geoapify does not receive your IP address or your account. We keep the answers to city searches for up to 30 days, with nothing that links them to you; address searches are not kept. We count your searches for each day to enforce a daily limit and delete the count after two days. Our servers also send Geoapify the addresses of imported venues to place them on the map, with no member data.",
   ],
   [
     "OpenFreeMap",

@@ -5,8 +5,10 @@ name: Supabase Auth settings
 # nothing else (SMTP, email templates, providers and every other field are never sent):
 #   rate_limit_email_sent  20 emails an hour (the custom SMTP default is 30; Resend's free tier is
 #                          100 a day, shared with the notification worker)
-#   uri_allow_list         every entry whose host is localhost, 127.0.0.1 or [::1] removed (an
-#                          entry that only contains the word elsewhere is kept), the rest kept
+#   uri_allow_list         every web entry (http, https or no scheme) whose host is localhost,
+#                          127.0.0.1 or [::1] removed; an entry that only contains the word
+#                          elsewhere, and a custom-scheme entry such as capacitor://localhost (a
+#                          future native shell), are kept, like everything else
 #   site_url               https://app.activityplanet.app (the public app; the vercel.app host sits
 #                          behind Vercel Authentication, so links to it fail for members)
 # It GETs the current config first and PATCHes only the fields that differ, so a second run changes
@@ -52,13 +54,14 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          f="$RUNNER_TEMP/auth.json"
+          f="$RUNNER_TEMP/auth.json"; trap 'rm -f "$f"' EXIT
+          # curl prints 000 itself when it cannot connect.
           code=$(curl -sS -o "$f" -w '%{http_code}' --max-time 30 \
-            -H "Authorization: Bearer $TOKEN" "https://api.supabase.com/v1/projects/$STAGING_PROJECT_REF/config/auth" || echo "000")
+            -H "Authorization: Bearer $TOKEN" "https://api.supabase.com/v1/projects/$STAGING_PROJECT_REF/config/auth" || true)
           echo "staging GET HTTP $code"
           if [ "$code" != 200 ]; then rm -f "$f"; echo "::warning::Could not read staging's Auth config (the token may lack Auth Read)."; exit 0; fi
           jq -r --arg target "$TARGET_SITE_URL" '
-            def islocal: test("^([a-z][a-z0-9+.-]*://)?(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9*]+)?([/?#*]|$)"; "i");
+            def islocal: test("^(https?://)?(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9*]+)?([/?#*]|$)"; "i");
             (.uri_allow_list // "" | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $l |
             "staging: email per hour \(.rate_limit_email_sent // "unset")",
             "staging: redirect entries \($l | length), localhost entries \($l | map(select(islocal)) | length)",
@@ -91,7 +94,7 @@ jobs:
             echo "::error::$1"; exit 1
           }
           get() {
-            code=$(curl -sS -o "$f" -w '%{http_code}' --max-time 30 -H "Authorization: Bearer $TOKEN" "$api" || echo "000")
+            code=$(curl -sS -o "$f" -w '%{http_code}' --max-time 30 -H "Authorization: Bearer $TOKEN" "$api" || true)
             if [ "$code" != 200 ]; then rm -f "$f"; scope_or_fail "GET Auth config answered HTTP $code"; fi
             for k in rate_limit_email_sent uri_allow_list site_url; do
               jq -e --arg k "$k" 'has($k)' "$f" > /dev/null || { echo "::error::The Auth config has no $k field; nothing changed."; exit 1; }
@@ -100,7 +103,7 @@ jobs:
           # The three fields as they should be, computed from the current ones.
           desired() {
             jq -c --arg site "$TARGET_SITE_URL" --argjson rate "$TARGET_EMAIL_PER_HOUR" '
-              def islocal: test("^([a-z][a-z0-9+.-]*://)?(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9*]+)?([/?#*]|$)"; "i");
+              def islocal: test("^(https?://)?(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9*]+)?([/?#*]|$)"; "i");
               (.uri_allow_list // "" | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $l |
               {rate_limit_email_sent: $rate,
                uri_allow_list: ($l | map(select(islocal | not)) | join(",")),
@@ -108,7 +111,7 @@ jobs:
           }
           report() {
             jq -r --arg target "$TARGET_SITE_URL" --arg when "$1" '
-              def islocal: test("^([a-z][a-z0-9+.-]*://)?(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9*]+)?([/?#*]|$)"; "i");
+              def islocal: test("^(https?://)?(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9*]+)?([/?#*]|$)"; "i");
               (.uri_allow_list // "" | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $l |
               "\($when): email per hour \(.rate_limit_email_sent // "unset"), redirect entries \($l | length), localhost entries \($l | map(select(islocal)) | length), site_url is the production app \((.site_url // "") == $target)"' "$f"
           }
@@ -126,13 +129,13 @@ jobs:
           if [ "$n" -gt 0 ]; then
             code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -X PATCH \
               -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-              --data @"$RUNNER_TEMP/patch.json" "$api" || echo "000")
+              --data @"$RUNNER_TEMP/patch.json" "$api" || true)
             echo "PATCH HTTP $code"
             case "$code" in 200|204) ;; *) scope_or_fail "PATCH answered HTTP $code (does the token have Auth Read-write?)" ;; esac
           fi
           get; report "after"
           ok=$(jq -r --arg site "$TARGET_SITE_URL" --argjson rate "$TARGET_EMAIL_PER_HOUR" '
-            def islocal: test("^([a-z][a-z0-9+.-]*://)?(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9*]+)?([/?#*]|$)"; "i");
+            def islocal: test("^(https?://)?(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9*]+)?([/?#*]|$)"; "i");
             (.uri_allow_list // "" | split(",") | map(gsub("^\\s+|\\s+$"; ""))) as $l |
             ((.rate_limit_email_sent == $rate) and (.site_url == $site)
              and ($l | map(select(islocal)) | length) == 0)' "$f")

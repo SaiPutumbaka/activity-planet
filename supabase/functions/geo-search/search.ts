@@ -72,7 +72,9 @@ export function parseRequest(body: unknown): GeoRequest | { error: string } {
 
 /** sha256 hex of the normalized request: the cache key (no user in it). */
 export async function cacheKey(r: GeoRequest): Promise<string> {
+  // "v2": answers stored by a build that still cached address searches can never match.
   const norm = JSON.stringify([
+    "v2",
     r.kind,
     r.text.toLowerCase(),
     r.bias?.lat ?? null,

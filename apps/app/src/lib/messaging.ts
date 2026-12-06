@@ -251,11 +251,16 @@ export async function fetchNewer(
     return;
   }
   const newest = data.pages[0]?.[0]?.seq ?? 0;
+  // The oldest row loaded while older history exists that is not (the last page is full): an
+  // update to a row below it is left alone. Read back, that row would be merged into the newest
+  // page, out of order and ahead of the paging cursor; it is read fresh when its page loads.
+  const lastPage = data.pages[data.pages.length - 1] ?? [];
+  const floor = lastPage.length >= MESSAGES_PAGE ? (lastPage[lastPage.length - 1]?.seq ?? 0) : 0;
   const tasks: Promise<ChatMessage[]>[] = [chat.messages(conversationId, { after: newest })];
   // Updates to messages already shown: read those rows again, in one range read when they sit
   // within a page of each other (the photo-label refresh asks for several at once).
   const shown = (updated == null ? [] : typeof updated === "number" ? [updated] : [...updated])
-    .filter((s) => s <= newest)
+    .filter((s) => s <= newest && s >= floor)
     .sort((a, b) => a - b);
   if (shown.length > 0) {
     const lo = shown[0]!;
@@ -406,13 +411,27 @@ export function useRefreshCheckingImages(conversationId: string, messages: reado
     let t = 0;
     const run = () => {
       // One call a tick: the newer-messages read once, and the waiting photos in one range read.
-      if (document.visibilityState === "visible")
+      // A hidden tab reads nothing and does not move on to the slower steps.
+      if (document.visibilityState === "visible") {
         void fetchNewer(queryClient, conversationId, list).catch(() => {});
-      tick += 1;
+        tick += 1;
+      }
       t = window.setTimeout(run, checkingRefreshDelay(tick));
     };
+    // Back on screen (a phone unlocked, a tab chosen again): read now and start over quickly,
+    // since the signal for the verdict may have been missed while the tab was in the background.
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      window.clearTimeout(t);
+      tick = 0;
+      run();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     t = window.setTimeout(run, checkingRefreshDelay(0));
-    return () => window.clearTimeout(t);
+    return () => {
+      window.clearTimeout(t);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [conversationId, queryClient, seqs]);
 }
 

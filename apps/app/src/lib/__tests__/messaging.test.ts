@@ -117,6 +117,44 @@ describe("fetchNewer", () => {
   });
 });
 
+describe("fetchNewer and history that is not loaded", () => {
+  it("leaves an update below the loaded history alone when older pages exist", async () => {
+    const calls: { before?: number | null; after?: number | null; limit?: number }[] = [];
+    const spy = vi.spyOn(chat, "messages").mockImplementation((_id, opts = {}) => {
+      calls.push(opts);
+      // Only the row asked for by an exact two-sided read exists on this fake server.
+      return Promise.resolve(opts.before === 121 && opts.after === 119 ? [msg(120, "new")] : []);
+    });
+    const qc = new QueryClient();
+    const key = chatKeys.messages("c3");
+    // One full page (200 down to 151): older history exists and is not loaded.
+    const page = Array.from({ length: 50 }, (_, i) => msg(200 - i));
+    qc.setQueryData(key, pages(page));
+
+    await fetchNewer(qc, "c3", 120);
+
+    const after = qc.getQueryData<InfiniteData<ChatMessage[]>>(key)!.pages.flat();
+    expect(after.map((m) => m.seq)).toEqual(page.map((m) => m.seq));
+    expect(calls).toEqual([{ after: 200 }]);
+    spy.mockRestore();
+  });
+
+  it("still reads an update below a short last page (all history is loaded)", async () => {
+    const spy = vi
+      .spyOn(chat, "messages")
+      .mockImplementation((_id, opts = {}) =>
+        Promise.resolve(opts.before === 4 && opts.after === 2 ? [msg(3, "new")] : []),
+      );
+    const qc = new QueryClient();
+    const key = chatKeys.messages("c4");
+    qc.setQueryData(key, pages([msg(5), msg(4), msg(3), msg(2)]));
+    await fetchNewer(qc, "c4", 3);
+    const after = qc.getQueryData<InfiniteData<ChatMessage[]>>(key)!.pages.flat();
+    expect(after.find((m) => m.seq === 3)?.body).toBe("new");
+    spy.mockRestore();
+  });
+});
+
 describe("messagesQuery", () => {
   it("pages back from the lowest seq of a full page, and stops on a short one", () => {
     const q = messagesQuery("c1");
