@@ -7,7 +7,10 @@ name: Keep the free-tier databases awake
 # to browsers; Row Level Security governs what it can read). It talks to Supabase directly rather
 # than through the site, because a request that never reaches the database does not count.
 #
-# uptime (every 15 minutes, launch audit M11): checks the production site's /api/health (which
+# uptime (scheduled every 15 minutes, launch audit M11; GitHub delays and drops scheduled runs in
+# this repository, and in the first day only 5 started, hours apart, so this catches long outages
+# and minute-level alerts need an outside monitor, FOUNDER-TODO short list 6): checks the
+# production site's /api/health (which
 # also reads the schema version, so it fails when the database is down or a deploy outran its
 # migration) and the app's root page. Any check that does not answer 200 within 30 seconds, twice
 # in a row a minute apart, fails the run, and GitHub emails the repository owner about a failed
