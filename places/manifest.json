@@ -1,0 +1,56 @@
+{
+ "attribution": "\u00a9 OpenStreetMap contributors",
+ "license": "ODbL-1.0",
+ "retired": [
+  {
+   "path": "places/v1/178030.45ce57c919eade47.json.gz",
+   "replaced_at": "2026-12-06T18:15:38+00:00"
+  },
+  {
+   "path": "places/v1/178031.32c7d3f6fec3b27a.json.gz",
+   "replaced_at": "2026-12-06T18:15:38+00:00"
+  },
+  {
+   "path": "places/v1/178751.6541438f8d6976b1.json.gz",
+   "replaced_at": "2026-12-06T18:15:38+00:00"
+  }
+ ],
+ "rules": {
+  "bytes": 25552,
+  "path": "rules/v1.937afa285d0bf108.json.gz",
+  "published_at": "2026-12-12T02:51:53+00:00",
+  "rules_version": 1,
+  "sha256": "92be6021c377ba6aa630fbf26b7c57d13187a8f3ef1543f886f60c4a7ff0a8c5"
+ },
+ "tiles": {
+  "178030": {
+   "built_from": "2026-12-06T18:15:23.260514+00:00",
+   "bytes": 115283,
+   "count": 3333,
+   "path": "places/v1/178030.47a404a037cab9d7.json.gz",
+   "published_at": "2026-12-06T18:15:38+00:00",
+   "rules_version": 1,
+   "sha256": "ce1acc1cc4e22612a70f51f30fb8b178075d3a182dd2d174d6175b0bfdc9d34e"
+  },
+  "178031": {
+   "built_from": "2026-12-06T18:15:24.538395+00:00",
+   "bytes": 344087,
+   "count": 9213,
+   "path": "places/v1/178031.d49e882a43ca07b7.json.gz",
+   "published_at": "2026-12-06T18:15:38+00:00",
+   "rules_version": 1,
+   "sha256": "16ed5ef28f4b7c86ef11a919f3018e00edf56e55a3af5d1e69de6b6e00a6a9db"
+  },
+  "178751": {
+   "built_from": "2026-12-06T18:15:27.100982+00:00",
+   "bytes": 137978,
+   "count": 4281,
+   "path": "places/v1/178751.89da9ecb286680bf.json.gz",
+   "published_at": "2026-12-06T18:15:38+00:00",
+   "rules_version": 1,
+   "sha256": "60aceedd6a8edfd93ab09b1c43fb67579af76d1b12552b52cb4b99e647ca73ef"
+  }
+ },
+ "updated_at": "2026-12-12T02:51:53+00:00",
+ "v": 1
+}
