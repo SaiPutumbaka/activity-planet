@@ -1,10 +1,10 @@
 import type { Metadata } from "next";
-import { LEGAL_VERSIONS } from "@ap/core/site";
+import { IMPRESSUM, LEGAL_VERSIONS, impressumReady } from "@ap/core/site";
 
 export const metadata: Metadata = {
   title: "Privacy Policy (draft)",
   description:
-    "The draft privacy policy for Activity Planet: what we collect, how location works, who processes it, how long we keep it, and how to delete your account.",
+    "The draft privacy policy for Activity Planet: what we collect, how location works, who processes it, how long we keep it, how to delete your account, event listings and your rights in the EU and UK.",
 };
 
 /** The version this page shows. Bump it when the text changes. */
@@ -168,6 +168,14 @@ const RETENTION: [string, string, string][] = [
  * page and the footer. Not in effect until an attorney has reviewed it. Lists only data the
  * schema stores and processors the code uses; if either changes, this page changes with it.
  * Wording is for everyone, anywhere (D-040).
+ *
+ * The listings and EU/UK sections follow the EU events findings (conditions 8 and 9): the
+ * Article 14 notice for people named in listings and the controller, lawful bases, transfer and
+ * complaint text. TODO(owner): name a GDPR Article 27 representative in the EU (and a UK
+ * representative under UK GDPR Article 27) once one is appointed, and a DSA Article 13 legal
+ * representative before the app is promoted in the EU; add their contact here and on the
+ * Impressum. TODO: if EU listings are later purged 30 days after the event (findings
+ * condition 7), say so under "How long".
  */
 export default function PrivacyPage() {
   return (
@@ -300,11 +308,16 @@ export default function PrivacyPage() {
 
       <Section title="Imported listings">
         <p>
-          Some plans are imported from public calendars and from Ticketmaster and SeatGeek. Their
-          cover pictures may be loaded directly from the source&rsquo;s own servers (for example
-          Ticketmaster&rsquo;s or SeatGeek&rsquo;s image hosts, or the organizer&rsquo;s website),
-          so that server receives your IP address when you see the picture. Following a listing link
-          takes you to the source under its own privacy policy.
+          Some plans are imported from public calendars and from Ticketmaster and SeatGeek. A cover
+          picture is shown only when the organizer has licensed its pictures to us, and then it may
+          be loaded directly from the organizer&rsquo;s website, which receives your IP address when
+          you see it. Listings from Ticketmaster or SeatGeek, and listings from sources in the EU,
+          EEA and UK, carry no cover picture. Following a listing link takes you to the source under
+          its own privacy policy. What these listings hold about the people named in them is under{" "}
+          <a href="#listings" className={link}>
+            People named in event listings
+          </a>
+          .
         </p>
       </Section>
 
@@ -432,6 +445,124 @@ export default function PrivacyPage() {
         <p>
           Activity Planet is run from the United States and our main data store is there. If you use
           it from elsewhere, your data is transferred to and processed in the United States.
+        </p>
+      </Section>
+
+      <Section id="listings" title="People named in event listings">
+        <p>
+          This part is for people who never signed up but whose name appears in a listing, such as
+          an organizer, a teacher or a speaker. We could not tell you about it individually, so we
+          tell you here.
+        </p>
+        <List
+          items={[
+            [
+              "Where listings come from",
+              <>
+                Public sources only: calendar feeds (ICS and RSS) and event data (schema.org) that
+                venues and organizers publish on their own websites, the Ticketmaster and SeatGeek
+                APIs, city open-data portals, calendars members suggest, and calendars organizers
+                connect themselves. How our collector reads them, and how to block it, is on{" "}
+                <a href="/bot" className={link}>
+                  the ActivityPlanetBot page
+                </a>
+                .
+              </>,
+            ],
+            [
+              "What a listing holds",
+              "The event's title, time, place, price, the organizing group's name, a link to the source and a short excerpt of its description (about 280 characters; about 160 for sources in the EU, EEA and UK). We drop an organizer's name when the source marks the organizer as a private person, and we remove email addresses and phone numbers from excerpts. A name can still appear in an event's title or excerpt, for example a performer's.",
+            ],
+            [
+              "Why",
+              "So people can find things to do near them and go to the organizer's own page to sign up. Our legal basis in the EU, EEA and UK is legitimate interests (GDPR Article 6(1)(f)): listing public events that their organizers published so they would be found. In those countries we list a website's calendar only when it is the venue's or organizer's own, and we respect a site's opt-out from text and data mining.",
+            ],
+            [
+              "Who sees it",
+              "Anyone using the app, and anyone with a share link to a plan made from the listing. The services under Who processes it for us store it for us.",
+            ],
+            [
+              "How long",
+              "Ticketmaster and SeatGeek listings are deleted 7 days after the event ends; when members saved or used one, it stays without its description, picture and price. Listings from other sources stay as past events until they are removed. A removed listing stays removed, even if another calendar lists the same event. If you ask us to remove one, we keep your request's name, email and reason for a year after we close it.",
+            ],
+            [
+              "How to object or have it removed",
+              <>
+                Use{" "}
+                <a href="/bot/remove" className={link}>
+                  the listing removal form
+                </a>{" "}
+                (no account needed) or email{" "}
+                <a href={`mailto:${SUPPORT_EMAIL}`} className={link}>
+                  {SUPPORT_EMAIL}
+                </a>
+                . You can object to a listing, ask what we hold about you, or ask us to correct or
+                delete it. A moderator handles removal requests, usually within 72 hours. Organizers
+                can also claim their listings, then hide single events or stop the listing.
+              </>,
+            ],
+          ]}
+        />
+      </Section>
+
+      <Section id="eu-uk" title="If you are in the EU, EEA or UK">
+        <p>
+          The controller of your personal data is{" "}
+          {impressumReady()
+            ? `${IMPRESSUM.name}, who runs Activity Planet as an individual`
+            : "the person who runs Activity Planet, an individual and not a company"}
+          . Write to{" "}
+          <a href={`mailto:${SUPPORT_EMAIL}`} className={link}>
+            {SUPPORT_EMAIL}
+          </a>
+          {impressumReady() ? (
+            <>
+              ; the postal address is in the{" "}
+              <a href="/impressum" className={link}>
+                Impressum
+              </a>
+            </>
+          ) : null}
+          .
+        </p>
+        <p>Why we may use your data, under the GDPR and the UK GDPR:</p>
+        <List
+          items={[
+            [
+              "To provide the service you signed up for",
+              "Your account, profile, plans, messages, bookings and notifications (contract, Article 6(1)(b)).",
+            ],
+            [
+              "With your consent",
+              "Your device's location and push notifications, which you switch on and can switch off in the app or your device settings at any time (Article 6(1)(a)).",
+            ],
+            [
+              "For safety and to keep the service working",
+              "The age limit, reports and moderation, blocking known abusive images, rate limits and spam checks (legitimate interests, Article 6(1)(f)).",
+            ],
+            [
+              "Event listings",
+              "Listing public events, as described under People named in event listings (legitimate interests, Article 6(1)(f)).",
+            ],
+            [
+              "Where the law requires it",
+              "Keeping evidence of possible child sexual abuse material, handling intimate-image removal requests, and tax and accounting records (legal obligation, Article 6(1)(c)).",
+            ],
+          ]}
+        />
+        <p>
+          Activity Planet is run from the United States, so your data is processed there. Laws in
+          the United States may protect personal data less than yours do.
+        </p>
+        <p>
+          You have the right to access your data, to have it corrected or deleted, to restrict how
+          we use it, to take a copy with you, to object to any use based on legitimate interests,
+          and to withdraw consent at any time without affecting what happened before. To use any of
+          these, email us or use the tools under Your choices and rights. We don&rsquo;t make
+          decisions about you based solely on automated processing that have legal or similarly
+          significant effects. You can also complain to the data protection authority where you live
+          or work, or where you think a breach happened; in the UK that is the Information
+          Commissioner&rsquo;s Office.
         </p>
       </Section>
 

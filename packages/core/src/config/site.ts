@@ -24,7 +24,7 @@ export function resolveUrl(fallback: string, ...candidates: (string | null | und
  */
 export const LEGAL_VERSIONS = {
   terms: "terms 2026-11.2",
-  privacy: "privacy 2026-12.1",
+  privacy: "privacy 2026-12.2",
 } as const;
 
 /** What accept_legal_terms and legal_acceptances accept for each version (migration 77). */
