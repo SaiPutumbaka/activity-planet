@@ -199,7 +199,7 @@ begin
   end if;
 
   -- 3 places for hub a within 15 km of the home (the nearest about 1.1 km away), 1 at about
-  -- 55 km, 1 hidden (status); 2 for the sensitive hub next door.
+  -- 40 km, 1 hidden (status); 2 for the sensitive hub next door.
   for i in 1..3 loop
     insert into public.places (source, source_id, name, kind, location, is_public, status, attribution, rule_ids)
     values ('osm', 'test-acd-' || i || '-' || v_tag, 'ACD Spot ' || i, (select slug from public.place_kinds order by slug limit 1),
@@ -207,7 +207,7 @@ begin
             array[v_rule]);
   end loop;
   insert into public.places (source, source_id, name, kind, location, is_public, status, attribution, rule_ids)
-  values ('osm', 'test-acd-far-' || v_tag, 'ACD Far', (select slug from public.place_kinds order by slug limit 1), pg_temp.pt(-129.00, -60.50), true,
+  values ('osm', 'test-acd-far-' || v_tag, 'ACD Far', (select slug from public.place_kinds order by slug limit 1), pg_temp.pt(-129.00, -60.64), true,
           'active', '© OpenStreetMap contributors', array[v_rule]),
          ('osm', 'test-acd-hid-' || v_tag, 'ACD Hidden', (select slug from public.place_kinds order by slug limit 1), pg_temp.pt(-129.00, -61.02), true,
           'hidden', '© OpenStreetMap contributors', array[v_rule]);
@@ -245,11 +245,14 @@ begin
      and exists (select 1 from jsonb_array_elements(v_r -> 'hubs') x where x ->> 0 = current_setting('test.s')) then
     raise exception 'FAIL a sensitive hub was counted on the home screen';
   end if;
-  -- A wider radius reaches the far one; a point elsewhere finds none.
-  select x into v_row from jsonb_array_elements(public.hub_spots_near(-61.0, -129.0, 60) -> 'hubs') x
+  -- A wider radius reaches the far one (asked for 80 km, capped at 50); a point elsewhere finds none.
+  select x into v_row from jsonb_array_elements(public.hub_spots_near(-61.0, -129.0, 80) -> 'hubs') x
    where x ->> 0 = current_setting('test.a');
   if (v_row ->> 4)::integer <> 4 then
-    raise exception 'FAIL 60 km radius: want 4, got %', v_row;
+    raise exception 'FAIL 50 km radius: want 4, got %', v_row;
+  end if;
+  if (public.hub_spots_near(-61.0, -129.0, 80) ->> 'radius_km')::numeric <> 50 then
+    raise exception 'FAIL the radius is not capped at 50 km';
   end if;
   if jsonb_array_length(public.hub_spots_near(-20.0, -129.0, 15) -> 'hubs') <> 0 then
     raise exception 'FAIL spots counted far from the point';
