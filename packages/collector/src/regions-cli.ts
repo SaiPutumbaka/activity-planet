@@ -3,8 +3,9 @@
 // the collector Edge Function; they print counts, never a region's point.
 //
 //   pnpm --filter collector regions fetch --from https://<ref>.supabase.co/functions/v1/collector \
-//     --out regions.json [--sources-out sources.json] [--all] [--limit 20]
-//       Due collector regions (or every one with --all), zones looked up offline where the row
+//     --out regions.json [--sources-out sources.json] [--all | --new] [--limit 20]
+//       Due collector regions (or every one with --all, or with --new only the member-made ones
+//       never collected yet, for the first-night run, D-046), zones looked up offline where the row
 //       has none, plus the area of every city file that contains one (seeds only). With
 //       --sources-out, the discovered sources the database lists for them (probation, enabled
 //       and paused sources due a retry; migration 46).
@@ -89,6 +90,7 @@ async function main(argv: string[]): Promise<number> {
       out: { type: "string" },
       "sources-out": { type: "string" },
       all: { type: "boolean", default: false },
+      new: { type: "boolean", default: false },
       limit: { type: "string" },
       regions: { type: "string" },
       batches: { type: "string" },
@@ -114,7 +116,8 @@ async function main(argv: string[]): Promise<number> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100)
       throw new Error("--limit must be 1..100");
     const baseUrl = values.from.replace(/\/+$/, "");
-    const resolved = await fetchRegions({ baseUrl, secret, all: values.all, limit });
+    if (values.all && values.new) throw new Error("--all and --new do not go together");
+    const resolved = await fetchRegions({ baseUrl, secret, all: values.all, fresh: values.new, limit });
     const collectorRegions = resolved.map((r) => r.region);
     const cities = loadCities();
     const regions = withCityRegions(collectorRegions, cities);

@@ -24,6 +24,7 @@ export type Route =
   | { kind: "file_rows"; tileId: number; after: string | null; limit: number }
   | { kind: "files_record" }
   | { kind: "regions"; limit: number; all: boolean }
+  | { kind: "regions_new"; limit: number }
   | { kind: "regions_record" }
   | { kind: "sources"; regions: string[] }
   | { kind: "sources_record" }
@@ -75,6 +76,9 @@ function regionList(raw: string | null): string[] | null {
 
 /** collector_regions_due's and collector_regions_record's largest list (migration 45). */
 export const REGIONS_MAX = 100;
+
+/** collector_regions_new's largest list (migration 82). */
+export const REGIONS_NEW_MAX = 20;
 
 /** place_tile_file_page's largest page and place_files_queue's largest list (migration 42). */
 export const FILE_PAGE = 5000;
@@ -128,6 +132,12 @@ export function matchRoute(method: string, url: string): Route {
     const limitRaw = Number(u.searchParams.get("limit") ?? "20");
     const limit = Number.isInteger(limitRaw) ? Math.min(REGIONS_MAX, Math.max(1, limitRaw)) : 20;
     return { kind: "regions", limit, all: u.searchParams.get("due") === "0" };
+  }
+  // Member-made regions never collected yet, for the first-night run (D-046, migration 82).
+  if (method === "GET" && path === "/regions/new") {
+    const limitRaw = Number(u.searchParams.get("limit") ?? "5");
+    const limit = Number.isInteger(limitRaw) ? Math.min(REGIONS_NEW_MAX, Math.max(1, limitRaw)) : 5;
+    return { kind: "regions_new", limit };
   }
   if (method === "POST" && path === "/regions/record") return { kind: "regions_record" };
   // Discovered sources (D-042 slice 7, migration 46).

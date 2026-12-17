@@ -24,6 +24,8 @@
 //   GET  /collector/regions?due=1&limit=20                -> collector_regions_due() (collector
 //                                                            regions not collected today; due=0
 //                                                            for all; D-042 slice 6, migration 45)
+//   GET  /collector/regions/new?limit=5                   -> collector_regions_new() (member-made
+//                                                            regions never collected, migration 82)
 //   POST /collector/regions/record {run_id, regions: [{id, sources, items, timezone?}]}
 //                                                         -> collector_regions_record()
 //   GET  /collector/sources?regions=<ids>                 -> collector_sources_for_regions() (the
@@ -210,6 +212,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
         p_limit: route.limit,
         p_all: route.all,
       });
+      return json({ regions });
+    }
+
+    // First night (D-046): member-made regions created lately and never collected.
+    if (route.kind === "regions_new") {
+      const regions = await rpc("collector_regions_new", { p_limit: route.limit });
       return json({ regions });
     }
 

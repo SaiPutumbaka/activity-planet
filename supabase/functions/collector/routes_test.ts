@@ -357,6 +357,14 @@ Deno.test("regions routes: due list and record (migration 45)", () => {
   assertEquals(matchRoute("GET", `${base}/regions/record`), { kind: "not_found" });
 });
 
+Deno.test("regions/new: the first-night list (migration 82)", () => {
+  assertEquals(matchRoute("GET", `${base}/regions/new`), { kind: "regions_new", limit: 5 });
+  assertEquals(matchRoute("GET", `${base}/regions/new?limit=500`), { kind: "regions_new", limit: 20 });
+  assertEquals(matchRoute("GET", `${base}/regions/new?limit=0`), { kind: "regions_new", limit: 1 });
+  assertEquals(matchRoute("GET", `${base}/regions/new?limit=abc`), { kind: "regions_new", limit: 5 });
+  assertEquals(matchRoute("POST", `${base}/regions/new`), { kind: "not_found" });
+});
+
 Deno.test("regions record body: ids, counts and an optional zone name", () => {
   const id = "0B1C2D3E-4F50-4a6b-8c7d-9e0f1a2b3c4d";
   const ok = parseRegionsRecordBody({

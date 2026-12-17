@@ -19,6 +19,12 @@ name: Collector ingest
 #     and each discovered source's result goes to its lifecycle there (POST
 #     /collector/sources/record): a good run on two separate UTC days switches it on.
 #     "all" does the same for every region, collected today or not.
+#   * region "new" (first night, D-046, migration 82; an hourly schedule, and a dispatch the
+#     database sends on production when a member's home adds a region and the vault holds
+#     github_actions_token): only member-made regions created in the last 14 days that were never
+#     collected (GET /collector/regions/new), at most 5, within 12 minutes, the same steps and the
+#     same daily API budgets. With none it stops after the fetch: no posts, no Eventbrite sync and
+#     no run record, so the hourly check costs a minute of runner time and no API call.
 #   * region "<city id>": one city seed file only (packages/collector/data/cities), as before.
 #   All regions of a run are collected in one pass with one fetcher, so the per-host spacing
 #   (one request per 2 s), robots.txt, the 60-requests-per-host cap and the run deadline hold
@@ -70,7 +76,7 @@ on:
   workflow_dispatch:
     inputs:
       region:
-        description: "due (collector regions not collected today), all (every collector region), or a city seed file id under packages/collector/data/cities (for example atl)"
+        description: "due (collector regions not collected today), all (every collector region), new (member-made regions never collected, the first-night run), or a city seed file id under packages/collector/data/cities (for example atl)"
         type: string
         default: due
       region_limit:
@@ -78,7 +84,7 @@ on:
         type: string
         default: "20"
       max_run_minutes:
-        description: "No request starts after this many minutes (default 30 for due or all, 9 for a city)"
+        description: "No request starts after this many minutes (default 30 for due or all, 12 for new, 9 for a city)"
         type: string
         default: ""
   # A branch other than main can run it before the file reaches main (workflow_dispatch only
@@ -92,12 +98,16 @@ on:
   # Nightly, after the places job (03:17 UTC) and outside the busy US morning hours.
   schedule:
     - cron: "41 5 * * *"
+    # First night (D-046): every hour, region "new" only (see Regions above).
+    - cron: "23 * * * *"
 
 permissions:
   contents: read
 
+# The hourly first-night check has its own group: queued behind the nightly run, a newer pending
+# run would cancel the pending nightly one (GitHub keeps one pending run per group).
 concurrency:
-  group: collector-ingest
+  group: collector-ingest-${{ (github.event.schedule == '23 * * * *' || inputs.region == 'new') && 'new' || 'main' }}
   cancel-in-progress: false
 
 env:
@@ -123,8 +133,10 @@ jobs:
           IN_LIMIT: ${{ inputs.region_limit }}
           IN_MINUTES: ${{ inputs.max_run_minutes }}
           PROD_VAR: ${{ vars.COLLECTOR_PRODUCTION }}
+          SCHEDULE: ${{ github.event.schedule }}
         run: |
           region="${IN_REGION:-due}"
+          if [ "$EVENT" = "schedule" ] && [ "$SCHEDULE" = "23 * * * *" ]; then region=new; IN_LIMIT=5; fi
           limit="${IN_LIMIT:-20}"
           minutes="${IN_MINUTES:-}"
           if [ "$EVENT" = "push" ]; then
@@ -140,7 +152,11 @@ jobs:
             ""|*[!0-9]*) echo "Refusing region_limit: $limit"; exit 1 ;;
           esac
           if [ "$limit" -lt 1 ] || [ "$limit" -gt 100 ]; then echo "region_limit must be 1..100"; exit 1; fi
-          if [ "$region" = "due" ] || [ "$region" = "all" ]; then
+          if [ "$region" = "new" ]; then
+            mode=regions
+            minutes="${minutes:-12}"
+            if [ "$limit" -gt 20 ]; then limit=5; fi
+          elif [ "$region" = "due" ] || [ "$region" = "all" ]; then
             mode=regions
             minutes="${minutes:-30}"
           else
@@ -235,6 +251,7 @@ jobs:
           if [ "$FROM" = "production" ]; then ref="$PROD_PROJECT_REF"; secret="$PROD_COLLECTOR_SECRET"; else ref="$STAGING_PROJECT_REF"; secret="$STAGING_COLLECTOR_SECRET"; fi
           all=""
           if [ "$REGION" = "all" ]; then all="--all"; fi
+          if [ "$REGION" = "new" ]; then all="--new"; fi
           COLLECTOR_SECRET="$secret" pnpm --silent --filter collector regions fetch \
             --from "https://$ref.supabase.co/functions/v1/collector" $all --limit "$LIMIT" \
             --out "$GITHUB_WORKSPACE/work/regions.json" --sources-out "$GITHUB_WORKSPACE/work/sources.json"
@@ -400,7 +417,7 @@ jobs:
       # them itself, so their tokens never leave Supabase. Without its keys it answers
       # {"skipped":"no key"}; a project without the function answers 404. Counts only.
       - name: Eventbrite, sync connected accounts
-        if: steps.mode.outputs.mode == 'regions'
+        if: steps.mode.outputs.mode == 'regions' && steps.mode.outputs.region != 'new'
         continue-on-error: true
         env:
           PRODUCTION: ${{ steps.mode.outputs.production }}
@@ -422,7 +439,7 @@ jobs:
       # The run's record for the health panel (migration 63, collector_job_runs): counts only, on
       # the project the regions came from. An older function answers 404, which is ignored.
       - name: Record the run
-        if: always() && steps.mode.outputs.run_id != ''
+        if: always() && steps.mode.outputs.run_id != '' && !(steps.mode.outputs.region == 'new' && steps.regions.outputs.collector_regions == '0')
         env:
           FROM: ${{ steps.mode.outputs.regions_from }}
           RUN_ID: ${{ steps.mode.outputs.run_id }}
