@@ -60,8 +60,16 @@ export default function BotPage() {
         </ul>
         <p className="text-text-2">
           From each event it keeps the facts (title, time, place, price, organizer and the link), a
-          short excerpt of up to about 300 characters, and a link back to your page so people sign
-          up with you. It does not copy images unless you license them to us.
+          short excerpt of up to about 280 characters, and a link back to your page so people sign
+          up with you. It does not copy images unless you license them to us. It leaves out an
+          organizer the event data marks as a private person, and removes email addresses and phone
+          numbers from excerpts.
+        </p>
+        <p className="text-text-2">
+          For sites in the EU, EEA and UK it does less: it lists only a venue&rsquo;s or
+          organizer&rsquo;s own calendar (never a ticket shop, listings portal, newspaper or tourism
+          calendar), keeps excerpts to about 160 characters, shows no images at all, and names an
+          organizer only when it is an organization or the site itself.
         </p>
       </section>
 
@@ -127,6 +135,16 @@ export default function BotPage() {
         <p className="text-text-2">
           To keep it off only part of your site, disallow just those paths. Blocking the bot stops
           new reads; to take down what is already listed, use the removal form below.
+        </p>
+        <p className="text-text-2">
+          For sites in the EU, EEA and UK it also respects a reservation of text and data mining
+          rights, and stops reading the site when it finds one: the{" "}
+          <code className="font-mono text-sm">tdm-reservation: 1</code> header or meta tag, a
+          reserving rule in <code className="font-mono text-sm">/.well-known/tdmrep.json</code>, a
+          disallow in <code className="font-mono text-sm">/ai.txt</code>, a{" "}
+          <code className="font-mono text-sm">noai</code> robots directive, or a robots.txt that
+          blocks common AI and data-mining crawlers (such as GPTBot, CCBot or Google-Extended) from
+          the whole site or the page. If it cannot read those files, it does not read the site.
         </p>
       </section>
 
