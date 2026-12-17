@@ -1,5 +1,6 @@
 import type { MetadataRoute } from "next";
 
+import { impressumReady } from "@/lib/impressum";
 import { siteUrl } from "@/lib/site";
 
 /**
@@ -23,5 +24,9 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { url: `${site}/safety/intimate-images`, changeFrequency: "yearly", priority: 0.3 },
     { url: `${site}/bot`, changeFrequency: "monthly", priority: 0.3 },
     { url: `${site}/bot/remove`, changeFrequency: "yearly", priority: 0.3 },
+    // Listed only once published (IMPRESSUM_ADDRESS in @ap/core/site); until then it is a 404.
+    ...(impressumReady()
+      ? [{ url: `${site}/impressum`, changeFrequency: "yearly" as const, priority: 0.2 }]
+      : []),
   ];
 }

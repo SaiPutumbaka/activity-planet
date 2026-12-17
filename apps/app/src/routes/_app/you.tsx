@@ -5,6 +5,7 @@ import { ChevronRight } from "lucide-react";
 import { toast } from "sonner";
 import { AppIcon } from "@ap/ui/brand";
 import { formatKm } from "@ap/core/locale";
+import { impressumReady } from "@ap/core/site";
 
 import { LocationSheet } from "@/components/feed/location-sheet";
 import { ChatsButton } from "@/components/shell/chats-button";
@@ -422,6 +423,12 @@ function YouPage() {
             <a href={`${SITE_URL}/safety`} className="underline-offset-2 hover:underline">
               Safety
             </a>
+            {/* Only once the Impressum's postal address is filled (@ap/core/site). */}
+            {impressumReady() ? (
+              <a href={`${SITE_URL}/impressum`} className="underline-offset-2 hover:underline">
+                Impressum
+              </a>
+            ) : null}
           </p>
         </footer>
       </main>

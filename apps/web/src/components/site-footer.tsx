@@ -1,6 +1,11 @@
 import Link from "next/link";
 
-/** Every page's way out (launch audit L20): home, help and the legal pages, on one line. */
+import { impressumReady } from "@/lib/impressum";
+
+/**
+ * Every page's way out (launch audit L20): home, help and the legal pages, on one line. The
+ * Impressum link shows only once the Impressum is ready to publish.
+ */
 const LINKS = [
   ["/", "Activity Planet"],
   ["/support", "Help and contact"],
@@ -8,6 +13,8 @@ const LINKS = [
   ["/guidelines", "Community Guidelines"],
   ["/terms", "Terms"],
   ["/privacy", "Privacy"],
+  // The Impressum joins only once its postal address is filled (IMPRESSUM_ADDRESS, @ap/core/site).
+  ...(impressumReady() ? ([["/impressum", "Impressum"]] as const) : []),
 ] as const;
 
 export function SiteFooter() {
