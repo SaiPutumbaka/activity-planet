@@ -26,6 +26,7 @@ import { notificationPrefsQuery } from "@/lib/notifications";
 import { profileQuery } from "@/lib/profile";
 import { recPrefsQuery, useSetRecPrefs } from "@/lib/recs";
 import { myBlocksQuery } from "@/lib/safety";
+import { shareInvite } from "@/lib/share";
 import { SITE_URL } from "@/lib/site";
 import { setThemePreference, useThemePreference, type ThemePreference } from "@/lib/theme";
 import { DISTANCE_UNIT } from "@/lib/units";
@@ -129,6 +130,19 @@ function YouPage() {
         </section>
 
         <InstallCard placement="you" persistent />
+
+        {/* Word of mouth (D-046): the same /join link for everyone, with the member's handle. */}
+        <section className="flex flex-col gap-2">
+          <h3 className="text-[13px] font-bold uppercase tracking-[0.08em] text-text-3">Friends</h3>
+          <div className="divide-y divide-border overflow-hidden rounded-card border border-border">
+            <ButtonRow
+              onClick={() => void shareInvite(profile.handle)}
+              label="Invite friends"
+              hint="Share a link to join Activity Planet, wherever they live"
+              value="Share"
+            />
+          </div>
+        </section>
 
         <section className="flex flex-col gap-2">
           <h3 className="text-[13px] font-bold uppercase tracking-[0.08em] text-text-3">
