@@ -4,6 +4,8 @@
 // A 4xx robots.txt means no rules; 5xx or a network failure means everything is disallowed
 // until it can be read (RFC 9309 2.3.1.3 and 2.3.1.4).
 
+import { robotsTdm } from "./tdm.ts";
+
 export const BOT_TOKEN = "activityplanetbot";
 
 interface Rule {
@@ -24,6 +26,11 @@ export interface Robots {
   crawlDelaySec: number | null;
   /** robots.txt could not be read (5xx or network): nothing is fetched from the host. */
   unavailable?: boolean;
+  /**
+   * EU sources only (policy/tdm.ts): the data-mining crawler whose group disallows the URL, or
+   * "content-signal" for Content-Signal: search=no; null when nothing reserves it.
+   */
+  tdmReserved?(url: string): string | null;
 }
 
 function patternToRegExp(path: string): RegExp {
@@ -86,8 +93,10 @@ export function parseRobots(text: string, token: string = BOT_TOKEN): Robots {
   const rules = chosen.flatMap((g) => g.rules);
   const delays = chosen.map((g) => g.crawlDelaySec).filter((d): d is number => d !== null);
 
+  const tdm = robotsTdm(text);
   return {
     crawlDelaySec: delays.length ? Math.max(...delays) : null,
+    tdmReserved: tdm,
     isAllowed(url: string): boolean {
       let target: string;
       try {
