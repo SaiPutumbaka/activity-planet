@@ -10,6 +10,7 @@ import { AttendancePromptCard } from "@/components/events/attendance-prompt-card
 import { EventCard } from "@/components/events/event-card";
 import { GuidelinesSheet } from "@/components/events/guidelines-sheet";
 import { useRsvp } from "@/components/events/use-rsvp";
+import { HubSpotsCard } from "@/components/feed/hub-spots-card";
 import { ImportedShelf } from "@/components/feed/imported-shelf";
 import { ForYouRow } from "@/components/recs/for-you-row";
 import { HubsYouMayLike } from "@/components/recs/hubs-you-may-like";
@@ -28,6 +29,7 @@ import { feedQuery } from "@/lib/events";
 import { cn } from "@/lib/cn";
 import { areasQuery, feedPrefsQuery, setMyTimezone, useFeedOrigin } from "@/lib/location";
 import { myHubsQuery } from "@/lib/profile";
+import { shareInvite } from "@/lib/share";
 import { DISTANCE_UNIT } from "@/lib/units";
 
 const appRoute = getRouteApi("/_app");
@@ -87,13 +89,13 @@ function HomePage() {
           <p className="text-text-2">Here's what's happening around you.</p>
         </section>
 
-        <Feed userId={session.user.id} />
+        <Feed userId={session.user.id} handle={profile.handle} />
       </main>
     </>
   );
 }
 
-function Feed({ userId }: { userId: string }) {
+function Feed({ userId, handle }: { userId: string; handle: string }) {
   const search = Route.useSearch();
   const navigate = useNavigate({ from: "/" });
   const origin = useFeedOrigin(userId);
@@ -239,6 +241,11 @@ function Feed({ userId }: { userId: string }) {
 
           <ForYouRow origin={recOrigin} hidden={filtered} />
 
+          {groups.sections.length === 0 && !filtered ? (
+            // No plans near the viewer: the places for their hubs nearby (D-046), above the nudge.
+            <HubSpotsCard userId={userId} point={origin.point} />
+          ) : null}
+
           {groups.sections.length === 0 ? (
             filtered ? (
               <EmptyState
@@ -256,9 +263,14 @@ function Feed({ userId }: { userId: string }) {
               // Listings below, but no plans from people yet: a nudge, not "it's quiet".
               <div className="flex flex-col items-start gap-3 rounded-card border border-border bg-surface-2 px-4 py-4">
                 <p className="text-[15px] font-semibold">No plans from people yet. Post one.</p>
-                <Link to="/post" className={buttonVariants({ variant: "secondary" })}>
-                  Post a plan
-                </Link>
+                <div className="flex flex-wrap gap-2">
+                  <Link to="/post" className={buttonVariants({ variant: "secondary" })}>
+                    Post a plan
+                  </Link>
+                  <Button variant="ghost" onClick={() => void shareInvite(handle)}>
+                    Invite friends
+                  </Button>
+                </div>
               </div>
             ) : (
               <EmptyState
@@ -273,6 +285,9 @@ function Feed({ userId }: { userId: string }) {
                     <Link to="/hubs" className={buttonVariants({ variant: "ghost" })}>
                       Browse hubs
                     </Link>
+                    <Button variant="ghost" onClick={() => void shareInvite(handle)}>
+                      Invite friends
+                    </Button>
                     <Link to="/suggest-calendar" className={buttonVariants({ variant: "ghost" })}>
                       Suggest a calendar
                     </Link>
