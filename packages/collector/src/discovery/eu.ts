@@ -178,3 +178,55 @@ export function candidateGate(
     return { gated: true, country: own };
   return { gated: false, country: zoneCountry(zones[0]) ?? own };
 }
+
+/**
+ * Whether the EU source rules apply in a region (docs/legal EU findings, conditions 1 to 5):
+ * its zone is a gated country's or an unlisted European zone, or the zone at its centre or at
+ * any of eight points on its edge is (a Basel region in Europe/Zurich reaches Germany and
+ * France), or a zone cannot be read there (fail closed). Unlike euGated this does not depend on
+ * euGate.enabled: the rules hold for every source in such a region, whether automatic discovery
+ * is on or off.
+ */
+export function regionInEu(
+  region: { lat: number; lng: number; radiusKm: number; timezone?: string | null },
+  countries: string[],
+): boolean {
+  const gate = { countries };
+  if (region.timezone && zoneGated(region.timezone, gate)) return true;
+  const points: [number, number][] = [[region.lat, region.lng]];
+  const r = Math.max(0, region.radiusKm);
+  if (r > 0) {
+    const cos = Math.max(0.05, Math.cos((region.lat * Math.PI) / 180));
+    for (let i = 0; i < 8; i++) {
+      const a = (i * Math.PI) / 4;
+      points.push([
+        Math.max(-90, Math.min(90, region.lat + (r * Math.cos(a)) / 111.32)),
+        region.lng + (r * Math.sin(a)) / (111.32 * cos),
+      ]);
+    }
+  }
+  for (const [la, ln] of points) {
+    const z = zoneOf(la, ((((ln + 180) % 360) + 360) % 360) - 180);
+    if (z === null) {
+      // Open sea has a zone too (Etc/GMT...): no zone at all means the lookup failed.
+      return true;
+    }
+    if (zoneGated(z, gate)) return true;
+  }
+  return false;
+}
+
+/** Country-code top-level domains of the gated countries (GB is .uk), plus .eu. */
+export function euTlds(countries: string[]): Set<string> {
+  const out = new Set<string>(["eu"]);
+  for (const c of countries) out.add(c === "GB" ? "uk" : c.toLowerCase());
+  if (countries.includes("GB")) out.add("gb");
+  if (countries.includes("FR")) for (const t of ["gp", "mq", "gf", "re", "yt", "mf"]) out.add(t);
+  return out;
+}
+
+/** Whether a host is under a gated country's top-level domain (or .eu). */
+export function hostInEu(host: string, countries: string[]): boolean {
+  const tld = host.toLowerCase().replace(/\.$/, "").split(".").pop() ?? "";
+  return euTlds(countries).has(tld);
+}
