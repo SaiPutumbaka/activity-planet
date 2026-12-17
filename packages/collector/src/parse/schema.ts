@@ -232,6 +232,14 @@ function toRaw(o: Obj, byId: Map<string, Obj>, opts: SchemaOptions): RawEvent | 
       : organizer && typeof organizer === "object"
         ? firstStr((organizer as Obj).name)
         : null;
+  // A Person organizer is a private individual's name: never kept (normalize.ts hostFor). Any
+  // other declared type is an organization; a bare string or an untyped object says nothing.
+  const orgTypes = organizer && typeof organizer === "object" ? types(organizer as Obj) : [];
+  const hostKind: RawEvent["hostKind"] = orgTypes.includes("Person")
+    ? "person"
+    : orgTypes.length > 0
+      ? "org"
+      : null;
   const { isFree, priceText } =
     o.isAccessibleForFree === true || o.isAccessibleForFree === "true"
       ? { isFree: true, priceText: null }
@@ -265,6 +273,7 @@ function toRaw(o: Obj, byId: Map<string, Obj>, opts: SchemaOptions): RawEvent | 
     priceText,
     categories,
     host,
+    hostKind,
     imageUrl: httpsUrl(imageUrl, opts.pageUrl),
     sourceUrl: opts.pageUrl,
   };

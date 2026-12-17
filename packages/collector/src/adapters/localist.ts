@@ -104,6 +104,7 @@ export function parseLocalist(body: string, sourceUrl: string): LocalistParsed {
         priceText: free === false && cost ? cost : null,
         categories,
         host: names(e.departments)[0] ?? str(e.group_name),
+        hostKind: "org",
         imageUrl: httpsUrl(e.photo_url),
         sourceUrl,
       });

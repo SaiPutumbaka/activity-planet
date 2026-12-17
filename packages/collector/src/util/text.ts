@@ -149,3 +149,56 @@ export function pick(obj: unknown, path: string): unknown {
   }
   return cur;
 }
+
+// Contact details in event text (condition 5 of the EU findings, applied in every region): an
+// excerpt keeps what the event is, never how to reach a person. Email addresses (also the
+// "name [at] example [dot] de" spellings common on German sites) and phone numbers go, with the
+// label in front of them ("Tel.:", "E-Mail:"). Dates, times, prices and years stay: a number is
+// taken for a phone only with a leading + or (, a phone label, or a national layout (US
+// 404-555-0123, a 0-prefixed area code with at least 7 digits in all), never with a colon.
+
+const CONTACT_LABEL =
+  "(?:(?:e-?mail|mail|email-adresse|kontakt|contact|tel(?:efon|ephone)?|phone|fon|mobil(?:e|telefon)?|handy|fax|whats-?app|call|ruf(?:\\s+an)?)\\.?\\s*:?\\s*)?";
+const EMAIL = new RegExp(
+  `${CONTACT_LABEL}(?:mailto:)?[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\\.[A-Z0-9-]+)*\\.[A-Z]{2,24}\\b`,
+  "gi",
+);
+const EMAIL_SPELLED = new RegExp(
+  `${CONTACT_LABEL}[A-Z0-9._%+-]+\\s*(?:\\[at\\]|\\(at\\)|\\{at\\}|\\[ät\\]|\\(ät\\)|\\s\\[?@\\]?\\s)\\s*[A-Z0-9-]+(?:\\s*(?:\\[dot\\]|\\(dot\\)|\\{dot\\}|\\[punkt\\]|\\(punkt\\)|\\.)\\s*[A-Z0-9-]+)+`,
+  "gi",
+);
+const PHONE_LABELLED =
+  /(?:tel(?:efon|ephone)?|phone|fon|mobil(?:e|telefon)?|handy|fax|whats-?app|call|ruf(?:\s+an)?|hotline)\.?\s*:?\s*(?:\+|00)?[\d(][\d\s()./-]{4,}\d/gi;
+const PHONE_INTL = /(?:\+|\b00)\d{1,3}[\s./-]?(?:\(0?\d{1,5}\)[\s./-]?)?\d[\d\s./-]{4,}\d/g;
+const PHONE_US = /(?:\(\d{3}\)\s?|\b\d{3}[.-])\d{3}[.-]\d{4}\b/g;
+const PHONE_NATIONAL = /\b0\d{2,5}(?:\s?\/\s?|[\s-])\d{3,}(?:[\s-]\d{1,6})*\b/g;
+
+const digits = (s: string) => s.replace(/\D/g, "").length;
+
+/** Text with email addresses and phone numbers (and their labels) removed. */
+export function scrubContacts(text: string): string {
+  if (!text) return text;
+  const phone = (min: number) => (m: string) => {
+    const n = digits(m);
+    return n >= min && n <= 16 ? " " : m;
+  };
+  const out = text
+    .replace(EMAIL, " ")
+    .replace(EMAIL_SPELLED, " ")
+    .replace(PHONE_LABELLED, phone(6))
+    .replace(PHONE_INTL, phone(8))
+    .replace(PHONE_US, phone(10))
+    .replace(PHONE_NATIONAL, phone(7));
+  if (out === text) return text;
+  return out
+    .replace(/[ \t]+/g, " ")
+    .replace(/\s+([,.;:!?)])/g, "$1")
+    .replace(/(?:\(\s*\)|\[\s*\])/g, "")
+    .replace(/(?:^|\s)(?:or|oder|und|and|,|;|:|\/|-|–)(?=\s*(?:[.;,]|$))/gim, "")
+    .replace(/(?:\s*[,;:/–-])+\s*(?=[.!?]|$)/gm, "")
+    .replace(/([?!.])[.,;:]+/g, "$1")
+    .replace(/ {2,}/g, " ")
+    .replace(/ *\n */g, "\n")
+    .replace(/^[\s,.;:/–—-]+$/, "")
+    .trim();
+}

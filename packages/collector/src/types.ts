@@ -137,6 +137,13 @@ export interface RawEvent {
   priceText?: string | null;
   categories?: string[];
   host?: string | null;
+  /**
+   * What the source says the host is: "person" (a schema.org Person organizer: never kept),
+   * "org" (a schema.org organization, a Localist department or group), or null when it does not
+   * say (an ICS ORGANIZER's CN, a plain-text organizer): in the EU such a host is kept only when it
+   * is the site's own name (EU findings, condition 5).
+   */
+  hostKind?: "person" | "org" | null;
   imageUrl?: string | null;
   /** Where the event was read (feed or page URL), for raw and debugging. */
   sourceUrl: string;

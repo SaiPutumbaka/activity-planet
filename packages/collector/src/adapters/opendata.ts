@@ -163,6 +163,7 @@ function rowToRaw(
     lng,
     categories: [...(seed.categories ?? []), ...(category ? [category] : [])],
     host: seed.host_org ?? null,
+    hostKind: "org",
     sourceUrl,
   };
 }
