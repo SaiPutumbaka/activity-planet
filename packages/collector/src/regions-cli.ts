@@ -117,7 +117,13 @@ async function main(argv: string[]): Promise<number> {
       throw new Error("--limit must be 1..100");
     const baseUrl = values.from.replace(/\/+$/, "");
     if (values.all && values.new) throw new Error("--all and --new do not go together");
-    const resolved = await fetchRegions({ baseUrl, secret, all: values.all, fresh: values.new, limit });
+    const resolved = await fetchRegions({
+      baseUrl,
+      secret,
+      all: values.all,
+      fresh: values.new,
+      limit,
+    });
     const collectorRegions = resolved.map((r) => r.region);
     const cities = loadCities();
     const regions = withCityRegions(collectorRegions, cities);

@@ -123,53 +123,58 @@ Deno.test("London: the home sits on the tile edge; both tiles are ordered around
   );
 });
 
-Deno.test("London: every request is biased to the home; the edge neighbour is filled too", async () => {
-  const db = fakeDb(
-    plan({
-      tiles: [
-        { id: LONDON_TILE, bbox: LONDON_BBOX, focus: [-0.1, 51.5], max_requests: 8 },
-        { id: LONDON_SOUTH, bbox: LONDON_SOUTH_BBOX, focus: [-0.1, 51.5], max_requests: 4 },
-      ],
-      categories: [["sport.pitch", 43]],
-    }),
-  );
-  const urls: string[] = [];
-  const r = await runFill({
-    key: "k",
-    rpc: db.rpc,
-    fetch: (url) => {
-      urls.push(url);
-      const u = new URL(url);
-      const south = u.searchParams.get("filter") === `rect:${LONDON_SOUTH_BBOX.join(",")}`;
-      // A full page every time: the cap, not the data, ends each tile.
-      const n = urls.length;
-      const features = Array.from({ length: 100 }, (_, i) =>
-        feature(
-          {
-            place_id: `l${n}-${i}`,
-            name: `Court ${n}-${i}`,
-            lat: south ? 51.49 - i * 0.0005 : 51.51 + i * 0.0005,
-            lon: -0.1,
-          },
-          { osm_id: n * 1000 + i },
-        ),
-      );
-      return Promise.resolve(new Response(JSON.stringify({ features })));
-    },
-    sleep: noSleep,
-    log: quiet,
-  });
-  assert(urls.every((u) => new URL(u).searchParams.get("bias") === "proximity:-0.1,51.5"));
-  const perTile = r.tiles.map((t) => [t.tile_id, t.requests, t.outcome]);
-  assertEquals(perTile, [
-    [LONDON_TILE, 8, "filled"],
-    [LONDON_SOUTH, 4, "filled"],
-  ]);
-  // Rows go to the tile they are in: none dropped as outside the tile.
-  assert(r.tiles.every((t) => !t.dropped.outside_tile));
-  const finished = db.calls.filter(([n]) => n === "finish_place_tile").map(([, a]) => a.p_tile_id);
-  assertEquals(finished, [LONDON_TILE, LONDON_SOUTH]);
-});
+Deno.test(
+  "London: every request is biased to the home; the edge neighbour is filled too",
+  async () => {
+    const db = fakeDb(
+      plan({
+        tiles: [
+          { id: LONDON_TILE, bbox: LONDON_BBOX, focus: [-0.1, 51.5], max_requests: 8 },
+          { id: LONDON_SOUTH, bbox: LONDON_SOUTH_BBOX, focus: [-0.1, 51.5], max_requests: 4 },
+        ],
+        categories: [["sport.pitch", 43]],
+      }),
+    );
+    const urls: string[] = [];
+    const r = await runFill({
+      key: "k",
+      rpc: db.rpc,
+      fetch: (url) => {
+        urls.push(url);
+        const u = new URL(url);
+        const south = u.searchParams.get("filter") === `rect:${LONDON_SOUTH_BBOX.join(",")}`;
+        // A full page every time: the cap, not the data, ends each tile.
+        const n = urls.length;
+        const features = Array.from({ length: 100 }, (_, i) =>
+          feature(
+            {
+              place_id: `l${n}-${i}`,
+              name: `Court ${n}-${i}`,
+              lat: south ? 51.49 - i * 0.0005 : 51.51 + i * 0.0005,
+              lon: -0.1,
+            },
+            { osm_id: n * 1000 + i },
+          ),
+        );
+        return Promise.resolve(new Response(JSON.stringify({ features })));
+      },
+      sleep: noSleep,
+      log: quiet,
+    });
+    assert(urls.every((u) => new URL(u).searchParams.get("bias") === "proximity:-0.1,51.5"));
+    const perTile = r.tiles.map((t) => [t.tile_id, t.requests, t.outcome]);
+    assertEquals(perTile, [
+      [LONDON_TILE, 8, "filled"],
+      [LONDON_SOUTH, 4, "filled"],
+    ]);
+    // Rows go to the tile they are in: none dropped as outside the tile.
+    assert(r.tiles.every((t) => !t.dropped.outside_tile));
+    const finished = db.calls
+      .filter(([n]) => n === "finish_place_tile")
+      .map(([, a]) => a.p_tile_id);
+    assertEquals(finished, [LONDON_TILE, LONDON_SOUTH]);
+  },
+);
 
 Deno.test("max_requests: a bad value falls back to the cap", async () => {
   for (const [asked, want] of [
@@ -213,7 +218,10 @@ Deno.test("unnamed courts: kept with the extract's name only when open to the pu
   // A named shop is never renamed; an unnamed one is still dropped.
   assertEquals(
     featureRow(
-      feature({ name: "" }, { name: "", leisure: undefined, sport: undefined, amenity: "cafe", access: "yes" }),
+      feature(
+        { name: "" },
+        { name: "", leisure: undefined, sport: undefined, amenity: "cafe", access: "yes" },
+      ),
       FREIBURG,
       rules,
     ),

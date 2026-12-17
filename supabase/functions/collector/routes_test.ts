@@ -359,9 +359,15 @@ Deno.test("regions routes: due list and record (migration 45)", () => {
 
 Deno.test("regions/new: the first-night list (migration 82)", () => {
   assertEquals(matchRoute("GET", `${base}/regions/new`), { kind: "regions_new", limit: 5 });
-  assertEquals(matchRoute("GET", `${base}/regions/new?limit=500`), { kind: "regions_new", limit: 20 });
+  assertEquals(matchRoute("GET", `${base}/regions/new?limit=500`), {
+    kind: "regions_new",
+    limit: 20,
+  });
   assertEquals(matchRoute("GET", `${base}/regions/new?limit=0`), { kind: "regions_new", limit: 1 });
-  assertEquals(matchRoute("GET", `${base}/regions/new?limit=abc`), { kind: "regions_new", limit: 5 });
+  assertEquals(matchRoute("GET", `${base}/regions/new?limit=abc`), {
+    kind: "regions_new",
+    limit: 5,
+  });
   assertEquals(matchRoute("POST", `${base}/regions/new`), { kind: "not_found" });
 });
 

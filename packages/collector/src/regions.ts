@@ -237,7 +237,9 @@ export async function fetchRegions(
   checkService(opts);
   // fresh (D-046, migration 82): member-made regions never collected yet, for the first-night run.
   const limit = Math.min(opts.fresh ? MAX_NEW_REGIONS : MAX_REGIONS, Math.max(1, opts.limit ?? 20));
-  const path = opts.fresh ? `/regions/new?limit=${limit}` : `/regions?due=${opts.all ? 0 : 1}&limit=${limit}`;
+  const path = opts.fresh
+    ? `/regions/new?limit=${limit}`
+    : `/regions?due=${opts.all ? 0 : 1}&limit=${limit}`;
   const { status, body } = await call(opts, path);
   const rows = (body as { regions?: unknown })?.regions;
   if (status !== 200 || !Array.isArray(rows))

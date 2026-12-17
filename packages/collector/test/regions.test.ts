@@ -187,15 +187,21 @@ describe("collector regions (D-042 slice 6)", () => {
         return new Response(JSON.stringify({ regions: [row({ last_collected_at: null })] }));
       return new Response("", { status: 500 });
     }) as typeof fetch;
-    const regions = await fetchRegions({ baseUrl: BASE, secret: SECRET, fetch: f, fresh: true, limit: 50 });
+    const regions = await fetchRegions({
+      baseUrl: BASE,
+      secret: SECRET,
+      fetch: f,
+      fresh: true,
+      limit: 50,
+    });
     expect(regions.map((r) => r.region.id)).toEqual([ID_LEIPZIG]);
     expect(urls).toEqual([`${BASE}/regions/new?limit=20`]);
     await fetchRegions({ baseUrl: BASE, secret: SECRET, fetch: f, fresh: true });
     expect(urls[1]).toBe(`${BASE}/regions/new?limit=20`);
     const g = (async () => new Response("{}", { status: 404 })) as unknown as typeof fetch;
-    await expect(fetchRegions({ baseUrl: BASE, secret: SECRET, fetch: g, fresh: true })).rejects.toThrow(
-      "GET /regions/new failed: 404",
-    );
+    await expect(
+      fetchRegions({ baseUrl: BASE, secret: SECRET, fetch: g, fresh: true }),
+    ).rejects.toThrow("GET /regions/new failed: 404");
   });
 
   it("runs a discovered seed as its region's source, and API adapters only for collector regions", async () => {
