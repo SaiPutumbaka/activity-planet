@@ -10,6 +10,7 @@ import { AttendancePromptCard } from "@/components/events/attendance-prompt-card
 import { EventCard } from "@/components/events/event-card";
 import { GuidelinesSheet } from "@/components/events/guidelines-sheet";
 import { useRsvp } from "@/components/events/use-rsvp";
+import { HubSpotsCard } from "@/components/feed/hub-spots-card";
 import { ImportedShelf } from "@/components/feed/imported-shelf";
 import { ForYouRow } from "@/components/recs/for-you-row";
 import { HubsYouMayLike } from "@/components/recs/hubs-you-may-like";
@@ -238,6 +239,11 @@ function Feed({ userId }: { userId: string }) {
           ) : null}
 
           <ForYouRow origin={recOrigin} hidden={filtered} />
+
+          {groups.sections.length === 0 && !filtered ? (
+            // No plans near the viewer: the places for their hubs nearby (D-046), above the nudge.
+            <HubSpotsCard userId={userId} point={origin.point} />
+          ) : null}
 
           {groups.sections.length === 0 ? (
             filtered ? (
