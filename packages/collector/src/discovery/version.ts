@@ -1,6 +1,6 @@
 // The probe code's hash (migration 47): the gate's pass is good only for the code that earned it.
 // Every TypeScript file under src/ (the probe reads through the collector's own fetcher, parsers
-// and filters) and the discovery and denylist data, by path, sha256, first 32 hex. A change to any
+// and filters) and the discovery, denylist and EU policy data, by path, sha256, first 32 hex. A change to any
 // of them needs a new Atlanta gate run before the probe may read candidates again.
 
 import { createHash } from "node:crypto";
@@ -25,6 +25,7 @@ export function probeHash(root: string = ROOT): string {
     ...files(join(root, "src")),
     join(root, "data", "discovery.json"),
     join(root, "data", "denylist.json"),
+    join(root, "data", "eu-policy.json"),
   ]
     .map((p) => relative(root, p).split("\\").join("/"))
     .sort();
