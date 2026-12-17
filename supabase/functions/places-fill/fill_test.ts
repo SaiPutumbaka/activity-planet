@@ -3,7 +3,9 @@ import { assert, assertEquals } from "jsr:@std/assert@1.0.19";
 import {
   categoryGroups,
   CREDITS_PER_PAGE,
+  fallbackName,
   featureRow,
+  focusOf,
   MAX_REQUESTS_PER_TILE,
   type Plan,
   placesUrl,
@@ -66,8 +68,10 @@ Deno.test("category groups: broad ones dropped, round-robin order, most used fir
     ["Bad Category", 3],
     ["unknown.thing", 3],
   ]);
+  // Migration 82: courts and fields have their own group, right after sport.
   assertEquals(groups, [
-    ["sport.fitness", "sport.pitch"],
+    ["sport.fitness"],
+    ["sport.pitch"],
     ["activity.sport_club"],
     ["ski"],
     ["education.library"],
@@ -83,7 +87,142 @@ Deno.test("places url: categories, rect filter, page, key", () => {
   assertEquals(u.searchParams.get("limit"), "100");
   assertEquals(u.searchParams.get("offset"), "100");
   assertEquals(u.searchParams.get("apiKey"), "k");
+  // Without a focus the results are ordered around the tile centre.
+  assertEquals(u.searchParams.get("bias"), "proximity:7.75,47.75");
   assertEquals(CREDITS_PER_PAGE, 5);
+  const f = new URL(placesUrl(["sport.pitch"], BBOX, 0, "k", [7.85, 48]));
+  assertEquals(f.searchParams.get("bias"), "proximity:7.85,48");
+  assertEquals(f.searchParams.get("offset"), null);
+});
+
+// The London bug (D-046, migration 82). London's home (51.5 N, 0.1 W) sits on the bottom edge of
+// tile 204119 (51.5 to 52.0 N). The old fill asked for the whole tile with no order and got rows
+// at 51.75 to 52.0 N (Hertfordshire), 30 to 55 km from home; the tile south of the edge, where
+// most of the home's surroundings are, has demand 0 and was never filled.
+const LONDON_TILE = 204119;
+const LONDON_SOUTH = 203399;
+const LONDON_BBOX: [number, number, number, number] = [-0.5, 51.5, 0, 52];
+const LONDON_SOUTH_BBOX: [number, number, number, number] = [-0.5, 51, 0, 51.5];
+
+Deno.test("London: the home sits on the tile edge; both tiles are ordered around it", () => {
+  assertEquals(tileId(51.5, -0.1), LONDON_TILE);
+  assertEquals(tileId(51.4999, -0.1), LONDON_SOUTH);
+  // The plan's focus is the collector region point (0.1 degree), for the home tile and for the
+  // neighbour across the edge alike.
+  assertEquals(focusOf({ id: LONDON_TILE, bbox: LONDON_BBOX, focus: [-0.1, 51.5] }), [-0.1, 51.5]);
+  assertEquals(
+    focusOf({ id: LONDON_SOUTH, bbox: LONDON_SOUTH_BBOX, focus: [-0.1, 51.5] }),
+    [-0.1, 51.5],
+  );
+  // No focus, or a nonsense one: the tile centre, never a point far outside the tile.
+  assertEquals(focusOf({ id: LONDON_TILE, bbox: LONDON_BBOX }), [-0.25, 51.75]);
+  assertEquals(focusOf({ id: LONDON_TILE, bbox: LONDON_BBOX, focus: [40, 10] }), [-0.25, 51.75]);
+  assertEquals(
+    focusOf({ id: LONDON_TILE, bbox: LONDON_BBOX, focus: [Number.NaN, 51.5] }),
+    [-0.25, 51.75],
+  );
+});
+
+Deno.test("London: every request is biased to the home; the edge neighbour is filled too", async () => {
+  const db = fakeDb(
+    plan({
+      tiles: [
+        { id: LONDON_TILE, bbox: LONDON_BBOX, focus: [-0.1, 51.5], max_requests: 8 },
+        { id: LONDON_SOUTH, bbox: LONDON_SOUTH_BBOX, focus: [-0.1, 51.5], max_requests: 4 },
+      ],
+      categories: [["sport.pitch", 43]],
+    }),
+  );
+  const urls: string[] = [];
+  const r = await runFill({
+    key: "k",
+    rpc: db.rpc,
+    fetch: (url) => {
+      urls.push(url);
+      const u = new URL(url);
+      const south = u.searchParams.get("filter") === `rect:${LONDON_SOUTH_BBOX.join(",")}`;
+      // A full page every time: the cap, not the data, ends each tile.
+      const n = urls.length;
+      const features = Array.from({ length: 100 }, (_, i) =>
+        feature(
+          {
+            place_id: `l${n}-${i}`,
+            name: `Court ${n}-${i}`,
+            lat: south ? 51.49 - i * 0.0005 : 51.51 + i * 0.0005,
+            lon: -0.1,
+          },
+          { osm_id: n * 1000 + i },
+        ),
+      );
+      return Promise.resolve(new Response(JSON.stringify({ features })));
+    },
+    sleep: noSleep,
+    log: quiet,
+  });
+  assert(urls.every((u) => new URL(u).searchParams.get("bias") === "proximity:-0.1,51.5"));
+  const perTile = r.tiles.map((t) => [t.tile_id, t.requests, t.outcome]);
+  assertEquals(perTile, [
+    [LONDON_TILE, 8, "filled"],
+    [LONDON_SOUTH, 4, "filled"],
+  ]);
+  // Rows go to the tile they are in: none dropped as outside the tile.
+  assert(r.tiles.every((t) => !t.dropped.outside_tile));
+  const finished = db.calls.filter(([n]) => n === "finish_place_tile").map(([, a]) => a.p_tile_id);
+  assertEquals(finished, [LONDON_TILE, LONDON_SOUTH]);
+});
+
+Deno.test("max_requests: a bad value falls back to the cap", async () => {
+  for (const [asked, want] of [
+    [2, 2],
+    [50, 8],
+    [0, 1],
+    [Number.NaN, 8],
+  ] as const) {
+    const db = fakeDb(
+      plan({
+        tiles: [{ id: FREIBURG, bbox: BBOX, max_requests: asked }],
+        categories: [["sport.pitch", 1]],
+      }),
+    );
+    let n = 0;
+    await runFill({
+      key: "k",
+      rpc: db.rpc,
+      fetch: () => {
+        n++;
+        const features = Array.from({ length: 100 }, (_, i) =>
+          feature({ place_id: `m${n}-${i}`, name: `C ${n}-${i}` }, { osm_id: n * 1000 + i }),
+        );
+        return Promise.resolve(new Response(JSON.stringify({ features })));
+      },
+      sleep: noSleep,
+      log: quiet,
+    });
+    assertEquals(n, want);
+  }
+});
+
+Deno.test("unnamed courts: kept with the extract's name only when open to the public", () => {
+  const out = featureRow(feature({ name: "" }, { name: "", access: "yes" }), FREIBURG, rules);
+  assert("row" in out);
+  assertEquals(out.row.name, "Basketball court");
+  assertEquals(
+    featureRow(feature({ name: "" }, { name: "", access: "customers" }), FREIBURG, rules),
+    { drop: "unnamed" },
+  );
+  // A named shop is never renamed; an unnamed one is still dropped.
+  assertEquals(
+    featureRow(
+      feature({ name: "" }, { name: "", leisure: undefined, sport: undefined, amenity: "cafe", access: "yes" }),
+      FREIBURG,
+      rules,
+    ),
+    { drop: "unnamed" },
+  );
+  assertEquals(fallbackName("leisure=pitch", { sport: "soccer" }), "Soccer field");
+  assertEquals(fallbackName("leisure=pitch", { sport: "skateboard" }), "Skate park");
+  assertEquals(fallbackName("leisure=track", { sport: "running" }), "Running track");
+  assertEquals(fallbackName("leisure=playground", {}), "Playground");
 });
 
 Deno.test("feature row: same kind and rules as the OSM extract, osm_ref for the merge", () => {
