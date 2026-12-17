@@ -7,6 +7,10 @@
 //     never follow a redirect to another host,
 //   - API responses are never cached (their URLs carry keys),
 //   - robots.txt is read once per host per run (conditional GET across runs) and obeyed,
+//   - for EU sources (option tdm), text and data mining reservations are obeyed too: TDMRep
+//     (header, /.well-known/tdmrep.json), /ai.txt, robots.txt groups of data-mining crawlers and
+//     "noai" (policy/tdm.ts), each file read once per host per run and failing closed like
+//     robots.txt,
 //   - at most one request per 2 seconds per host (longer when robots.txt sets Crawl-delay; a
 //     long Crawl-delay is waited out, with the host's requests capped by a per-run time budget),
 //   - an identifying User-Agent with a link to the bot page and no email,
@@ -18,6 +22,15 @@ import { Agent, fetch as undiciFetch } from "undici";
 import { Denylist } from "../policy/denylist.ts";
 import { isLoginUrl } from "../policy/meta.ts";
 import { ALLOW_ALL, DISALLOW_ALL, type Robots, robotsForStatus } from "../policy/robots.ts";
+import {
+  parseAiTxt,
+  parseTdmRep,
+  TDM_NONE,
+  TDM_UNAVAILABLE,
+  type TdmPolicy,
+  tdmHeaderReserved,
+  tdmRepReserved,
+} from "../policy/tdm.ts";
 import { publicHostProblem, safeLookup } from "./address.ts";
 import { type HttpCache, MemoryHttpCache } from "./cache.ts";
 
@@ -50,6 +63,10 @@ export type FetchFailReason =
   | "login_page"
   | "robots_disallowed"
   | "robots_unavailable"
+  /** EU sources: the host reserves text and data mining (TDMRep, ai.txt, robots.txt, noai). */
+  | "tdm_reserved"
+  /** EU sources: tdmrep.json or ai.txt could not be read (5xx, network): fail closed. */
+  | "tdm_unavailable"
   | "crawl_delay_too_long"
   | "crawl_budget_spent"
   | "host_budget_spent"
@@ -90,6 +107,12 @@ export interface FetchOptions {
    * read too): false refuses it as host_budget_spent. The discovery probe's per-host cap.
    */
   mayRequest?: (host: string) => boolean;
+  /**
+   * The source is an EU one (EU findings, condition 2): refuse any URL whose host reserves text
+   * and data mining, and any response that says so (tdm_reserved), and fail closed when the
+   * host's tdmrep.json or ai.txt cannot be read (tdm_unavailable). Off for the API lane.
+   */
+  tdm?: boolean;
 }
 
 export interface FetcherOptions {
@@ -149,6 +172,8 @@ export class PoliteFetcher {
   private readonly nextAt = new Map<string, number>();
   private readonly chains = new Map<string, Promise<void>>();
   private readonly robots = new Map<string, Promise<Robots>>();
+  /** TDM reservations (tdmrep.json and ai.txt) by origin, read only for EU sources. */
+  private readonly tdm = new Map<string, Promise<TdmPolicy>>();
   /** robots.txt rules once read, by origin, for robotsVerdict(). */
   private readonly robotsRead = new Map<string, Robots>();
   /** Requests actually sent, by host (tests and the run summary read it). */
@@ -246,6 +271,15 @@ export class PoliteFetcher {
           }
           interval = Math.max(interval, robots.crawlDelaySec * 1000);
         }
+        if (opts.tdm) {
+          if (robots.tdmReserved?.(current))
+            return { ok: false, url: current, reason: "tdm_reserved" };
+          const policy = await this.tdmFor(current, opts.onRequest);
+          const after = this.budgetProblem(host);
+          if (after) return { ok: false, url: current, reason: after };
+          if (policy.unavailable) return { ok: false, url: current, reason: "tdm_unavailable" };
+          if (policy.reserved(current)) return { ok: false, url: current, reason: "tdm_reserved" };
+        }
       }
 
       const res = await this.request(current, host, interval, hopOpts);
@@ -288,6 +322,62 @@ export class PoliteFetcher {
       })();
       this.robots.set(key, p);
       void p.then((r) => this.robotsRead.set(key, r));
+    }
+    return p;
+  }
+
+  /**
+   * The host's TDM reservations for EU sources: /.well-known/tdmrep.json and /ai.txt, each read
+   * once per run through the same politeness and cache. 2xx: the file's rules (a body that is not
+   * a TDMRep document counts as no file); 4xx: no file; 5xx, a network failure or a refused or
+   * looping redirect: unavailable, so nothing is read from the host (fail closed). A redirect to
+   * another site is not followed (the file speaks for its own origin): no file.
+   */
+  tdmFor(url: string, onRequest?: (host: string) => void): Promise<TdmPolicy> {
+    const u = new URL(url);
+    const key = `${u.protocol}//${u.host}`;
+    let p = this.tdm.get(key);
+    if (!p) {
+      p = (async () => {
+        const read = async (path: string): Promise<{ body: string } | "none" | "unavailable"> => {
+          let target = `${key}${path}`;
+          for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            const t = new URL(target);
+            if (
+              t.protocol !== "https:" ||
+              publicHostProblem(t) ||
+              this.denylist.check(target).denied
+            )
+              return "unavailable";
+            if (t.host !== u.host) return "none";
+            const res = await this.request(target, t.host, this.minIntervalMs, {
+              accept: path.endsWith(".json") ? "application/json" : "text/plain",
+              onRequest,
+            });
+            if (!res.ok) {
+              if (res.status !== undefined && res.status >= 400 && res.status < 500) return "none";
+              return "unavailable";
+            }
+            if (res.redirect === null) return { body: res.result.body };
+            target = res.redirect;
+          }
+          return "unavailable";
+        };
+        const rep = await read("/.well-known/tdmrep.json");
+        if (rep === "unavailable") return TDM_UNAVAILABLE;
+        const ai = await read("/ai.txt");
+        if (ai === "unavailable") return TDM_UNAVAILABLE;
+        const rules = rep === "none" ? null : parseTdmRep(rep.body);
+        const aiReserved = ai === "none" ? null : parseAiTxt(ai.body);
+        if (!rules && !aiReserved) return TDM_NONE;
+        return {
+          unavailable: false,
+          reserved: (target: string) =>
+            (rules !== null && tdmRepReserved(rules, target)) ||
+            (aiReserved !== null && aiReserved(target)),
+        };
+      })();
+      this.tdm.set(key, p);
     }
     return p;
   }
@@ -400,6 +490,14 @@ export class PoliteFetcher {
 
     if (status === 304 && cached) {
       await response.body?.cancel().catch(() => undefined);
+      if (
+        opts.tdm &&
+        tdmHeaderReserved({
+          tdmReservation: response.headers.get("tdm-reservation"),
+          xRobotsTag: response.headers.get("x-robots-tag") ?? cached.xRobotsTag,
+        })
+      )
+        return { ok: false, url, reason: "tdm_reserved", status };
       return {
         ok: true,
         redirect: null,
@@ -422,6 +520,17 @@ export class PoliteFetcher {
     if (status < 200 || status >= 300) {
       await response.body?.cancel().catch(() => undefined);
       return { ok: false, url, reason: "http_error", status };
+    }
+
+    if (
+      opts.tdm &&
+      tdmHeaderReserved({
+        tdmReservation: response.headers.get("tdm-reservation"),
+        xRobotsTag: response.headers.get("x-robots-tag"),
+      })
+    ) {
+      await response.body?.cancel().catch(() => undefined);
+      return { ok: false, url, reason: "tdm_reserved", status };
     }
 
     const contentType = response.headers.get("content-type");
