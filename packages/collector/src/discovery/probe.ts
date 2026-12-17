@@ -15,14 +15,25 @@
 //   5. The result: outcome, kind (ics, rss, page), URL, platform, items, items inside the region,
 //      requests, errors, and the score (design 6.3).
 // At most `requestsPerHostPerProbe` requests (8) go to one host in one probe, robots.txt included.
+//
+// EU candidates (a region in the EU, the EEA or the UK, an EU country domain, or the candidate's
+// own country; policy/eu.ts) follow the EU source rules: a known aggregator host is answered
+// "blocked" before any request; every request checks text and data mining reservations (the
+// fetcher's tdm option: /.well-known/tdmrep.json and /ai.txt count toward the 8), and a page that
+// reserves TDM (tdm-reservation or noai meta) answers "robots", like a robots.txt refusal; a news
+// or tourism page type, or items that are not one venue's or one organizer's, answer "blocked".
+// The lifecycle has no outcome of its own for these yet: "robots" rejects with a 30-day retry,
+// "blocked" rejects for good; the notes say which rule it was.
 
 import { collect } from "../collect.ts";
-import { detectBodyType, looksLikeChallenge } from "../diagnose.ts";
+import { detectBodyType, jsonLdTypes, looksLikeChallenge } from "../diagnose.ts";
 import type { Fetcher, FetchOptions, FetchResult, PoliteFetcher } from "../net/fetcher.ts";
 import { discoverLinks, scanHtml, type PageScan } from "../parse/html.ts";
 import { classifyLink, isActionPath, isPerEventExport } from "../parse/links.ts";
 import { jsonLdEvents, schemaEvents } from "../parse/schema.ts";
+import { aggregatorHost, aggregatorPageType, euPolicy, euRulesFor } from "../policy/eu.ts";
 import { mergeDirectives, metaDirectives, parseXRobotsTag } from "../policy/meta.ts";
+import { tdmMetaReserved } from "../policy/tdm.ts";
 import { isGap } from "../sources.ts";
 import type { Region, Seed } from "../types.ts";
 import { haversineKm } from "../util/geo.ts";
@@ -280,6 +291,8 @@ function failOutcome(res: Extract<FetchResult, { ok: false }>): ProbeOutcome {
   switch (res.reason) {
     case "robots_disallowed":
     case "robots_unavailable":
+    case "tdm_reserved":
+    case "tdm_unavailable":
       return "robots";
     case "auth_required":
     case "login_page":
@@ -374,12 +387,34 @@ export async function probe(c: ProbeInput, ctx: ProbeContext): Promise<ProbeResu
     };
   };
 
+  // EU source rules for this candidate (policy/eu.ts).
+  const eu =
+    euRulesFor(region, c.url) ||
+    (typeof c.country === "string" && euPolicy().countries.includes(c.country.toUpperCase()));
+  if (eu) {
+    const why = aggregatorHost(c.host) ?? aggregatorHost(hostOf(c.url));
+    if (why) {
+      notes.push("eu_aggregator host");
+      return result("blocked");
+    }
+  }
+  /** Set when an EU page refuses on its own: tdm (a reservation) or portal (a news or tourism type). */
+  let euRefusal: "tdm" | "portal" | null = null;
+
   const read = async (url: string): Promise<Seen | Extract<FetchResult, { ok: false }> | null> => {
-    const res = await pf.get(url);
+    const res = await pf.get(url, eu ? { tdm: true } : {});
     if (!res.ok) return res;
     const type = detectBodyType(res.body, res.contentType);
     if (type !== "html") return null;
     const scan = scanHtml(res.body, res.url);
+    if (eu && tdmMetaReserved(scan.metas)) {
+      euRefusal = "tdm";
+      return null;
+    }
+    if (eu && aggregatorPageType(jsonLdTypes(scan.jsonLd, 60))) {
+      euRefusal = "portal";
+      return null;
+    }
     const d = mergeDirectives(parseXRobotsTag(res.xRobotsTag), metaDirectives(scan.metas));
     for (const p of platformsIn(res.body)) platforms.add(p);
     const events =
@@ -390,12 +425,26 @@ export async function probe(c: ProbeInput, ctx: ProbeContext): Promise<ProbeResu
 
   // 2. The homepage.
   const home = await read(c.url);
+  const refusedEu = (): ProbeResult | null => {
+    if (euRefusal === "tdm") {
+      notes.push("tdm_reserved meta");
+      return result("robots");
+    }
+    if (euRefusal === "portal") {
+      notes.push("eu_aggregator page_type");
+      return result("blocked");
+    }
+    return null;
+  };
+  const early = refusedEu();
+  if (early) return early;
   if (home === null) {
     notes.push("home_not_html");
     return result("no_feed");
   }
   if ("ok" in home) {
     notes.push(`home_${home.reason}`);
+    if (home.reason === "tdm_reserved" || home.reason === "tdm_unavailable") notes.push("eu_tdm");
     return result(home.reason === "run_deadline" ? "error" : failOutcome(home));
   }
   if (looksLikeChallenge(home.body)) {
@@ -480,7 +529,10 @@ export async function probe(c: ProbeInput, ctx: ProbeContext): Promise<ProbeResu
     }
     // A page that shows Localist's mark ends the reading: no further pages of a Localist site.
     if (platforms.has("localist")) break;
+    if (euRefusal) break;
   }
+  const later = refusedEu();
+  if (later) return later;
 
   // 4. Localist: never automatic.
   if (platforms.has("localist")) {
@@ -574,9 +626,20 @@ export async function probe(c: ProbeInput, ctx: ProbeContext): Promise<ProbeResu
       concurrency: 1,
       env: {},
       adapters: [],
+      ...(eu ? { euRules: true } : {}),
     });
     const batch = run.batches.find((b) => b.sourceKey === seed.id);
     if (!batch) continue;
+    // EU: one seed of the site that reserves TDM or reads as an aggregator answers for the site.
+    const euErr = Object.keys(batch.errors ?? {});
+    if (euErr.some((k) => k === "eu_aggregator")) {
+      notes.push("eu_aggregator items");
+      return result("blocked", { platform: null });
+    }
+    if (euErr.some((k) => k === "tdm_reserved" || k === "tdm_unavailable")) {
+      notes.push("tdm_reserved seed");
+      return result("robots");
+    }
     let path: string;
     try {
       const su = new URL(seed.url);

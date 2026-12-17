@@ -7,6 +7,14 @@
 //           linked from them (one level), honouring noindex, nofollow and X-Robots-Tag.
 // Every request goes through the PoliteFetcher; every item through normalize() and the
 // region, window and dedupe filters.
+//
+// EU sources (a region in the EU, the EEA or the UK, or an EU country domain; policy/eu.ts) get
+// the EU findings' rules whatever meta.eu_discovery says: lane 2 and 3 seeds that are not
+// organizer-connected are read only when no text and data mining reservation covers them (the
+// fetcher's tdm option, plus the tdm-reservation and noai meta tags here) and only when they are
+// first party (no known aggregator host or news or tourism page type, and 80% of their items at
+// one venue or under one organizer; otherwise the whole batch is dropped as eu_aggregator); every
+// EU item gets a 160-character excerpt, no cover image and no host that is not the site's own.
 
 import { type ApiAdapter, enabledAdapters, redactUrl } from "./adapters/api.ts";
 import { LOCALIST_MAX_PAGES, localistEventsUrl, parseLocalist } from "./adapters/localist.ts";
@@ -25,16 +33,24 @@ import {
   redactForLog,
 } from "./diagnose.ts";
 import { type Candidate, dedupe, inAnyRegion, windowReason } from "./filter.ts";
-import type { Fetcher, FetchResult } from "./net/fetcher.ts";
-import { EXCERPT_MAX, normalize } from "./normalize.ts";
+import type { Fetcher, FetchOptions, FetchResult } from "./net/fetcher.ts";
+import { EU_EXCERPT_MAX, EXCERPT_MAX, normalize } from "./normalize.ts";
 import { parseFeed } from "./parse/feed.ts";
 import { discoverLinks, scanHtml, tecListViewsFor } from "./parse/html.ts";
 import { parseIcs } from "./parse/ics.ts";
 import { isPerEventExport } from "./parse/links.ts";
 import { jsonLdEvents, schemaEvents } from "./parse/schema.ts";
+import {
+  aggregatorHost,
+  aggregatorPageType,
+  euRulesFor,
+  firstPartyRulesApply,
+  firstPartyVerdict,
+} from "./policy/eu.ts";
 import { mergeDirectives, metaDirectives, parseXRobotsTag, snippetLimit } from "./policy/meta.ts";
+import { tdmMetaReserved } from "./policy/tdm.ts";
 import { isGap, type SourceInfo, sourceForApi, sourceForSeed } from "./sources.ts";
-import type { CityFile, RawEvent, Region, Seed, SourceBatch } from "./types.ts";
+import type { CityFile, ImportItem, RawEvent, Region, Seed, SourceBatch } from "./types.ts";
 import { hostOf, shortHash, siteOf } from "./util/url.ts";
 
 export interface CollectOptions {
@@ -62,6 +78,12 @@ export interface CollectOptions {
    */
   apiCalls?: Record<string, number>;
   log?: (line: string) => void;
+  /**
+   * Apply the EU source rules to every source of this run, whatever its region (the discovery
+   * probe sets it for a candidate whose own country is an EU, EEA or UK one). Unset: decided per
+   * source from its region and host (policy/eu.ts euRulesFor).
+   */
+  euRules?: boolean;
   /**
    * --diagnose: called once per request (and per URL the precheck refused) with request
    * metadata and the parser's verdict, never with item text (see diagnose.ts).
@@ -158,6 +180,12 @@ interface SourceRun {
   sampled?: boolean;
   /** Raw events with their normalize context bits. */
   raws: { raw: RawEvent; idPrefix: string; fallbackUrl: string | null; snippetMax?: number }[];
+  /** The EU source rules apply (policy/eu.ts): excerpt, images, hosts. */
+  eu?: boolean;
+  /** EU and a lane 2 or 3 seed that is not organizer-connected: TDM and first-party rules too. */
+  strict?: boolean;
+  /** A page of the source declared a news or tourism portal type (EU): the batch is dropped. */
+  aggregator?: string;
 }
 
 async function pool<T>(items: T[], n: number, fn: (item: T) => Promise<void>): Promise<void> {
@@ -245,6 +273,10 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
       for (const seed of city.seeds) {
         if (seed.enabled === false || seen.has(seed.id)) continue;
         seen.add(seed.id);
+        const eu = opts.euRules === true || euRulesFor(city.region, seed.url);
+        const source = sourceForSeed(seed, city.region);
+        // Condition 4: no images for EU sources, so the database drops any cover_url too.
+        if (eu) source.images_licensed = false;
         seedRuns.push({
           key: seed.id,
           name: seed.name,
@@ -253,14 +285,21 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
           region: city.region,
           order: order++,
           seed,
-          source: sourceForSeed(seed, city.region),
+          source,
           raws: [],
+          eu,
+          strict: eu && firstPartyRulesApply(seed),
         });
       }
     }
   }
 
   const zoneFor = (run: SourceRun) => run.region.timezone ?? "UTC";
+  /** Fetch options for a run's seed requests: the TDM check for strict EU sources. */
+  const fo = (run: SourceRun, extra: FetchOptions = {}): FetchOptions =>
+    run.strict ? { ...extra, tdm: true } : extra;
+  /** The excerpt cap before nosnippet and max-snippet. */
+  const capFor = (run: SourceRun) => (run.eu ? EU_EXCERPT_MAX : EXCERPT_MAX);
 
   /** Reads a feed into the run; returns how many events it gave and the parser's verdict. */
   const readFeed = (
@@ -302,7 +341,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
       return { events: 0, verdict: `not_a_feed detected=${type}${challenge}`, noindex: false };
     }
     const fallback = run.seed?.kind === "page" ? run.seed.url : null;
-    const snippetMax = snippetLimit(directives, EXCERPT_MAX);
+    const snippetMax = snippetLimit(directives, capFor(run));
     for (const raw of events) run.raws.push({ raw, idPrefix, fallbackUrl: fallback, snippetMax });
     return { events: events.length, verdict, noindex: false };
   };
@@ -349,9 +388,32 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
       parts.push("login-form");
       return done();
     }
+    if (run.strict) {
+      // EU (condition 2): a page that reserves text and data mining is not read, nor followed.
+      if (tdmMetaReserved(scan.metas)) {
+        errors.push({ sourceKey: run.key, url: redactUrl(res.url), reason: "tdm_reserved" });
+        parts.push("tdm-reserved");
+        return done();
+      }
+      // EU (condition 1): a news or tourism portal's page.
+      const types = [
+        ...jsonLdTypes(scan.jsonLd, 60),
+        ...scan.microdata.flatMap((m) => {
+          const t = (m as Record<string, unknown>)["@type"];
+          return Array.isArray(t) ? t.map(String) : typeof t === "string" ? [t] : [];
+        }),
+      ];
+      const portal = aggregatorPageType(types);
+      if (portal) {
+        run.aggregator = portal;
+        errors.push({ sourceKey: run.key, url: redactUrl(res.url), reason: "eu_aggregator" });
+        parts.push(`eu-aggregator type=${portal}`);
+        return done();
+      }
+    }
     const directives = mergeDirectives(parseXRobotsTag(res.xRobotsTag), metaDirectives(scan.metas));
     const { noindex, nofollow } = directives;
-    const snippetMax = snippetLimit(directives, EXCERPT_MAX);
+    const snippetMax = snippetLimit(directives, capFor(run));
     if (noindex) {
       errors.push({ sourceKey: run.key, url: redactUrl(res.url), reason: "noindex" });
       parts.push("noindex");
@@ -396,6 +458,23 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
     const seed = run.seed as Seed;
     const region = run.region;
 
+    // EU (condition 1): a known aggregator (ticket reseller, portal, tourism board, newspaper) is
+    // never requested.
+    if (run.strict) {
+      let host = "";
+      try {
+        host = new URL(seed.url).hostname;
+      } catch {
+        // validateSeed only lets https URLs through
+      }
+      const why = aggregatorHost(host);
+      if (why) {
+        run.aggregator = why;
+        refused(run.key, seed.url, "eu_aggregator");
+        return;
+      }
+    }
+
     if (seed.kind === "socrata" || seed.kind === "arcgis") {
       const url =
         seed.kind === "socrata"
@@ -428,7 +507,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
       let fallback = false;
       for (let page = 1; page <= LOCALIST_MAX_PAGES; page++) {
         const url = localistEventsUrl(seed, days, page);
-        const res = await fetcher.get(url, { accept: "application/json" });
+        const res = await fetcher.get(url, fo(run, { accept: "application/json" }));
         if (!res.ok) {
           fail(run.key, res, url, false, page === 1);
           // A calendar whose robots.txt keeps us off its API is read as a page instead
@@ -452,7 +531,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
           return;
         }
         // nosnippet / max-snippet on the API response limit the excerpt like on any feed.
-        const snippetMax = snippetLimit(directives, EXCERPT_MAX);
+        const snippetMax = snippetLimit(directives, capFor(run));
         for (const raw of parsed.events)
           run.raws.push({ raw, idPrefix: "", fallbackUrl: null, snippetMax });
         diag(
@@ -468,7 +547,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
     }
 
     visited.add(pageUrl);
-    const res = await fetcher.get(pageUrl);
+    const res = await fetcher.get(pageUrl, fo(run));
     if (!res.ok) return fail(run.key, res, pageUrl, false, true);
     fetched++;
     if (seed.kind === "ics" || seed.kind === "rss") {
@@ -497,7 +576,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
         refused(run.key, url, pre);
         continue;
       }
-      const fr = await fetcher.get(url);
+      const fr = await fetcher.get(url, fo(run));
       if (!fr.ok) {
         fail(run.key, fr, url);
         if (BUDGET_STOP.has(fr.reason)) return;
@@ -552,7 +631,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
           refused(run.key, url, pre);
           break;
         }
-        const lr = await fetcher.get(url);
+        const lr = await fetcher.get(url, fo(run));
         if (!lr.ok) {
           fail(run.key, lr, url);
           if (BUDGET_STOP.has(lr.reason)) return;
@@ -582,7 +661,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
         refused(run.key, url, pre);
         continue;
       }
-      const pr = await fetcher.get(url);
+      const pr = await fetcher.get(url, fo(run));
       if (!pr.ok) {
         fail(run.key, pr, url);
         if (BUDGET_STOP.has(pr.reason)) return;
@@ -611,6 +690,8 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
           order: order++,
           source: sourceForApi(adapter, region),
           raws: [],
+          // Licensed APIs: excerpt, images and hosts follow the EU rules; TDM and first party do not.
+          eu: opts.euRules === true || euRulesFor(region),
         },
       });
     }
@@ -705,6 +786,14 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
   for (const run of allRuns) {
     skipped.set(run.key, skipped.get(run.key) ?? {});
     const region = run.region;
+    let siteHost = "";
+    try {
+      siteHost = run.seed ? new URL(run.seed.url).hostname : "";
+    } catch {
+      // validateSeed only lets https URLs through
+    }
+    const site = { host: siteHost, name: run.seed?.name ?? null };
+    const normalized: { item: ImportItem; host: string | null }[] = [];
     for (const { raw, idPrefix, fallbackUrl, snippetMax } of run.raws) {
       rawCount++;
       const res = normalize(raw, {
@@ -716,11 +805,45 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
         hostOrg: run.seed?.host_org ?? null,
         extraCategories: run.seed?.categories,
         snippetMax,
+        eu: run.eu === true,
+        site,
       });
       if (!res.ok) {
         bump(run.key, res.reason);
         continue;
       }
+      // The source's own word on the organizer, before rule 5 drops any, for the first-party test.
+      normalized.push({
+        item: res.item,
+        host: raw.hostKind === "person" ? null : (raw.host ?? run.seed?.host_org ?? null),
+      });
+    }
+    // EU (condition 1): the whole batch goes when a page declared a portal type or the items are
+    // not one venue's or one organizer's. Its ids are not sent as seen, so items it gave before are
+    // cancelled like any that are no longer listed.
+    if (run.strict && normalized.length > 0) {
+      const verdict = firstPartyVerdict(
+        normalized.map((n) => ({ location: n.item.location, host_org: n.host })),
+        site,
+      );
+      if (run.aggregator || !verdict.firstParty) {
+        if (!run.aggregator)
+          errors.push({
+            sourceKey: run.key,
+            url: redactUrl(run.seed?.url ?? ""),
+            reason: "eu_aggregator",
+          });
+        log(
+          `skip ${run.key}: eu_aggregator ${run.aggregator ? `(${run.aggregator})` : `venue=${verdict.venueShare.toFixed(2)} organizer=${verdict.organizerShare.toFixed(2)} items=${verdict.items}`}`,
+        );
+        const s = skipped.get(run.key) ?? {};
+        s.eu_not_first_party = (s.eu_not_first_party ?? 0) + normalized.length;
+        skipped.set(run.key, s);
+        continue;
+      }
+    }
+    for (const { item } of normalized) {
+      const res = { item };
       if (!inAnyRegion(res.item, opts.regions, region)) {
         bump(run.key, "outside_region");
         markNotSent(run.key, res.item.external_id);
