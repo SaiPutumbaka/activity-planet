@@ -1,19 +1,22 @@
 // RawEvent -> ImportItem within the events constraints import_upsert_batch() applies
 // (supabase/migrations/*importer*.sql): title 3 to 120 after whitespace collapse, description
-// at most 2000 (we keep a 280-character excerpt), https link required, ends_at always set
+// at most 2000 (we keep a 280-character excerpt, 160 for EU sources), https link required, ends_at always set
 // (start + 2 h, or the end of the day for all-day items) and at most 3 days after starts_at,
 // location at most 120, price text at most 40, external id 1 to 200. The database checks
 // again; doing it here keeps the dry-run counts honest and the payload small.
 
 import type { ImportItem, RawEvent, Region } from "./types.ts";
 import { validPoint } from "./util/geo.ts";
-import { clip, excerpt, oneLine, plain } from "./util/text.ts";
+import { isOwnName } from "./policy/eu.ts";
+import { clip, excerpt, oneLine, plain, scrubContacts } from "./util/text.ts";
 import { resolveTime, resolveZone } from "./util/time.ts";
 import { httpsUrl, shortHash } from "./util/url.ts";
 
 export const TITLE_MIN = 3;
 export const TITLE_MAX = 120;
 export const EXCERPT_MAX = 280;
+/** The excerpt for EU sources (EU findings, condition 3: about 160 characters). */
+export const EU_EXCERPT_MAX = 160;
 export const DESCRIPTION_MAX = 2000;
 export const LOCATION_MAX = 120;
 export const PRICE_MAX = 40;
@@ -43,6 +46,23 @@ export interface NormalizeContext {
    * EXCERPT_MAX. Unset means EXCERPT_MAX.
    */
   snippetMax?: number;
+  /**
+   * The EU source rules apply (policy/eu.ts euRulesFor): a 160-character excerpt, no cover image
+   * even when licensed (never hotlinked to EU users), and a host the source does not mark as an
+   * organization is kept only when it is the site's own name.
+   */
+  eu?: boolean;
+  /** The source's site, for the EU own-name test: its host and the seed's name. */
+  site?: { host: string; name?: string | null };
+}
+
+/** The host_org to keep (EU findings, condition 5): no private person's name, no contact details. */
+export function hostFor(raw: Pick<RawEvent, "host" | "hostKind">, ctx: NormalizeContext): string {
+  let own = raw.hostKind === "person" ? "" : oneLine(scrubContacts(plain(raw.host ?? "")));
+  // An address or a number alone is not a name.
+  if (!/\p{L}{2}/u.test(own)) own = "";
+  if (own && ctx.eu && raw.hostKind !== "org" && !(ctx.site && isOwnName(own, ctx.site))) own = "";
+  return own || oneLine(plain(ctx.hostOrg ?? ""));
 }
 
 export type NormalizeResult = { ok: true; item: ImportItem } | { ok: false; reason: SkipReason };
@@ -77,7 +97,9 @@ export function normalize(raw: RawEvent, ctx: NormalizeContext): NormalizeResult
   if (externalId.length > EXTERNAL_ID_MAX)
     externalId = `${ctx.idPrefix ?? ""}h:${shortHash(baseId, 40)}`;
 
-  const cover = ctx.imagesLicensed ? httpsUrl(raw.imageUrl ?? null) : null;
+  // Images: only from a source that licenses them, and never in the EU (a cover_url is shown by
+  // its address, so it would be hotlinked from the source's server; EU findings, condition 4).
+  const cover = ctx.imagesLicensed && !ctx.eu ? httpsUrl(raw.imageUrl ?? null) : null;
   const point = validPoint(raw.lat, raw.lng);
   const categories = [
     ...new Set(
@@ -86,7 +108,8 @@ export function normalize(raw: RawEvent, ctx: NormalizeContext): NormalizeResult
         .filter(Boolean),
     ),
   ].slice(0, 10);
-  const host = oneLine(plain(raw.host ?? ctx.hostOrg ?? ""));
+  const host = hostFor(raw, ctx);
+  const cap = ctx.eu ? EU_EXCERPT_MAX : EXCERPT_MAX;
   const price = raw.priceText ? oneLine(raw.priceText) : "";
 
   return {
@@ -95,8 +118,8 @@ export function normalize(raw: RawEvent, ctx: NormalizeContext): NormalizeResult
       external_id: externalId,
       title: clip(title, TITLE_MAX),
       description: excerpt(
-        oneLine(plain(raw.description)),
-        Math.max(0, Math.min(EXCERPT_MAX, ctx.snippetMax ?? EXCERPT_MAX)),
+        scrubContacts(oneLine(plain(raw.description))),
+        Math.max(0, Math.min(cap, ctx.snippetMax ?? cap)),
       ),
       starts_at: startsAt,
       ends_at: new Date(endMs).toISOString(),
