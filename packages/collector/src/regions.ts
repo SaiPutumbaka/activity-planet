@@ -341,6 +341,11 @@ export function sourceResults(
     let outcome: SourceResult["outcome"];
     if (inRegion > 0) outcome = "ok";
     else if (has("denylisted")) outcome = "denylisted";
+    // EU source rules (no migration: the lifecycle's existing outcomes). A text and data mining
+    // reservation is a machine-readable opt-out like robots.txt (rejected, retried in 30 days);
+    // an aggregator is not ours to read (rejected at once, never retried automatically).
+    else if (has("tdm_reserved") || has("tdm_unavailable")) outcome = "robots";
+    else if (has("eu_aggregator")) outcome = "blocked";
     // robots.txt that cannot be read is treated as a refusal, like a disallow.
     else if (has("robots_disallowed") || has("robots_unavailable")) outcome = "robots";
     else if (has("noindex")) outcome = "noindex";
