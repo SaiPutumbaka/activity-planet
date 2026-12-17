@@ -32,3 +32,35 @@ export const LEGAL_VERSION_FORMAT = {
   terms: /^terms [0-9]{4}-[0-9]{2}\.[0-9]{1,3}$/,
   privacy: /^privacy [0-9]{4}-[0-9]{2}\.[0-9]{1,3}$/,
 } as const;
+
+/**
+ * The Impressum's details (German DDG section 5: the provider's name, an address where documents
+ * can be served, and a quick electronic contact), shared so the site's /impressum page and footer
+ * and the app's You tab agree on whether it is published. Activity Planet is run by one person,
+ * not a company, so the provider is that person; the email is the one on the Terms, Privacy and
+ * Help pages.
+ *
+ * The name and the address are placeholders on purpose: they are the owner's own, and the owner
+ * decides when they are published. TODO(owner): fill in the full name as it may be shown, and the
+ * street address for service, one line per address line (for example "Example Street 1\n10115
+ * Berlin\nGermany"). A business address service keeps the owner's home off the page; a P.O. box is
+ * usually not enough in German practice. While either is empty, /impressum is a 404 in production,
+ * no footer, sitemap or app link points to it and the Privacy Policy names no person, so an
+ * incomplete notice is never published and neither detail appears without the other.
+ */
+export interface ImpressumDetails {
+  name: string;
+  address: string;
+  email: string;
+}
+
+export const IMPRESSUM: ImpressumDetails = {
+  name: "",
+  address: "",
+  email: "support@activityplanet.app",
+};
+
+/** Whether the Impressum has everything section 5 asks for, so it may be shown and linked. */
+export function impressumReady(of: ImpressumDetails = IMPRESSUM): boolean {
+  return of.name.trim() !== "" && of.address.trim() !== "";
+}
