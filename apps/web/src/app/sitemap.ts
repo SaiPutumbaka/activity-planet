@@ -23,5 +23,6 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { url: `${site}/safety/intimate-images`, changeFrequency: "yearly", priority: 0.3 },
     { url: `${site}/bot`, changeFrequency: "monthly", priority: 0.3 },
     { url: `${site}/bot/remove`, changeFrequency: "yearly", priority: 0.3 },
+    { url: `${site}/organizers`, changeFrequency: "monthly", priority: 0.6 },
   ];
 }

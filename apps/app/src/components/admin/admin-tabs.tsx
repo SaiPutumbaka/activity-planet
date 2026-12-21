@@ -10,6 +10,7 @@ const TABS = [
   { to: "/admin/claims", label: "Claims" },
   { to: "/admin/places", label: "Places" },
   { to: "/admin/calendars", label: "Calendars" },
+  { to: "/admin/organizers", label: "Organizers" },
   { to: "/admin/health", label: "Health" },
 ] as const;
 
@@ -19,8 +20,8 @@ export type AdminTab = (typeof TABS)[number]["to"];
  * The moderator pages side by side (admin panel v1, migration 53): the overview (scorecard and
  * the one queue), reports, takedowns (intimate-image requests and listing removals), user lookup,
  * claims (chapters and organizers), places (hub map slice 12), member calendar suggestions (D-042
- * slice 7) and health (the map and the event collector). Scrolls
- * sideways on a phone instead of squeezing eight labels into one row.
+ * slice 7), organizer sign-ups from the site (migration 83) and health (the map and the event collector). Scrolls
+ * sideways on a phone instead of squeezing nine labels into one row.
  */
 export function AdminTabs({ current }: { current: AdminTab }) {
   return (
