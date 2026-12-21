@@ -137,6 +137,29 @@ export function Trust() {
   );
 }
 
+/** For people who run a regular group: links to the organizer sign-up on /organizers. */
+export function Organizers() {
+  return (
+    <section
+      aria-labelledby="organizers"
+      className="flex flex-col gap-4 rounded-card border border-border p-5 sm:p-8"
+    >
+      <Heading id="organizers">Run a group?</Heading>
+      <p className="max-w-2xl text-[16px] text-text-2">
+        Run clubs, pickup games, game nights, language swaps: if you host something regular, put it
+        on Activity Planet so people near you who are into it can find it and show up. It&apos;s
+        free for organizers.
+      </p>
+      <Link
+        href="/organizers"
+        className="inline-flex h-12 w-fit items-center rounded-control bg-primary px-6 text-[16px] font-semibold text-on-primary hover:brightness-[1.03] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-link"
+      >
+        Sign up your group
+      </Link>
+    </section>
+  );
+}
+
 /**
  * The apps aren't in the stores yet, so there is no store badge artwork and no store link (both
  * companies' badge rules cover available apps only): two plain "Coming soon" pills.
@@ -175,6 +198,9 @@ export function Footer() {
         <span className="text-[15px] font-bold">Activity Planet</span>
       </div>
       <nav aria-label="Site" className="flex flex-wrap gap-x-5 gap-y-2">
+        <Link href="/organizers" className="underline-offset-2 hover:underline">
+          For organizers
+        </Link>
         <Link href="/safety" className="underline-offset-2 hover:underline">
           Safety
         </Link>

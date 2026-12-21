@@ -3,7 +3,7 @@ import { Figtree } from "next/font/google";
 import Link from "next/link";
 import { Mark } from "@ap/ui/brand";
 
-import { Apps, Footer, Hero, HowItWorks, Trust } from "@/components/landing/sections";
+import { Apps, Footer, Hero, HowItWorks, Organizers, Trust } from "@/components/landing/sections";
 import { WeekNearYou } from "@/components/landing/week-near-you";
 import { APP_URL } from "@/lib/site";
 import { getWeekNear } from "@/lib/week";
@@ -11,7 +11,7 @@ import { getWeekNear } from "@/lib/week";
 /**
  * Landing page v2 (RECS_DESIGN section 8): the hero, a live "This week near you" (Atlanta on the
  * server, a picked city or a shared point in the browser, never an IP lookup), how it works, the
- * trust section, the apps note and the footer. No waitlist. Re-rendered at most every 10 minutes.
+ * organizer sign-up link, the trust section, the apps note and the footer. No waitlist. Re-rendered at most every 10 minutes.
  */
 export const revalidate = 600;
 
@@ -52,6 +52,7 @@ export default async function LandingPage() {
           <WeekNearYou initialCards={cards} appUrl={APP_URL} />
         </section>
         <HowItWorks />
+        <Organizers />
         <Trust />
         <Apps appUrl={APP_URL} />
         <Footer />

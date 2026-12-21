@@ -91,7 +91,7 @@ const PROCESSORS: [string, React.ReactNode][] = [
   ],
   [
     "Cloudflare Turnstile",
-    "Where it is switched on, a bot check on the public request forms (intimate image removal and listing removal).",
+    "Where it is switched on, a bot check on the public forms (intimate image removal, listing removal and organizer sign-up).",
   ],
   [
     "Eventbrite",
@@ -282,6 +282,19 @@ export default function PrivacyPage() {
           analytics or third-party cookies. Signing out removes your session; clearing the
           site&rsquo;s data in your browser removes the rest. This site uses no cookies except the
           bot check on the request forms.
+        </p>
+      </Section>
+
+      <Section title="Organizer sign-ups">
+        <p>
+          If you sign up your group on our organizers page, we keep your name, email address, your
+          group&rsquo;s name, what it does, where and how often it meets, any link and message you
+          add, and a one-way code made from your IP address that we use only to limit repeated
+          sending and delete after two days. You don&rsquo;t need an account. We use these details
+          only to reply to you and help you set up your group. We delete your name, email, the
+          group&rsquo;s name, the link and the message a year after we close your sign-up, or two
+          years after you send it if we haven&rsquo;t closed it by then. Write to us to have them
+          deleted sooner.
         </p>
       </Section>
 

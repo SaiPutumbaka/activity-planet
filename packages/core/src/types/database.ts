@@ -6808,6 +6808,14 @@ export type Database = {
         Args: { p_closed?: boolean; p_limit?: number };
         Returns: Json;
       };
+      mod_organizer_signup_update: {
+        Args: { p_id: string; p_note?: string; p_status: string };
+        Returns: Json;
+      };
+      mod_organizer_signups: {
+        Args: { p_limit?: number; p_open?: boolean };
+        Returns: Json;
+      };
       mod_place_facts: { Args: { p_id: string }; Returns: Json };
       mod_place_health: { Args: never; Returns: Json };
       mod_place_queue: { Args: { p_limit?: number }; Returns: Json };
@@ -7175,6 +7183,7 @@ export type Database = {
       purge_coaching: { Args: never; Returns: Json };
       purge_handle_history: { Args: never; Returns: number };
       purge_listing_removal_contacts: { Args: never; Returns: number };
+      purge_organizer_signup_contacts: { Args: never; Returns: number };
       purge_messaging: { Args: never; Returns: Json };
       purge_read_notifications: { Args: never; Returns: number };
       purge_recs: { Args: never; Returns: Json };
@@ -7825,6 +7834,20 @@ export type Database = {
           p_relationship: string;
           p_scope: string;
           p_url: string;
+        };
+        Returns: Json;
+      };
+      submit_organizer_signup: {
+        Args: {
+          p_activity: string;
+          p_city: string;
+          p_client_hash?: string;
+          p_email: string;
+          p_group: string;
+          p_link?: string;
+          p_message?: string;
+          p_name: string;
+          p_schedule?: string;
         };
         Returns: Json;
       };

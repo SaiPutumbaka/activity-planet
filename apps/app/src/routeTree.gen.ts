@@ -35,6 +35,7 @@ import { Route as AppAdminIndexRouteImport } from './routes/_app/admin/index'
 import { Route as AppAdminCalendarsRouteImport } from './routes/_app/admin/calendars'
 import { Route as AppAdminClaimsRouteImport } from './routes/_app/admin/claims'
 import { Route as AppAdminHealthRouteImport } from './routes/_app/admin/health'
+import { Route as AppAdminOrganizersRouteImport } from './routes/_app/admin/organizers'
 import { Route as AppAdminPlacesRouteImport } from './routes/_app/admin/places'
 import { Route as AppAdminReportsRouteImport } from './routes/_app/admin/reports'
 import { Route as AppAdminTakedownsRouteImport } from './routes/_app/admin/takedowns'
@@ -192,6 +193,11 @@ const AppAdminClaimsRoute = AppAdminClaimsRouteImport.update({
 const AppAdminHealthRoute = AppAdminHealthRouteImport.update({
   id: '/admin/health',
   path: '/admin/health',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppAdminOrganizersRoute = AppAdminOrganizersRouteImport.update({
+  id: '/admin/organizers',
+  path: '/admin/organizers',
   getParentRoute: () => AppRoute,
 } as any)
 const AppAdminPlacesRoute = AppAdminPlacesRouteImport.update({
@@ -367,6 +373,7 @@ export interface FileRoutesByFullPath {
   '/admin/calendars': typeof AppAdminCalendarsRoute
   '/admin/claims': typeof AppAdminClaimsRoute
   '/admin/health': typeof AppAdminHealthRoute
+  '/admin/organizers': typeof AppAdminOrganizersRoute
   '/admin/places': typeof AppAdminPlacesRoute
   '/admin/reports': typeof AppAdminReportsRoute
   '/admin/takedowns': typeof AppAdminTakedownsRoute
@@ -423,6 +430,7 @@ export interface FileRoutesByTo {
   '/admin/calendars': typeof AppAdminCalendarsRoute
   '/admin/claims': typeof AppAdminClaimsRoute
   '/admin/health': typeof AppAdminHealthRoute
+  '/admin/organizers': typeof AppAdminOrganizersRoute
   '/admin/places': typeof AppAdminPlacesRoute
   '/admin/reports': typeof AppAdminReportsRoute
   '/admin/takedowns': typeof AppAdminTakedownsRoute
@@ -481,6 +489,7 @@ export interface FileRoutesById {
   '/_app/admin/calendars': typeof AppAdminCalendarsRoute
   '/_app/admin/claims': typeof AppAdminClaimsRoute
   '/_app/admin/health': typeof AppAdminHealthRoute
+  '/_app/admin/organizers': typeof AppAdminOrganizersRoute
   '/_app/admin/places': typeof AppAdminPlacesRoute
   '/_app/admin/reports': typeof AppAdminReportsRoute
   '/_app/admin/takedowns': typeof AppAdminTakedownsRoute
@@ -539,6 +548,7 @@ export interface FileRouteTypes {
     | '/admin/calendars'
     | '/admin/claims'
     | '/admin/health'
+    | '/admin/organizers'
     | '/admin/places'
     | '/admin/reports'
     | '/admin/takedowns'
@@ -595,6 +605,7 @@ export interface FileRouteTypes {
     | '/admin/calendars'
     | '/admin/claims'
     | '/admin/health'
+    | '/admin/organizers'
     | '/admin/places'
     | '/admin/reports'
     | '/admin/takedowns'
@@ -652,6 +663,7 @@ export interface FileRouteTypes {
     | '/_app/admin/calendars'
     | '/_app/admin/claims'
     | '/_app/admin/health'
+    | '/_app/admin/organizers'
     | '/_app/admin/places'
     | '/_app/admin/reports'
     | '/_app/admin/takedowns'
@@ -875,6 +887,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppAdminHealthRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/admin/organizers': {
+      id: '/_app/admin/organizers'
+      path: '/admin/organizers'
+      fullPath: '/admin/organizers'
+      preLoaderRoute: typeof AppAdminOrganizersRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/admin/places': {
       id: '/_app/admin/places'
       path: '/admin/places'
@@ -1096,6 +1115,7 @@ interface AppRouteChildren {
   AppAdminCalendarsRoute: typeof AppAdminCalendarsRoute
   AppAdminClaimsRoute: typeof AppAdminClaimsRoute
   AppAdminHealthRoute: typeof AppAdminHealthRoute
+  AppAdminOrganizersRoute: typeof AppAdminOrganizersRoute
   AppAdminPlacesRoute: typeof AppAdminPlacesRoute
   AppAdminReportsRoute: typeof AppAdminReportsRoute
   AppAdminTakedownsRoute: typeof AppAdminTakedownsRoute
@@ -1143,6 +1163,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppAdminCalendarsRoute: AppAdminCalendarsRoute,
   AppAdminClaimsRoute: AppAdminClaimsRoute,
   AppAdminHealthRoute: AppAdminHealthRoute,
+  AppAdminOrganizersRoute: AppAdminOrganizersRoute,
   AppAdminPlacesRoute: AppAdminPlacesRoute,
   AppAdminReportsRoute: AppAdminReportsRoute,
   AppAdminTakedownsRoute: AppAdminTakedownsRoute,
