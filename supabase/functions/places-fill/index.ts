@@ -1,6 +1,6 @@
 // places-fill: Geoapify quick fill for new place tiles (D-042 slice 9; the logic is in fill.ts).
 //
-//   POST /places-fill {reason?}  -> runFill(): claims up to 2 fillable tiles, asks Geoapify for
+//   POST /places-fill {reason?}  -> runFill(): claims up to 3 fillable tiles, asks Geoapify for
 //                                   the specific hubs' categories in each tile within the daily
 //                                   budget, ingests the rows as source 'geoapify'.
 //

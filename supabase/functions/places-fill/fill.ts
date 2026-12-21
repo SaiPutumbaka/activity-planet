@@ -5,18 +5,23 @@
 // so everything here runs under `deno test` without network, keys or a database.
 //
 // One run:
-//   1. places_fill_plan claims up to 2 tiles (wanted or filling, demand >= 1, no OSM or Geoapify
-//      run yet) and returns today's budget, the Geoapify categories of active specific hubs, and
+//   1. places_fill_plan claims up to 3 tiles (wanted or filling with demand >= 1, or wanted edge
+//      neighbours within 10 km of a member's region; no OSM or Geoapify run yet) and returns today's budget, the Geoapify categories of active specific hubs, and
 //      the place rules (the same OSM tag rules the nightly extract uses).
-//   2. For each tile: GET /v2/places?categories=...&filter=rect:<tile>&limit=100, at most
-//      MAX_REQUESTS_PER_TILE requests, round-robin over category groups so sports, outdoor,
-//      learning, shop and food categories each get a page before any gets a second. Every request
+//   2. For each tile: GET /v2/places?categories=...&filter=rect:<tile>&bias=proximity:<focus>
+//      &limit=100, at most the tile's max_requests (8 for a member's tile, 4 for an edge
+//      neighbour; migration 82), round-robin over category groups so sports, courts and parks,
+//      outdoor, learning, shop and food categories each get a page before any gets a second. The
+//      focus (the nearest collector region point, 0.1 degree, else the tile centre) makes Geoapify
+//      return the places nearest the member's home first, not any 100 in a 56 x 35 km tile (the
+//      London bug, D-046). Every request
 //      first takes its credits from the daily budget (places_fill_spend, 500 a day); a refusal
 //      stops the run.
 //   3. Each feature's OSM tags (datasource.raw) are matched against the place rules exactly like
 //      scripts/places/extract_places.py (Rules.match and Rules.best), so a Geoapify row gets the
-//      same kind and rule ids the OSM row will have. Unnamed, private and home-building features
-//      and features outside the tile are dropped. osm_ref comes from raw.osm_type + raw.osm_id,
+//      same kind and rule ids the OSM row will have. Unnamed features are dropped unless they are
+//      open-to-the-public courts, pitches, parks or playgrounds (named like the extract names
+//      them); private and home-building features and features outside the tile are dropped. osm_ref comes from raw.osm_type + raw.osm_id,
 //      so the nightly OSM build merges the row (ingest_places, migration 28).
 //   4. ingest_places(source 'geoapify') then finish_place_tile(source 'geoapify'): the tile goes
 //      from wanted to filling, and the map's "Powered by Geoapify" credit shows (place flag 32).
@@ -29,7 +34,8 @@ export const PAGE_LIMIT = 100;
 /** Geoapify Places bills 1 credit per 20 places requested (pricing page, re-check when the key exists). */
 export const CREDITS_PER_PAGE = Math.ceil(PAGE_LIMIT / 20);
 export const MAX_REQUESTS_PER_TILE = 8;
-export const TILES_PER_RUN = 2;
+/** Migration 82: a member's tile plus up to two edge neighbours in one run. */
+export const TILES_PER_RUN = 3;
 export const MAX_ROWS = 2000;
 /** Geoapify free plan: 5 requests a second; one every 250 ms stays under it. */
 export const REQUEST_GAP_MS = 250;
@@ -66,7 +72,28 @@ const GROUP_OF: Record<string, string> = {
   catering: "food",
   adult: "food",
 };
-export const GROUP_ORDER = ["sport", "activity", "outdoors", "learning", "shops", "food"];
+export const GROUP_ORDER = ["sport", "parks", "activity", "outdoors", "learning", "shops", "food"];
+
+/**
+ * Migration 82 (D-046): courts, fields, tracks, parks and playgrounds get their own request group.
+ * In the sport group they shared one page with gyms (sport.fitness is the most used category), and
+ * in outdoors with ski, beaches and boat rental, so a new tile had few of the places pickup games
+ * and runs happen at.
+ */
+const PARK_PREFIXES = [
+  "sport.pitch",
+  "sport.track",
+  "sport.fitness.fitness_station",
+  "leisure.park",
+  "leisure.playground",
+  "leisure.picnic",
+  "pet.dog_park",
+];
+
+export function groupOf(category: string): string | undefined {
+  if (PARK_PREFIXES.some((p) => category === p || category.startsWith(`${p}.`))) return "parks";
+  return GROUP_OF[category.split(".")[0]];
+}
 
 const TAG_ALLOWLIST = [
   "sport",
@@ -96,6 +123,90 @@ const HOME_BUILDINGS = new Set([
   "dormitory",
 ]);
 const PRIVATE_ACCESS = new Set(["private", "no"]);
+/**
+ * Unnamed places the OSM extract keeps under a fallback name (extract_places.py UNNAMED_OK). The
+ * extract also drops unnamed ones inside residential land use, which a quick fill cannot see, so
+ * here they are kept only when the element says it is open to the public.
+ */
+const UNNAMED_OK = new Set([
+  "leisure=pitch",
+  "leisure=track",
+  "leisure=swimming_pool",
+  "leisure=fitness_station",
+  "leisure=playground",
+  "leisure=dog_park",
+  "leisure=ice_rink",
+  "leisure=disc_golf_course",
+]);
+const OPEN_ACCESS = new Set(["yes", "public", "permissive", "designated"]);
+const COURT_SPORTS = new Set([
+  "basketball",
+  "tennis",
+  "volleyball",
+  "beachvolleyball",
+  "pickleball",
+  "handball",
+  "padel",
+  "squash",
+  "racquetball",
+  "badminton",
+  "netball",
+  "paddle_tennis",
+  "beach_tennis",
+  "futsal",
+  "sepak_takraw",
+  "korfball",
+  "shuffleboard",
+  "boules",
+  "bowls",
+  "horseshoes",
+  "cornhole",
+  "table_tennis",
+]);
+const SPORT_LABELS: Record<string, string> = {
+  beachvolleyball: "Beach volleyball",
+  american_football: "Football",
+  soccer: "Soccer",
+  skateboard: "Skate",
+  table_tennis: "Table tennis",
+  multi: "Multi-sport",
+  boules: "Boules",
+  bmx: "BMX",
+};
+const FALLBACK_NAMES: Record<string, string> = {
+  "leisure=track": "Track",
+  "leisure=swimming_pool": "Swimming pool",
+  "leisure=fitness_station": "Outdoor fitness station",
+  "leisure=playground": "Playground",
+  "leisure=dog_park": "Dog park",
+  "leisure=ice_rink": "Ice rink",
+  "leisure=disc_golf_course": "Disc golf course",
+  "leisure=pitch": "Sports field",
+};
+
+function humanize(sport: string): string {
+  const label = SPORT_LABELS[sport];
+  if (label) return label;
+  const s = sport.replace(/_/g, " ");
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/** Port of extract_places.py fallback_name: "Basketball court", "Soccer field", "Playground". */
+export function fallbackName(baseTag: string, tags: Record<string, string>): string {
+  if (baseTag === "leisure=pitch") {
+    const sports = [...tagValues(tags.sport ?? "")].sort();
+    if (sports.length > 0) {
+      const s = sports[0];
+      if (s === "skateboard") return "Skate park";
+      return `${humanize(s)} ${COURT_SPORTS.has(s) ? "court" : "field"}`;
+    }
+  }
+  if (baseTag === "leisure=track") {
+    const sports = tagValues(tags.sport ?? "");
+    if (sports.has("running") || sports.has("athletics")) return "Running track";
+  }
+  return FALLBACK_NAMES[baseTag] ?? "Place";
+}
 const CATEGORY = /^[a-z_]+(\.[a-z_]+){0,4}$/;
 
 export interface Rule {
@@ -110,6 +221,10 @@ export interface Rule {
 export interface Tile {
   id: number;
   bbox: [number, number, number, number];
+  /** Migration 82: the point results are ordered around ([lng, lat]); null: the tile centre. */
+  focus?: [number, number] | null;
+  /** Migration 82: 8 for a member's tile, 4 for an edge neighbour. */
+  max_requests?: number;
 }
 
 export interface Plan {
@@ -155,7 +270,7 @@ export function categoryGroups(categories: [string, number][]): string[][] {
   const groups = new Map<string, string[]>();
   for (const [cat] of categories) {
     if (typeof cat !== "string" || !CATEGORY.test(cat) || BROAD_CATEGORIES.has(cat)) continue;
-    const group = GROUP_OF[cat.split(".")[0]];
+    const group = groupOf(cat);
     if (!group) continue;
     const list = groups.get(group) ?? [];
     if (!list.includes(cat)) list.push(cat);
@@ -164,15 +279,40 @@ export function categoryGroups(categories: [string, number][]): string[][] {
   return GROUP_ORDER.filter((g) => groups.has(g)).map((g) => groups.get(g)!);
 }
 
+/**
+ * The point a tile's results are ordered around: the plan's focus when it is a real point inside
+ * the tile or within about 25 km of it, else the tile centre. Five decimals at most.
+ */
+export function focusOf(tile: Tile): [number, number] {
+  const [w, s, e, n] = tile.bbox;
+  const f = tile.focus;
+  const near =
+    Array.isArray(f) &&
+    f.length === 2 &&
+    Number.isFinite(f[0]) &&
+    Number.isFinite(f[1]) &&
+    f[0] >= w - 0.5 &&
+    f[0] <= e + 0.5 &&
+    f[1] >= s - 0.5 &&
+    f[1] <= n + 0.5;
+  const [lng, lat] = near && f ? f : [(w + e) / 2, (s + n) / 2];
+  const r = (x: number) => Math.round(x * 1e5) / 1e5;
+  return [r(lng), r(lat)];
+}
+
 export function placesUrl(
   categories: string[],
   bbox: [number, number, number, number],
   offset: number,
   key: string,
+  focus?: [number, number],
 ): string {
   const u = new URL(GEOAPIFY_PLACES_URL);
   u.searchParams.set("categories", categories.join(","));
   u.searchParams.set("filter", `rect:${bbox.join(",")}`);
+  // Migration 82: nearest the member's home first (Geoapify: proximity bias orders by distance).
+  const [fl, ft] = focus ?? [(bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2];
+  u.searchParams.set("bias", `proximity:${fl},${ft}`);
   u.searchParams.set("limit", String(PAGE_LIMIT));
   if (offset > 0) u.searchParams.set("offset", String(offset));
   u.searchParams.set("apiKey", key);
@@ -303,8 +443,19 @@ export function featureRow(
   if (hits.length === 0) return { drop: "no_rules" };
   if (PRIVATE_ACCESS.has(str(tags.access))) return { drop: "access_private" };
   if (HOME_BUILDINGS.has(str(tags.building))) return { drop: "home_building" };
-  const name = cleanName(p.name ?? tags.name);
-  if (name === "") return { drop: "unnamed" };
+  let name = cleanName(p.name ?? tags.name);
+  if (name === "") {
+    // Migration 82: an unnamed court, field or playground the element marks as open to the
+    // public keeps the extract's fallback name ("Basketball court").
+    const bases = hits
+      .map((h) => `${h.key}=${h.value ?? "*"}`)
+      .filter((b) => UNNAMED_OK.has(b))
+      .sort();
+    if (bases.length === 0 || !OPEN_ACCESS.has(str(tags.access))) return { drop: "unnamed" };
+    const best = rules.best(hits);
+    const bestBase = `${best.key}=${best.value ?? "*"}`;
+    name = fallbackName(UNNAMED_OK.has(bestBase) ? bestBase : bases[0], tags);
+  }
   const lat = Number(p.lat);
   const lng = Number(p.lon);
   if (
@@ -440,8 +591,13 @@ export async function runFill(deps: FillDeps): Promise<FillResult> {
     const refs = new Set<string>();
     // Round-robin: every group gets a first page before any group gets a second.
     const queue = groups.map((cats) => ({ cats, offset: 0 }));
+    const focus = focusOf(tile);
+    const asked = Math.floor(Number(tile.max_requests ?? MAX_REQUESTS_PER_TILE));
+    const cap = Number.isFinite(asked)
+      ? Math.max(1, Math.min(MAX_REQUESTS_PER_TILE, asked))
+      : MAX_REQUESTS_PER_TILE;
     let failed = 0;
-    while (queue.length > 0 && res.requests < MAX_REQUESTS_PER_TILE) {
+    while (queue.length > 0 && res.requests < cap) {
       const next = queue.shift()!;
       const left = await deps.rpc("places_fill_spend", { p_credits: CREDITS_PER_PAGE });
       if (left === null || left === undefined) {
@@ -454,7 +610,7 @@ export async function runFill(deps: FillDeps): Promise<FillResult> {
       res.credits += CREDITS_PER_PAGE;
       let body: { features?: unknown[] };
       try {
-        const r = await deps.fetch(placesUrl(next.cats, tile.bbox, next.offset, key));
+        const r = await deps.fetch(placesUrl(next.cats, tile.bbox, next.offset, key, focus));
         if (!r.ok) {
           await r.body?.cancel();
           res.reason = `geoapify_http_${r.status}`;

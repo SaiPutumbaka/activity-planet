@@ -1,6 +1,6 @@
 /**
  * Database types, generated from the staging project with the Supabase CLI after
- * migrations 1 to 81 (schema_version 2.77). Regenerate after every migration; do not hand-edit.
+ * migrations 1 to 82 (schema_version 2.78). Regenerate after every migration; do not hand-edit.
  */
 export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[];
 
@@ -6093,6 +6093,10 @@ export type Database = {
       collector_claims_record: { Args: { p_results: Json }; Returns: Json };
       collector_denylist_remote: { Args: never; Returns: Json };
       collector_discovery_yield: { Args: never; Returns: Json };
+      collector_first_night_dispatch: {
+        Args: never;
+        Returns: number;
+      };
       collector_geocode_queue: { Args: { p_limit?: number }; Returns: Json };
       collector_geocode_record: { Args: { p_results: Json }; Returns: Json };
       collector_health_alerts: { Args: never; Returns: number };
@@ -6118,6 +6122,7 @@ export type Database = {
         Args: { p_all?: boolean; p_limit?: number };
         Returns: Json;
       };
+      collector_regions_new: { Args: { p_limit?: number }; Returns: Json };
       collector_regions_record: { Args: { p_regions: Json }; Returns: Json };
       collector_runs_record: { Args: { p_run: Json }; Returns: Json };
       collector_shared_host: { Args: { p_host: string }; Returns: boolean };
@@ -6574,6 +6579,10 @@ export type Database = {
           hub_id: string;
           members: number;
         }[];
+      };
+      hub_spots_near: {
+        Args: { p_lat?: number; p_lng?: number; p_radius_km?: number };
+        Returns: Json;
       };
       image_block_hash: {
         Args: {
@@ -7123,6 +7132,12 @@ export type Database = {
         Args: { p_force?: boolean; p_reason?: string };
         Returns: number;
       };
+      places_fill_fillable: {
+        Args: { p_tile: Database["public"]["Tables"]["place_tiles"]["Row"] };
+        Returns: boolean;
+      };
+      places_fill_focus: { Args: { p_tile_id: number }; Returns: unknown };
+      places_fill_near_member: { Args: { p_tile_id: number }; Returns: boolean };
       places_fill_plan: { Args: { p_limit?: number }; Returns: Json };
       places_fill_release: { Args: { p_tile_id: number }; Returns: boolean };
       places_fill_spend: { Args: { p_credits: number }; Returns: number };

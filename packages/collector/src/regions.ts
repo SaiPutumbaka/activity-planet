@@ -4,7 +4,9 @@
 // of every hand-written city file that overlaps it (config.ts citiesFor) and the discovered
 // sources the database lists for it (GET /collector/sources, D-042 slice 7; absent until then).
 //
-//   fetchRegions   GET  <base>/regions?due=1&limit=N  (collector_regions_due, migration 45)
+//   fetchRegions   GET  <base>/regions?due=1&limit=N  (collector_regions_due, migration 45), or
+//                  GET  <base>/regions/new?limit=N    with fresh (collector_regions_new, migration
+//                                                      82: member-made regions never collected)
 //   fetchSources   GET  <base>/sources?regions=<ids>  (404 until slice 7: no discovered sources)
 //   recordRegions  POST <base>/regions/record         (collector_regions_record)
 //   recordSources  POST <base>/sources/record         (source_candidates_record, migration 46:
@@ -30,6 +32,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** collector_regions_due's and collector_regions_record's largest list (migration 45). */
 export const MAX_REGIONS = 100;
+/** collector_regions_new's largest list (migration 82). */
+export const MAX_NEW_REGIONS = 20;
 /** GET /collector/regions answers at most this many ids per sources request. */
 const SOURCES_CHUNK = 25;
 
@@ -228,13 +232,18 @@ export async function call(
 
 /** Due collector regions (or every region with all), with zones looked up where missing. */
 export async function fetchRegions(
-  opts: ServiceOptions & { all?: boolean; limit?: number },
+  opts: ServiceOptions & { all?: boolean; fresh?: boolean; limit?: number },
 ): Promise<ResolvedRegion[]> {
   checkService(opts);
-  const limit = Math.min(MAX_REGIONS, Math.max(1, opts.limit ?? 20));
-  const { status, body } = await call(opts, `/regions?due=${opts.all ? 0 : 1}&limit=${limit}`);
+  // fresh (D-046, migration 82): member-made regions never collected yet, for the first-night run.
+  const limit = Math.min(opts.fresh ? MAX_NEW_REGIONS : MAX_REGIONS, Math.max(1, opts.limit ?? 20));
+  const path = opts.fresh
+    ? `/regions/new?limit=${limit}`
+    : `/regions?due=${opts.all ? 0 : 1}&limit=${limit}`;
+  const { status, body } = await call(opts, path);
   const rows = (body as { regions?: unknown })?.regions;
-  if (status !== 200 || !Array.isArray(rows)) throw new Error(`GET /regions failed: ${status}`);
+  if (status !== 200 || !Array.isArray(rows))
+    throw new Error(`GET ${path.split("?")[0]} failed: ${status}`);
   return rows.map(regionFromRow);
 }
 
