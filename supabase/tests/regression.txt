@@ -89,3 +89,4 @@ ops_geo_backups.sql
 geo_search_hardening.sql
 any_city_day_one.sql
 organizer_signups.sql
+organizer_signup_alerts.sql

@@ -92,6 +92,8 @@ const ICONS: Record<NotificationKind, LucideIcon> = {
   takedown_new: ShieldAlert,
   moderation_due: ShieldAlert,
   ops_alert: ShieldAlert,
+  // Organizer sign-ups from the site (migration 84).
+  organizer_signup_new: UserPlus,
 };
 
 function InboxPage() {

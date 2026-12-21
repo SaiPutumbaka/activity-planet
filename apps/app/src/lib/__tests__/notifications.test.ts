@@ -417,4 +417,28 @@ describe("moderator alerts (migration 77)", () => {
     });
     expect(notificationCopy(col, NOW).body).toContain("not read");
   });
+
+  // Migration 84.
+  it("names a new organizer sign-up and opens the Organizers list", () => {
+    const one = item("organizer_signup_new", {
+      event_id: null,
+      payload: parsePayload({
+        reference: "OS-1A2B3C4D",
+        group: "Tempe Run Club",
+        activity: "Social 5K",
+        city: "Tempe",
+        more: false,
+      }),
+    });
+    expect(notificationCopy(one, NOW)).toEqual({
+      title: "New organizer sign-up: Tempe Run Club",
+      body: "Social 5K in Tempe",
+    });
+    expect(notificationLink(one)).toEqual({ to: "/admin/organizers" });
+    const more = item("organizer_signup_new", {
+      event_id: null,
+      payload: parsePayload({ more: true }),
+    });
+    expect(notificationCopy(more, NOW).title).toBe("More organizer sign-ups came in");
+  });
 });

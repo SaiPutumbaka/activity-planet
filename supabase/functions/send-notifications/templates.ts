@@ -308,6 +308,23 @@ export function copyFor(
         title: "Activity Planet health alert",
         body: OPS_ALERTS[str(p.alert) ?? ""] ?? null,
       };
+    // Migration 84: a new organizer sign-up from the site (group, activity and city only).
+    case "organizer_signup_new": {
+      if (p.more === true)
+        return {
+          title: "More organizer sign-ups came in",
+          body: "Over 10 today, so the rest of this hour is grouped. Open the Organizers list.",
+        };
+      const group = str(p.group);
+      const what = [str(p.activity), str(p.city)].filter(Boolean).join(" in ");
+      const ref = str(p.reference);
+      return {
+        title: group ? `New organizer sign-up: ${group}` : "New organizer sign-up",
+        body:
+          [what, ref ? `Reference ${ref}` : ""].filter(Boolean).join(". ") ||
+          "Open the Organizers list.",
+      };
+    }
     default:
       return { title: "You have an update on Activity Planet", body: null };
   }
@@ -354,6 +371,7 @@ export function pathFor(
   if (n.kind === "takedown_new") return "/admin/takedowns";
   if (n.kind === "moderation_due") return "/admin";
   if (n.kind === "ops_alert") return "/admin/health";
+  if (n.kind === "organizer_signup_new") return "/admin/organizers"; // Migration 84
   if (n.kind === "chapter_claim_update") {
     const slug = n.chapter?.slug ?? str(n.payload?.chapter_slug);
     if (n.payload?.status === "approved" && slug && SLUG_RE.test(slug)) return `/chapters/${slug}`;
