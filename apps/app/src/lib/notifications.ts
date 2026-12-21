@@ -56,6 +56,13 @@ export interface NotificationPayload {
   images_waiting?: number;
   deletions_stuck?: number;
   listing_removals_waiting?: number;
+  /** organizer_signup_new (migration 84): the sign-up's reference, group, activity and city. */
+  reference?: string;
+  group?: string;
+  activity?: string;
+  city?: string;
+  /** organizer_signup_new: past 10 a day, the rest of the hour shares one notice. */
+  more?: boolean;
   title?: string;
   starts_at?: string;
   ends_at?: string;
@@ -128,6 +135,11 @@ export function parsePayload(raw: unknown): NotificationPayload {
     images_waiting: num(r.images_waiting),
     deletions_stuck: num(r.deletions_stuck),
     listing_removals_waiting: num(r.listing_removals_waiting),
+    reference: str(r.reference),
+    group: str(r.group),
+    activity: str(r.activity),
+    city: str(r.city),
+    more: typeof r.more === "boolean" ? r.more : undefined,
   };
 }
 
@@ -493,6 +505,19 @@ export function notificationCopy(item: CopyInput, now: Date = new Date()): Notif
       return { title: "Moderation queue needs a look", body: dueSummary(p) };
     case "ops_alert":
       return { title: "Activity Planet health alert", body: OPS_ALERTS[p.alert ?? ""] ?? null };
+    // Migration 84: a new organizer sign-up from the site.
+    case "organizer_signup_new": {
+      if (p.more)
+        return {
+          title: "More organizer sign-ups came in",
+          body: "Over 10 today, so the rest of this hour is grouped.",
+        };
+      const what = [p.activity, p.city].filter(Boolean).join(" in ");
+      return {
+        title: p.group ? `New organizer sign-up: ${p.group}` : "New organizer sign-up",
+        body: what || null,
+      };
+    }
     default:
       return { title: "Update", body: null };
   }
@@ -540,6 +565,7 @@ export type NotificationLink =
   | { to: "/admin/health"; search: { tab: "events" } }
   | { to: "/admin/reports" }
   | { to: "/admin/takedowns" }
+  | { to: "/admin/organizers" }
   | { to: "/admin" };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -570,6 +596,7 @@ export function notificationLink(item: LinkInput): NotificationLink | null {
   if (item.kind === "takedown_new") return { to: "/admin/takedowns" };
   if (item.kind === "moderation_due") return { to: "/admin" };
   if (item.kind === "ops_alert") return { to: "/admin/health", search: { tab: "events" } };
+  if (item.kind === "organizer_signup_new") return { to: "/admin/organizers" }; // Migration 84
   if (item.kind === "chapter_claim_update") {
     const chapterSlug = item.chapter?.slug ?? item.payload.chapter_slug;
     if (item.payload.status === "approved" && chapterSlug) {

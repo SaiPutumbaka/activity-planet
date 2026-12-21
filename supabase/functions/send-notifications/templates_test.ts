@@ -290,6 +290,34 @@ Deno.test("moderator alerts name the queue and open it", () => {
   assertEquals(pathFor(ops), "/admin/health");
 });
 
+// Migration 84.
+Deno.test("an organizer sign-up names the group and opens the Organizers list", () => {
+  const one = n({
+    kind: "organizer_signup_new",
+    event_id: null,
+    payload: {
+      reference: "OS-1A2B3C4D",
+      group: "Tempe Run Club",
+      activity: "Social 5K",
+      city: "Tempe",
+      more: false,
+    },
+  });
+  assertEquals(copyFor(one).title, "New organizer sign-up: Tempe Run Club");
+  assertEquals(copyFor(one).body, "Social 5K in Tempe. Reference OS-1A2B3C4D");
+  assertEquals(pathFor(one), "/admin/organizers");
+  const more = n({ kind: "organizer_signup_new", event_id: null, payload: { more: true } });
+  assertEquals(copyFor(more).title, "More organizer sign-ups came in");
+  const bare = n({ kind: "organizer_signup_new", event_id: null, payload: {} });
+  assertEquals(copyFor(bare).title, "New organizer sign-up");
+  assertEquals(copyFor(bare).body, "Open the Organizers list.");
+  const html = render(
+    n({ kind: "organizer_signup_new", event_id: null, payload: { group: "<b>Club</b>" } }),
+    links,
+  ).html;
+  assert(!html.includes("<b>Club</b>"));
+});
+
 Deno.test("the postal address joins the footer only when set", () => {
   const plain = render(n({}), links);
   assert(!plain.text.includes("Activity Planet, "));

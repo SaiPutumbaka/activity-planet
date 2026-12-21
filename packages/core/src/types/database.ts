@@ -8167,7 +8167,8 @@ export type Database = {
         | "report_new"
         | "takedown_new"
         | "moderation_due"
-        | "ops_alert";
+        | "ops_alert"
+        | "organizer_signup_new";
       org_kind: "university" | "company" | "community";
       org_role: "member" | "officer" | "admin";
       place_source: "osm" | "geoapify" | "user" | "venue";
@@ -8367,6 +8368,7 @@ export const Constants = {
         "takedown_new",
         "moderation_due",
         "ops_alert",
+        "organizer_signup_new",
       ],
       org_kind: ["university", "company", "community"],
       org_role: ["member", "officer", "admin"],
