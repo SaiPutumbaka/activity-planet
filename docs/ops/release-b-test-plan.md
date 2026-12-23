@@ -342,6 +342,23 @@ second address or a friend's phone) on production unless a line says staging.
 - [ ] **Health and alerts.** `/admin/health` opens for you (you are the admin). If you ever get
       a "health alert" notification, tell Claude what it says.
 
+**Added Dec 23: what shipped on Dec 21** (production)
+
+- [ ] **Spots near you.** On Home, when there are no plans near you, a "Spots near you" card lists
+      places for each of your hobbies. Tapping a row opens the Map tab's list of those places.
+- [ ] **Invite friends.** On the You tab, "Invite friends" opens the share sheet with a message
+      that holds your handle and a link to `https://activityplanet.app/join`. The link opens a
+      page that sends a visitor to sign-up.
+- [ ] **Organizers page.** `https://activityplanet.app` shows a "Run a group?" section and a
+      "For organizers" link in the footer. Fill the form on `/organizers` once with a test group:
+      it says what happens next, and the sign-up appears in the app under Admin, Organizers,
+      "To follow up". Mark it "not a fit" afterwards.
+- [ ] **A second city.** In the location sheet pick a city far from Atlanta (for example
+      "Tempe"). The Map shows places near that city's centre within a few minutes. Shows and
+      games for it arrive with the next hourly collector run; GitHub can start that run hours
+      late until the token of FOUNDER-TODO List 2 item 3 is in place, so check again later
+      before calling it a failure. Switch back to your own city afterwards.
+
 ## 5. Release criteria (go or no-go on Jan 3)
 
 Release B ships by Jan 4 only when all of these hold on the release candidate merged to `main`:

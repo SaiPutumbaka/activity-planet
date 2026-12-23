@@ -1,6 +1,57 @@
 # Founder To-Do: things only Sai can do
 
-## What is left for Sai (updated Dec 6, 2026)
+## The two lists (updated Dec 23, 2026)
+
+Where things stand: production is on schema 2.79 with every scheduled job green. The event finder has run on production since Dec 7: 25 sources it found by itself are switched on and feed 199 upcoming events (2,260 upcoming imported events in all). "Any city, day one" (D-046) and the organizer sign-up page went live on Dec 21. Still one account (yours), no organizer sign-ups yet, and nothing from the Dec 6 short list below has been done.
+
+### List 1: Claude does these alone (in this order)
+
+1. **Quiet the alerts.** You have 75 unread health and collector alerts since Dec 6. They fire for one failed server call in a day and every time GitHub starts a job late, so they no longer tell you anything. Make them fire only for real problems and say what failed.
+2. **Merge the organizer sign-up alert.** It is finished on the branch `claude/organizer-signup-alert` (migration 84) but not merged: after a review and a staging test you get an email, a push and an inbox notice for every organizer who signs up.
+3. **Jobs that start on time.** GitHub starts this repository's scheduled jobs 6 to 20 hours late and skips most of the 15-minute uptime checks. Build a starter inside the production database (which is punctual) that tells GitHub to run each job at its time; it works the moment the token from your item 3 exists. Until then, an uptime check that runs inside the database every 15 minutes and needs nothing from you.
+4. **Events for friends in Germany and the UK.** The EU rules are half built on the branch `claude/eu-events-conditions` (text-mining opt-outs, first-party sources only, excerpts without images, no private people, an Impressum page, EU and UK privacy sections). Bring it up to date with main, review and test it, merge it with EU collection still off, and write down exactly what is left before it can be switched on.
+5. **Housekeeping.** The pending GitHub Actions update (pull request 1), and the phone checklist for what shipped on Dec 21 (done: "Added Dec 23" in `docs/ops/release-b-test-plan.md`).
+6. **After each of your steps:** the first backup with its restore proof (your item 2), the switch to on-time jobs (3), a dry run and the sign-in settings job (4), your address into email footers, the Terms and the Impressum (8), the attorney email as a Gmail draft (9), the moderator role for your friend.
+7. **Watch:** the nightly event finder and collector, the first organizer sign-up, and the first member outside Atlanta (their shows should appear within the hour).
+
+### List 2: you and Claude together (Claude opens the tabs and does the clicking; you enter only what is sensitive)
+
+How to use it: in the Claude that drives your browser, say "Open `https://github.com/SaiPutumbaka/activity-planet/blob/main/docs/FOUNDER-TODO.md` and do item N of List 2 with me. Stop whenever a password, a key, a payment or my identity is needed and let me type it." Paste secret values straight from one tab into the other; never type them into a chat. When an item says "tell Claude here", come back to this session.
+
+1. **Walk through production in the browser, then three phone-only checks** (45 minutes, then 15 on the phone).
+   - Claude opens `https://app.activityplanet.app` and `https://activityplanet.app` and works through the blocks "Added Dec 6" and "Added Dec 23" in section 4 of `docs/ops/release-b-test-plan.md`, telling you each line that fails.
+   - You enter: your sign-in (the emailed code).
+   - Phone only, you alone: Safari, Share, Add to Home Screen; You, Notifications, turn them on; send a chat photo from the camera roll to a second account.
+   - Why first: address search has not been used once on production yet, so this is its first real test.
+2. **Backup key** (10 minutes).
+   - You alone, in Terminal, because Claude must never create or see this key: Mac `brew install age` then `age-keygen -o ~/activity-planet-backup.key`; Windows `winget install --id FiloSottile.age`, reopen PowerShell, `age-keygen -o $HOME\activity-planet-backup.key`. It prints `Public key: age1...`. Put the `.key` file in your password manager and on a USB stick.
+   - Claude opens `https://github.com/SaiPutumbaka/activity-planet/settings/variables/actions`, New repository variable, name `BACKUP_AGE_RECIPIENT`.
+   - You paste: the `age1...` value (it is public, not a secret).
+   - Tell Claude here: Claude runs the first backup with the restore check and reports the result.
+3. **A GitHub token so jobs start on time** (10 minutes; replaces UptimeRobot).
+   - Claude opens `https://github.com/settings/personal-access-tokens/new`: name `activity-planet jobs`, the longest expiry offered, "Only select repositories" with `activity-planet`, Repository permissions, Actions: Read and write. Nothing else. Generate.
+   - You enter: your GitHub password or passkey if asked, then copy the token.
+   - Claude opens Supabase, the **production** project (`gtesfiqxqontescqpllo`), Integrations (or Project Settings), Vault, Secrets, Add new secret, name `github_actions_token`.
+   - You paste: the token as the secret's value, Save. Do not paste it into the SQL editor (that keeps a history).
+   - Tell Claude here: Claude checks it and switches the jobs to on-time starts.
+4. **Production environment and token split** (30 minutes, in one sitting, not between 02:00 and 06:00 UTC). This closes the last open security item: today a workflow on any branch could use the production database password.
+   - Claude opens `https://github.com/SaiPutumbaka/activity-planet/settings/environments`: `production` (create it if missing), Deployment branches "Selected branches and tags", add `main`, **no** required reviewers; an empty `staging` environment if missing.
+   - Claude opens, one at a time: Vercel, each project, Settings, Git, Deploy Hooks; Supabase production, Project Settings, Database, Reset database password; `https://supabase.com/dashboard/account/tokens` for two new tokens with the scopes listed at the top of `.github/workflows/migrate.yml` plus Auth Read-write, one limited to staging and one to production.
+   - You copy and paste each value into its GitHub secret: `VERCEL_DEPLOY_HOOK_WEB`, `VERCEL_DEPLOY_HOOK_APP`, `SUPABASE_PROD_DB_PASSWORD` and `SUPABASE_PROD_ACCESS_TOKEN` into the `production` environment; `SUPABASE_STAGING_ACCESS_TOKEN` as a repository secret. Claude then deletes the old repository copies and `SUPABASE_ACCESS_TOKEN`.
+   - Tell Claude here: Claude runs a dry run and the sign-in settings job to prove the new secrets work.
+5. **Sign-in email settings by hand** (5 minutes; skip it if item 4 is done, the job does the same). Claude opens Supabase production, Authentication: Rate Limits, emails sent per hour `20`; URL Configuration, Site URL `https://app.activityplanet.app`, and removes every redirect address that contains `localhost`. Nothing sensitive to enter beyond being signed in.
+6. **Delete the old Geoapify browser key** (2 minutes). Claude opens `https://myprojects.geoapify.com`, your project, API keys, and finds the key that has allowed domains set (the server key has none). You sign in and confirm Delete. Claude then starts a new plan in the app and checks that address suggestions still appear.
+7. **`support@activityplanet.app`** (15 minutes plus up to an hour for DNS). Claude opens improvmx.com, adds the domain `activityplanet.app` and the alias `support`; then Vercel, Domains, `activityplanet.app`, DNS Records: `MX` `@` `mx1.improvmx.com` priority 10, `MX` `@` `mx2.improvmx.com` priority 20, `TXT` `@` `v=spf1 include:spf.improvmx.com ~all` (added to an existing `v=spf1` record if there is one; the `send` records are Resend's and stay). You enter: the inbox it forwards to and a password for ImprovMX. Done when a test email to `support@` arrives.
+8. **Postal address, then the copyright (DMCA) agent** (45 minutes plus the provider's own wait; the mailbox fee and $6). Claude opens the provider you pick (a virtual mailbox with a street address is the simpler fit) and fills the forms; you enter your legal name, ID and payment. Then Claude opens the Copyright Office's agent directory and fills it from `docs/legal/dmca-agent-prep.md`; you enter the account password and the payment. Tell Claude here the public address: it goes into email footers, the Terms and the Impressum.
+9. **Attorney packet** (5 minutes). Tell Claude here who should get it (the first free option is GSU's Entrepreneurship and Innovation Institute office hours, or a Georgia law-school clinic). Claude puts a ready draft with the packet in your Gmail; you read it and press Send.
+10. **Organizer outreach** (ongoing). From your two organizer lists, Claude opens each organizer's contact page and pastes the message; you press Send. Sign-ups show in the app under Admin, Organizers, and by email and push once List 1 item 2 is merged.
+11. **Later, same way:** Cloudflare Turnstile for the organizer form (site key and secret key into Vercel), Google sign-in (Google Cloud console; the client secret into Supabase), Stripe test keys on staging, a second moderator (tell Claude here their @handle). UptimeRobot is not needed once item 3 is done.
+
+Decisions that stand unless you say otherwise: the event finder's quality check allows one miss among 8 known Atlanta sources; refunds, the 12% platform fee and "payments off until the attorney answers" as in D-044; EU event collection stays off until List 1 item 4 and the attorney's answer.
+
+---
+
+## Earlier short list (Dec 6, 2026): the detailed clicks for each step
 
 Only things nobody but you can do: they need your logins, your money, your signature or your phone. Do them in this order. Secrets go only into the dashboards named, never into chat, the repo or a `.env` file in git. "After the merge" means after Claude merges `main-r1pc3k` to `main`; Claude tells you when.
 
