@@ -315,15 +315,19 @@ Deno.test("a health alert says how many calls failed and how, and which jobs", (
       jobs: 2,
       names: "recs-embed,\nimport-feed-7",
     }),
-    "Scheduled jobs failed on Dec 23 (2): recs-embed, import-feed-7. Check cron.job_run_details.",
+    "2 scheduled jobs failed on Dec 23 (UTC): recs-embed, import-feed-7. Check cron.job_run_details.",
   );
   assertEquals(
     body({ alert: "cron_failures", day: "2026-12-23", count: 9, jobs: 5, names: "a, b, c" }),
-    "Scheduled jobs failed on Dec 23 (5): a, b, c and 2 more. Check cron.job_run_details.",
+    "5 scheduled jobs failed on Dec 23 (UTC): a, b, c and 2 more. Check cron.job_run_details.",
+  );
+  assertEquals(
+    body({ alert: "cron_failures", day: "2026-01-01", count: 1, jobs: 1, names: "recs-embed" }),
+    "1 scheduled job failed on Jan 1 (UTC): recs-embed. Check cron.job_run_details.",
   );
   assertEquals(
     body({ alert: "cron_failures", day: "see https://example.org", jobs: 3, names: "a, b, c" }),
-    "Scheduled jobs failed in the last day (3): a, b, c. Check cron.job_run_details.",
+    "3 scheduled jobs failed in the last day: a, b, c. Check cron.job_run_details.",
   );
   // Names without a day and a job count (the first draft of migration 85).
   assertEquals(
@@ -357,14 +361,33 @@ Deno.test("a health alert's new body reaches the email and the push as plain tex
     links,
   );
   const body =
-    "Scheduled jobs failed on Dec 23 (2): send-notifications, <b>places-fill</b>. Check cron.job_run_details.";
+    "2 scheduled jobs failed on Dec 23 (UTC): send-notifications, <b>places-fill</b>. Check cron.job_run_details.";
   assertStringIncludes(r.text, body);
   // In HTML the job name is text, not markup.
   assert(!r.html.includes("<b>places-fill"));
   assertStringIncludes(r.html, "&lt;b&gt;places-fill&lt;/b&gt;");
-  // The push line is the same sentence, cut to its limit.
-  assert(r.push.body.length <= 180);
-  assertStringIncludes(body, r.push.body.replace(/…$/, "").trimEnd());
+  // The push carries the whole sentence (it is under the 180-character limit).
+  assert(body.length < 180);
+  assertEquals(r.push.body, body);
+
+  // A sentence over the limit is cut for the push, not dropped.
+  const long = render(
+    n({
+      kind: "ops_alert",
+      event_id: null,
+      payload: {
+        alert: "cron_failures",
+        day: "2026-12-23",
+        count: 30,
+        jobs: 12,
+        names: `${"a".repeat(60)}, ${"b".repeat(60)}, ${"c".repeat(60)}`,
+      },
+    }),
+    links,
+  );
+  assertStringIncludes(long.text, " and 9 more. Check cron.job_run_details.");
+  assert(long.push.body.length <= 180);
+  assert(long.push.body.startsWith("12 scheduled jobs failed on Dec 23 (UTC): aaaa"));
 });
 
 // Migration 84.

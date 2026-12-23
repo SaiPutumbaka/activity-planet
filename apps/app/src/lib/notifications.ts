@@ -542,15 +542,22 @@ export function notificationCopy(item: CopyInput, now: Date = new Date()): Notif
   }
 }
 
+/**
+ * The health snapshot lists at most this many stale or failing sources, and the alert counts that
+ * list, so a count that reaches it means "this many or more".
+ */
+const SOURCE_LIST_CAP = 100;
+
 /** "A, B and 2 more": names holds at most three of the count. */
-function namedList(names: string, count: number | undefined): string {
+function namedList(names: string, count: number | undefined, atLeast = false): string {
   const more = typeof count === "number" ? count - 3 : 0;
-  return more > 0 ? `${names} and ${more} more` : names;
+  return more > 0 ? `${names} and ${atLeast ? "at least " : ""}${more} more` : names;
 }
 
 /** " (5)" after the subject, so the size of the problem is read before a long list is cut off. */
-function howMany(count: number | undefined): string {
-  return typeof count === "number" && count > 0 ? ` (${count})` : "";
+function howMany(count: number | undefined, atLeast = false): string {
+  if (typeof count !== "number" || count <= 0) return "";
+  return atLeast ? ` (${count} or more)` : ` (${count})`;
 }
 
 /** "Dec 23" for a UTC day written YYYY-MM-DD; null for anything else. */
@@ -578,8 +585,17 @@ export function opsAlertBody(p: NotificationPayload): string | null {
     return `${p.count} of ${p.total} server calls failed in the last 6 hours${top ? ` (mostly ${top})` : ""}.`;
   }
   if (p.alert === "cron_failures" && p.names) {
+    // The day is the UTC day the runs started on, so the sentence says so: for a reader west of
+    // Greenwich it can be tomorrow's date.
     const day = shortDay(p.day);
-    return `Scheduled jobs failed ${day ? `on ${day}` : "in the last day"}${howMany(p.jobs)}: ${namedList(p.names, p.jobs)}.`;
+    const jobs = typeof p.jobs === "number" && p.jobs > 0 ? p.jobs : undefined;
+    const subject =
+      jobs === undefined
+        ? "Scheduled jobs"
+        : jobs === 1
+          ? "1 scheduled job"
+          : `${jobs} scheduled jobs`;
+    return `${subject} failed ${day ? `on ${day} (UTC)` : "in the last day"}: ${namedList(p.names, jobs)}.`;
   }
   return OPS_ALERTS[p.alert ?? ""] ?? null;
 }
@@ -621,12 +637,13 @@ export function collectorAlertBody(p: NotificationPayload): string | null {
         .filter(Boolean);
       return `Jobs not run on time${howMany(jobs.length)}: ${jobs.join(", ")}.`;
     }
+    const atLeast = typeof p.count === "number" && p.count >= SOURCE_LIST_CAP;
     if (p.alert === "sources_stale")
-      return `Sources not read on time${howMany(p.count)}: ${namedList(p.names, p.count)}.`;
+      return `Sources not read on time${howMany(p.count, atLeast)}: ${namedList(p.names, p.count, atLeast)}.`;
     // Says only what the database knows: the alert is sent for a streak of 7 and for one event
     // that could not be saved, and the notice does not say which.
     if (p.alert === "sources_failing")
-      return `Failing sources${howMany(p.count)}: ${namedList(p.names, p.count)}. Each read nothing 7 runs in a row or had an event that could not be saved.`;
+      return `Failing sources${howMany(p.count, atLeast)}: ${namedList(p.names, p.count, atLeast)}. Each read nothing 7 runs in a row or had an event that could not be saved.`;
   }
   return COLLECTOR_ALERTS[p.alert ?? ""] ?? null;
 }

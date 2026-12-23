@@ -280,12 +280,27 @@ Deno.test("events body: POST /ingest/events, shape checked before the database s
   // Migration 85: the collector's gap flag is passed on only when it was sent, so a caller
   // that does not know it leaves the database to its old rule.
   const base6 = { run_id: "r", source, items: [], complete: false };
-  const noGap = parseEventsBody(base6);
-  assertEquals(noGap.ok && "p_gap" in noGap.args, false);
-  const gapTrue = parseEventsBody({ ...base6, gap: true });
-  assertEquals(gapTrue.ok && gapTrue.args.p_gap, true);
-  const gapFalse = parseEventsBody({ ...base6, gap: false });
-  assertEquals(gapFalse.ok && gapFalse.args.p_gap, false);
+  const args6 = {
+    p_source: source,
+    p_items: [],
+    p_complete: false,
+    p_enable: false,
+    p_run_id: "r",
+    p_seen: [],
+  };
+  // Whole results, so a body that is refused cannot pass for "p_gap is false".
+  assertEquals(parseEventsBody(base6), { ok: true, runId: "r", args: args6 });
+  assertEquals(parseEventsBody({ ...base6, gap: true }), {
+    ok: true,
+    runId: "r",
+    args: { ...args6, p_gap: true },
+  });
+  // false is the value the flag exists for: the read went through and found nothing.
+  assertEquals(parseEventsBody({ ...base6, gap: false }), {
+    ok: true,
+    runId: "r",
+    args: { ...args6, p_gap: false },
+  });
   for (const gap of [null, "true", 1]) {
     assertEquals(parseEventsBody({ ...base6, gap }), { ok: false, error: "invalid_gap" });
   }

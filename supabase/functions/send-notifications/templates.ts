@@ -363,10 +363,19 @@ function opsAlertBody(p: Record<string, unknown>): string | null {
   }
   const names = str(p.names);
   if (alert === "cron_failures" && names) {
+    // The day is the UTC day the runs started on, so the sentence says so: for a reader west of
+    // Greenwich it can be tomorrow's date.
     const day = shortDay(str(p.day));
-    const jobs = num(p.jobs);
+    const n = num(p.jobs);
+    const jobs = n !== undefined && n > 0 ? n : undefined;
+    const subject =
+      jobs === undefined
+        ? "Scheduled jobs"
+        : jobs === 1
+          ? "1 scheduled job"
+          : `${jobs} scheduled jobs`;
     const more = jobs !== undefined && jobs > 3 ? ` and ${jobs - 3} more` : "";
-    return `Scheduled jobs failed ${day ? `on ${day}` : "in the last day"}${jobs !== undefined && jobs > 0 ? ` (${jobs})` : ""}: ${oneLine(names, 200)}${more}. Check cron.job_run_details.`;
+    return `${subject} failed ${day ? `on ${day} (UTC)` : "in the last day"}: ${oneLine(names, 200)}${more}. Check cron.job_run_details.`;
   }
   return OPS_ALERTS[alert] ?? null;
 }

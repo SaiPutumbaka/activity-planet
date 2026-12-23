@@ -444,6 +444,16 @@ describe("moderator alerts (migration 77)", () => {
     expect(body({ alert: "sources_stale", count: 40, names: "A, B, C" })).toBe(
       "Sources not read on time (40): A, B, C and 37 more.",
     );
+    // The database counts a list it cuts at 100, so 100 is "100 or more" and 99 is exact.
+    expect(body({ alert: "sources_stale", count: 99, names: "A, B, C" })).toBe(
+      "Sources not read on time (99): A, B, C and 96 more.",
+    );
+    expect(body({ alert: "sources_stale", count: 100, names: "A, B, C" })).toBe(
+      "Sources not read on time (100 or more): A, B, C and at least 97 more.",
+    );
+    expect(body({ alert: "sources_failing", count: 100, names: "A, B, C" })).toBe(
+      "Failing sources (100 or more): A, B, C and at least 97 more. Each read nothing 7 runs in a row or had an event that could not be saved.",
+    );
     // The alert is sent for a streak of 7 and for a single event that could not be saved, so
     // the sentence claims neither on its own.
     expect(
@@ -487,13 +497,20 @@ describe("moderator alerts (migration 77)", () => {
         jobs: 2,
         names: "recs-embed, import-feed-7",
       }),
-    ).toBe("Scheduled jobs failed on Dec 23 (2): recs-embed, import-feed-7.");
+    ).toBe("2 scheduled jobs failed on Dec 23 (UTC): recs-embed, import-feed-7.");
     expect(
       body({ alert: "cron_failures", day: "2026-12-23", count: 9, jobs: 5, names: "a, b, c" }),
-    ).toBe("Scheduled jobs failed on Dec 23 (5): a, b, c and 2 more.");
+    ).toBe("5 scheduled jobs failed on Dec 23 (UTC): a, b, c and 2 more.");
+    // The day is a UTC day and is shown as that day whatever the reader's own time zone.
+    expect(
+      body({ alert: "cron_failures", day: "2026-01-01", count: 1, jobs: 1, names: "recs-embed" }),
+    ).toBe("1 scheduled job failed on Jan 1 (UTC): recs-embed.");
     // A day that is not a date is left out, never shown as it came.
     expect(body({ alert: "cron_failures", day: "<b>today</b>", jobs: 1, names: "a" })).toBe(
-      "Scheduled jobs failed in the last day (1): a.",
+      "1 scheduled job failed in the last day: a.",
+    );
+    expect(body({ alert: "cron_failures", day: "2026-13-45", jobs: 2, names: "a, b" })).toBe(
+      "2 scheduled jobs failed in the last day: a, b.",
     );
     // Notices from before migration 85, or its first draft (names without day and jobs).
     expect(body({ alert: "cron_failures", count: 2, names: "recs-embed, import-feed-7" })).toBe(

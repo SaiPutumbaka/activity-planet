@@ -45,9 +45,10 @@
 --   5. ops_health_alerts (migration 77 body): http_errors needs at least 3
 --      failed calls that are at least half of the calls of the last 6 hours, or
 --      10 failed calls whatever the total (one function that always fails must
---      not hide behind a busy one that works; the dispatchers retry every
---      minute or two while work is waiting, so a real outage reaches 10 within
---      the hour), and says how many of how many and the most common failure.
+--      not hide behind a busy one that works; send-notifications and
+--      recs-embed post every minute or two while work waits and reach 10
+--      within 20 minutes, the slower dispatchers after 2.5 to 5 hours), and
+--      says how many of how many and the most common failure.
 --      Its key is the UTC day, and today's only when today's calls reach the
 --      bar on their own, so one stray failure after midnight does not announce
 --      yesterday's outage again. cron_failures is told per UTC day and set of
@@ -585,7 +586,7 @@ returns boolean language sql immutable set search_path = '' as $$
          and (coalesce(p_failed, 0) * 2 >= coalesce(p_total, 0) or coalesce(p_failed, 0) >= 10);
 $$;
 comment on function private.ops_http_alert_due(integer, integer) is
-  'Migration 85, internal: whether failed outbound calls are worth an alert: at least 3 that are at least half of the calls in the window, or 10 whatever the total (pg_net does not keep which function a call was for, so one function that always fails could otherwise hide behind a busy one that works). A dispatcher that has work waiting posts again every minute or two (send-notifications every 2), so an outage that holds work back reaches 10 within the hour. Not covered: a caller that posts fewer than 3 times in 6 hours and is not retried (the weekly scorecard, the first-night dispatch).';
+  'Migration 85, internal: whether failed outbound calls are worth an alert: at least 3 that are at least half of the calls in the window, or 10 whatever the total (pg_net does not keep which function a call was for, so one function that always fails could otherwise hide behind a busy one that works). How fast one function''s outage reaches 10 depends on its dispatcher: send-notifications (every 2 minutes while a notice waits) and recs-embed (every minute) within 20 minutes, places-fill and the account-deletion sweep after about 2.5 hours (4 posts an hour), place-match after about 5 (2 an hour). Not covered: a caller that posts fewer than 3 times in 6 hours and is not retried (the weekly scorecard, the first-night dispatch).';
 
 -- The UTC day an http_errors notice is keyed by, or null when the window is no alert. The job
 -- runs hourly and its 6-hour window reaches back across midnight until 06:00, so the day is
@@ -652,20 +653,30 @@ begin
     -- the jobs that failed on it. A day's set only grows, so a second job failing later is told
     -- (new hash) and nothing is told twice (a set cut by a sliding window would shrink and
     -- change its hash). Yesterday is read too for what failed after its last hourly run.
+    -- A job is known by its command, not by its id or name: unscheduling and scheduling a job
+    -- again (import_schedule does it to every import-feed job when a source changes) gives it a
+    -- new id and leaves its earlier runs without a name, which must not change the day's hash
+    -- or count as a second job. The name shown is the job's current one, else "job <id>".
     execute $q$select coalesce(jsonb_agg(jsonb_build_object(
                         'alert', 'cron_failures', 'day', g.day, 'count', g.runs, 'jobs', g.jobs,
                         'names', left(g.names, 200), 'key', g.day || ':' || left(g.sig, 8)) order by g.day), '[]'::jsonb)
                  from (select x.day, sum(x.n)::integer as runs, count(*)::integer as jobs,
                               string_agg(x.jobname, ', ' order by x.n desc, x.jobname) filter (where x.o <= 3) as names,
-                              md5(string_agg(x.jobname, ',' order by x.jobname)) as sig
-                         from (select y.day, y.jobname, y.n,
+                              md5(string_agg(x.cmd, chr(10) order by x.cmd)) as sig
+                         from (select y.day, y.cmd, y.jobname, y.n,
                                       row_number() over (partition by y.day order by y.n desc, y.jobname) as o
-                                 from (select to_char(d.start_time at time zone 'UTC', 'YYYY-MM-DD') as day,
-                                              coalesce(j.jobname, 'job ' || d.jobid) as jobname, count(*) as n
-                                         from cron.job_run_details d left join cron.job j on j.jobid = d.jobid
-                                        where d.status = 'failed'
-                                          and d.start_time >= date_trunc('day', now(), 'UTC') - interval '1 day'
-                                        group by 1, 2) y) x
+                                 from (select z.day, z.cmd, z.n,
+                                              coalesce((select j.jobname from cron.job j where j.jobid = z.jid),
+                                                       (select j.jobname from cron.job j where j.command = z.cmd
+                                                         order by j.jobid desc limit 1),
+                                                       'job ' || z.jid) as jobname
+                                         from (select to_char(coalesce(d.start_time, d.end_time) at time zone 'UTC', 'YYYY-MM-DD') as day,
+                                                      coalesce(d.command, 'job ' || d.jobid) as cmd,
+                                                      max(d.jobid) as jid, count(*) as n
+                                                 from cron.job_run_details d
+                                                where d.status = 'failed'
+                                                  and coalesce(d.start_time, d.end_time) >= date_trunc('day', now(), 'UTC') - interval '1 day'
+                                                group by 1, 2) z) y) x
                         group by x.day) g$q$ into v_cron;
     v_alerts := v_alerts || coalesce(v_cron, '[]'::jsonb);
   end if;
@@ -682,7 +693,7 @@ begin
   return v_n;
 end $$;
 comment on function public.ops_health_alerts() is
-  'Migration 77, 85, pg_cron ops-health-alerts hourly at minute 17: http_errors when at least 3 pg_net calls of the last 6 hours failed (timeout, error or HTTP 400 and over) and they are at least half of the calls, or at least 10 failed whatever the total, payload {alert, count: failed, total, top: timeout | error | the HTTP status seen most}; cron_failures for each of today and yesterday (UTC) on which a pg_cron run failed, payload {alert, day, count: failed runs, jobs: how many jobs, names: up to three job names}; no_upcoming_events when no published plan lies ahead. Each goes to every active moderator as an ops_alert (in-app, email and push). Dedupe key ops_alert:<alert>:<period>:<moderator>: for http_errors the UTC day (today only when today''s calls reach the bar on their own, else yesterday); for cron_failures the day of the failures and a hash of the jobs that failed on it, so a further job failing that day is told; for no_upcoming_events the UTC day. Returns the notices added.';
+  'Migration 77, 85, pg_cron ops-health-alerts hourly at minute 17: http_errors when at least 3 pg_net calls of the last 6 hours failed (timeout, error or HTTP 400 and over) and they are at least half of the calls, or at least 10 failed whatever the total, payload {alert, count: failed, total, top: timeout | error | the HTTP status seen most}; cron_failures for each of today and yesterday (UTC) on which a pg_cron run failed, payload {alert, day, count: failed runs, jobs: how many jobs, names: up to three job names}; no_upcoming_events when no published plan lies ahead. Each goes to every active moderator as an ops_alert (in-app, email and push). Dedupe key ops_alert:<alert>:<period>:<moderator>: for http_errors the UTC day (today only when today''s calls reach the bar on their own, else yesterday); for cron_failures the day of the failures and a hash of the commands of the jobs that failed on it, so a further job failing that day is told and a job that was scheduled again under a new id is not; for no_upcoming_events the UTC day. Returns the notices added.';
 
 -- Every hour instead of once a day at 13:17 UTC, so an outage at any hour is inside the 6 hours
 -- pg_net remembers. The dedupe keys (above) decide how often a notice repeats, not the schedule.

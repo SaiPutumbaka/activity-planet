@@ -35,7 +35,8 @@
 --     yesterday's; with real rows the http_errors notice says how many of how
 --     many and the most common failure; cron_failures comes per day and set of
 --     failed jobs with the day, how many jobs and their names, again when a
---     second job fails that day, and a second run adds nothing.
+--     second job fails that day, not when a failed job comes back under a new
+--     id, and a second run adds nothing.
 -- ============================================================================
 begin;
 
@@ -543,23 +544,27 @@ begin
   -- real job has today, and the same for another such job yesterday at 22:00 UTC.
   select coalesce(max(x.c), 0) into v_most
     from (select count(*) as c from cron.job_run_details d
-           where d.status = 'failed' and d.start_time >= date_trunc('day', now(), 'UTC') group by d.jobid) x;
+           where d.status = 'failed' and coalesce(d.start_time, d.end_time) >= date_trunc('day', now(), 'UTC')
+           group by coalesce(d.command, 'job ' || d.jobid)) x;
   insert into cron.job_run_details (jobid, runid, database, username, command, status, return_message, start_time, end_time)
-  select -4242421, -1000000 - g, current_database(), current_user, 'select 1', 'failed', 'alert rules test', now(), now()
+  select -4242421, -1000000 - g, current_database(), current_user, 'select 4242421', 'failed', 'alert rules test', now(), now()
     from generate_series(1, v_most + 1) g;
   select coalesce(max(x.c), 0) into v_most_y
     from (select count(*) as c from cron.job_run_details d
-           where d.status = 'failed' and d.start_time >= date_trunc('day', now(), 'UTC') - interval '1 day'
-             and d.start_time < date_trunc('day', now(), 'UTC') group by d.jobid) x;
+           where d.status = 'failed'
+             and coalesce(d.start_time, d.end_time) >= date_trunc('day', now(), 'UTC') - interval '1 day'
+             and coalesce(d.start_time, d.end_time) < date_trunc('day', now(), 'UTC')
+           group by coalesce(d.command, 'job ' || d.jobid)) x;
   insert into cron.job_run_details (jobid, runid, database, username, command, status, return_message, start_time, end_time)
-  select -4242423, -2000000 - g, current_database(), current_user, 'select 1', 'failed', 'alert rules test',
+  select -4242423, -2000000 - g, current_database(), current_user, 'select 4242423', 'failed', 'alert rules test',
          date_trunc('day', now(), 'UTC') - interval '2 hours', date_trunc('day', now(), 'UTC') - interval '2 hours'
     from generate_series(1, v_most_y + 1) g;
-  -- What today's notice must hold: the jobs that failed today and the hash of their names.
-  select count(*)::integer, md5(string_agg(x.jobname, ',' order by x.jobname)) into v_jobs, v_sig
-    from (select distinct coalesce(j.jobname, 'job ' || d.jobid) as jobname
-            from cron.job_run_details d left join cron.job j on j.jobid = d.jobid
-           where d.status = 'failed' and d.start_time >= date_trunc('day', now(), 'UTC')) x;
+  -- What today's notice must hold: the jobs that failed today (a job is its command) and the
+  -- hash of their commands.
+  select count(*)::integer, md5(string_agg(x.cmd, chr(10) order by x.cmd)) into v_jobs, v_sig
+    from (select distinct coalesce(d.command, 'job ' || d.jobid) as cmd
+            from cron.job_run_details d
+           where d.status = 'failed' and coalesce(d.start_time, d.end_time) >= date_trunc('day', now(), 'UTC')) x;
 
   v_added := public.ops_health_alerts();
   if v_added < 3 then
@@ -603,9 +608,16 @@ begin
   if public.ops_health_alerts() <> 0 then
     raise exception 'FAIL 5 a second run the same hour added notices';
   end if;
+  -- The failed job is scheduled again and fails under its new id (same command): the same job,
+  -- so nothing new. A failed run that never started has an end time only and counts all the same.
+  insert into cron.job_run_details (jobid, runid, database, username, command, status, return_message, start_time, end_time)
+  values (-4242429, -3000000, current_database(), current_user, 'select 4242421', 'failed', 'alert rules test', null, now());
+  if public.ops_health_alerts() <> 0 then
+    raise exception 'FAIL 5 a job scheduled again under a new id was announced as a new failure';
+  end if;
   -- A second job fails later today: told (the set grew), once.
   insert into cron.job_run_details (jobid, runid, database, username, command, status, return_message, start_time, end_time)
-  values (-4242422, -3000001, current_database(), current_user, 'select 1', 'failed', 'alert rules test', now(), now());
+  values (-4242422, -3000001, current_database(), current_user, 'select 4242422', 'failed', 'alert rules test', now(), now());
   perform public.ops_health_alerts();
   select count(*) into v_cnt from public.notifications
    where user_id = um and kind = 'ops_alert' and payload ->> 'alert' = 'cron_failures' and payload ->> 'day' = v_today;
