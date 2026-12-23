@@ -24,6 +24,21 @@
 -- ============================================================================
 begin;
 
+-- Realtime's own server creates the daily partitions of realtime.messages, and only while it
+-- is in use. On an idle project they run out and realtime.send() drops every row with a
+-- warning, so say that here instead of failing further down (migrate.yml wakes it first).
+do $$
+begin
+  if exists (select 1 from pg_class p join pg_namespace n on n.oid = p.relnamespace
+              where n.nspname = 'realtime' and p.relname = 'messages' and p.relkind = 'p')
+     and not exists (select 1 from pg_inherits i join pg_class c on c.oid = i.inhrelid
+                       join pg_class p on p.oid = i.inhparent join pg_namespace n on n.oid = p.relnamespace
+                      where n.nspname = 'realtime' and p.relname = 'messages'
+                        and c.relname = 'messages_' || to_char((now() at time zone 'UTC')::date, 'YYYY_MM_DD')) then
+    raise exception 'FAIL 0 realtime.messages has no partition for today: Realtime is asleep on this project. Wake it (one broadcast through its HTTP API, as migrate.yml does) and run again';
+  end if;
+end $$;
+
 create function pg_temp.uid(p_name text) returns uuid language sql stable as $$
   select current_setting('test.' || p_name)::uuid;
 $$;
