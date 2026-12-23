@@ -22,7 +22,7 @@ _ap_unhex() { python3 -c 'import binascii, sys; sys.stdout.write(binascii.unhexl
 # dump carries (private.restore_extras, migration 87) is rewritten from the catalogs, so the
 # backup knows the policies, triggers and privileges of this very night.
 ap_dump() {
-  local dir="$1" kept f
+  local dir="$1" kept f n
   kept=$(ap_q "select 'APQ:' || coalesce(private.restore_extras_refresh() ->> 'kept', 'none') as v") || kept=failed
   case "$kept" in
     false) echo "restore notes rewritten (private.restore_extras)" ;;
@@ -35,11 +35,17 @@ ap_dump() {
   for f in roles schema data; do
     test -s "$dir/$f.sql" || { echo "::error::$f dump is empty"; return 1; }
   done
+  # The roles file also holds the platform's own "GRANT SET ON PARAMETER ..." lines, given by the
+  # platform's superuser to its own roles. No project's postgres role may repeat them, so the
+  # restore stopped at the first one (seen on Dec 23, 2026, in the first rehearsal). They are
+  # left out: a new project has them, and none is this repository's.
+  n=$(grep -cE '^(GRANT|REVOKE) .* ON PARAMETER ' "$dir/roles.sql" || true)
+  sed -i -E 's/^(GRANT|REVOKE) .* ON PARAMETER /-- &/' "$dir/roles.sql"
   # What a restore depends on: without this row in the data the repair has nothing to work from.
   grep -q '^COPY "private"."restore_extras" ' "$dir/data.sql" \
     || { echo "::error::data.sql does not hold private.restore_extras (migration 87)"; return 1; }
   # Which schemas' rows the data file holds (names and numbers of tables only).
-  echo "Dumps written: $(du -sh "$dir" | cut -f1); data.sql holds rows of $(grep -o '^COPY "[a-z_0-9]*"' "$dir/data.sql" | sort | uniq -c | awk '{printf "%s%s %s tables", sep, $3, $1; sep = ", "}' | tr -d '"')"
+  echo "Dumps written: $(du -sh "$dir" | cut -f1); roles.sql: $n platform parameter grants left out; data.sql holds rows of $(grep -o '^COPY "[a-z_0-9]*"' "$dir/data.sql" | sort | uniq -c | awk '{printf "%s%s %s tables", sep, $3, $1; sep = ", "}' | tr -d '"')"
 }
 
 # ap_dump_internal <file>: the schema of auth, storage and realtime as the linked project has it.
@@ -87,10 +93,11 @@ _ap_local() { psql "$AP_LOCAL_URL" --no-psqlrc -At -c "$1" 2> /dev/null; }
 
 # ap_restore_check <backup dir> <internal schema dump of the source>: restores the dump into an
 # empty local Supabase stack (like a new project: the platform's own auth, storage and realtime
-# schemas, none of ours) with the command of docs/ops/backup-restore.md, the repair inside the
-# same transaction, then proves the copy: private.restore_check(), the schema of the copy dumped
-# again and compared line by line with the source's, the triggers and policies in the platform's
-# schemas, the address change, and the files uploaded with the guide's command and read back.
+# schemas, none of ours) with the command of docs/ops/backup-restore.md, the repair and the new
+# address inside the same transaction, then proves the copy: private.restore_check(), the schema
+# of the copy dumped again and compared line by line with the source's, the triggers and policies
+# in the platform's schemas, the image links, and the files uploaded with the guide's command and
+# read back.
 ap_restore_check() (
   dir="$1"; internal="$2"; ok=1
   repo="$PWD"
@@ -104,16 +111,26 @@ ap_restore_check() (
   # Postgres, Auth, Storage, Realtime (it makes realtime.messages) and the gateway (the upload).
   supabase start -x imgproxy,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor --ignore-health-check > /dev/null 2>&1 \
     || { echo "::error::RESTORE FAIL (the empty local stack did not start)"; supabase stop --no-backup > /dev/null 2>&1; exit 1; }
-  # Realtime creates its table a little after it starts; a new project has it from the start.
-  for _ in $(seq 1 60); do
-    [ "$(_ap_local "select to_regclass('realtime.messages') is not null")" = t ] && break
+  # Auth, Storage and Realtime make their own tables a little after they start; a new project
+  # has them from the start. The data file fills them, so the restore waits until both services
+  # answer (their tables are made before that) and Realtime's table is there.
+  ready() { [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:54321/$1" || true)" = 200 ]; }
+  for _ in $(seq 1 90); do
+    if ready auth/v1/health && ready storage/v1/status \
+       && [ "$(_ap_local "select to_regclass('auth.users') is not null and to_regclass('storage.objects') is not null and to_regclass('realtime.messages') is not null")" = t ]; then
+      break
+    fi
     sleep 2
   done
+  ready auth/v1/health || echo "::warning::the local Auth service does not answer"
+  ready storage/v1/status || echo "::warning::the local Storage service does not answer"
   [ "$(_ap_local "select to_regclass('realtime.messages') is not null")" = t ] \
     || echo "::warning::the local stack has no realtime.messages: its policy is not part of this check"
 
-  # The restore, as the guide runs it: one transaction that ends with the repair.
+  # The restore, as the guide runs it: one transaction that ends with the repair and the copy's
+  # own address (here the local stack's, so that a moved link can be fetched below).
   if psql "$AP_LOCAL_URL" --no-psqlrc --single-transaction --variable ON_ERROR_STOP=1 --quiet -At \
+       --variable ap_url=http://127.0.0.1:54321 \
        --file "$dir/roles.sql" --file "$dir/schema.sql" \
        --command 'SET session_replication_role = replica' --file "$dir/data.sql" \
        --file "$repo/.github/scripts/restore-proof.sql" > "$out" 2> "$log"; then
@@ -134,6 +151,7 @@ ap_restore_check() (
   fi
   line() { grep -m1 "^APQ:$1:" "$out" | cut -d: -f3-; }
   before=$(line before); repair=$(line repair); after=$(line after)
+  links_old=$(line links_old); moved=$(line moved); links_left=$(line links_left); links_new=$(line links_new)
   rm -f "$out" "$log"
   echo "as restored, before the repair: $(printf '%s' "$before" | jq -r '"\(.anon_functions) of \(.functions) functions in public open to anonymous callers (\(.anon_definer) run with their owner'"'"'s rights), \(.user_functions) to signed-in users; \(.anon_write) of \(.tables) tables writable by anonymous callers at table level, \(.user_write) by signed-in users; the check names \(.problems) problems"')"
   echo "the repair: $(printf '%s' "$repair" | jq -c '.')"
@@ -182,20 +200,20 @@ ap_restore_check() (
     fail "TRIGGERS AND POLICIES not compared: the copy's platform schemas could not be dumped"
   fi
 
-  # 4. The copy's own address: stored image links move with it, none is left behind.
-  #    (Links in the three columns the database guards must all move or be cleared; a hub, chapter
-  #    or coach photo link stays only when its image was refused.)
-  old=$(_ap_local "select public.project_url()")
-  guarded="select count(*) from (select avatar_url as u from public.profiles union all select cover_url from public.events union all select cover_url from public.event_series) l where l.u like"
-  others="select count(*) from (select cover_url as u from public.hubs union all select cover_url from public.hub_chapters union all select url from public.coach_photos) l where l.u like"
-  was=$(( $(_ap_local "$guarded '$old/%'") + $(_ap_local "$others '$old/%'") ))
-  moved=$(_ap_local "select public.set_project_url('http://127.0.0.1:54321')")
-  left=$(_ap_local "$guarded '$old/%'"); kept=$(_ap_local "$others '$old/%'")
-  now=$(( $(_ap_local "$guarded 'http://127.0.0.1:54321/%'") + $(_ap_local "$others 'http://127.0.0.1:54321/%'") ))
-  if [ -n "$moved" ] && [ "$left" = 0 ] && [ "$(printf '%s' "$moved" | jq -r '.moved')" = "$now" ]; then
+  # 4. The copy's own address, given inside the restore's transaction: stored image links moved
+  #    with it and none is left behind. (Links in the three columns the database guards must all
+  #    move or be cleared; a hub, chapter or coach photo link stays only when its image was
+  #    refused. The covers of events and series take https links only, so under the local
+  #    stack's http address they are cleared and counted, not moved; the SQL test moves them.)
+  was=$(printf '%s' "$links_old" | jq -r '.guarded + .others' 2> /dev/null || true)
+  left=$(printf '%s' "$links_left" | jq -r '.guarded' 2> /dev/null || true)
+  kept=$(printf '%s' "$links_left" | jq -r '.others' 2> /dev/null || true)
+  now=$(printf '%s' "$links_new" | jq -r '.guarded + .others' 2> /dev/null || true)
+  if [ -n "$now" ] && [ "$left" = 0 ] && [ "$(printf '%s' "$moved" | jq -r '.moved' 2> /dev/null || true)" = "$now" ] \
+     && [ "$(_ap_local "select public.project_url()")" = "http://127.0.0.1:54321" ]; then
     echo "ADDRESS CHANGE PASS: $was links under the old address, $now moved, $kept kept (refused images), cleared $(printf '%s' "$moved" | jq -c 'del(.moved)')"
   else
-    fail "ADDRESS CHANGE FAIL: $was links before, $left left in guarded columns, $now under the new address, result $(printf '%s' "$moved" | cut -c1-200)"
+    fail "ADDRESS CHANGE FAIL: ${was:-?} links before, ${left:-?} left in guarded columns, ${now:-?} under the new address, result $(printf '%s' "$moved" | cut -c1-200)"
   fi
 
   # 5. The files, with the guide's upload command. The copy's storage.objects rows came with the

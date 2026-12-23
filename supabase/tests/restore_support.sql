@@ -4,12 +4,14 @@
 -- at the end. It does to this database what a restore into a new project does:
 -- it gives the client roles everything a new project grants by default on
 -- public, drops the triggers and policies the migrations made in the auth,
--- storage and realtime schemas, deletes the generated vault secrets and empties
--- the migration history, then runs private.restore_repair() and compares the
--- catalogs with what they held before. Nothing leaves the transaction: the
--- grants, the drops, the new secrets and the address change of section 7 are
--- all undone by the rollback (pg_net only sends what is committed), and no
--- other session ever sees them. Secret values are compared as hashes inside DO
+-- storage and realtime schemas, deletes the generated vault secrets, removes
+-- the scheduled jobs and empties the migration history, then runs
+-- private.restore_repair() and compares the catalogs with what they held
+-- before. Nothing leaves the transaction: the grants, the drops, the new
+-- secrets, the jobs and the address change of section 7 are all undone by the
+-- rollback (pg_net only sends what is committed, and pg_cron only hears of a
+-- change to its jobs when it is committed), and no other session ever sees
+-- them. Secret values are compared as hashes inside DO
 -- blocks and never printed. Asserts in DO blocks that raise on failure. Prints
 -- pass/fail lines only.
 --
@@ -18,21 +20,22 @@
 --     nightly schedule.
 --   2 A healthy database: the row equals what the catalogs hold and lists the
 --     sign-up triggers and the storage and realtime policies, every name with
---     its schema, and the privileges of every table, column and function; the
---     check passes; the repair changes nothing.
+--     its schema, the privileges of every table, column and function, and
+--     every scheduled job; the check passes; the repair changes nothing.
 --   3 The round trip: with a new project's default grants back, the objects,
---     the secrets and the history gone, the database counts as an unrepaired
---     copy, the row is not rewritten and the check names what is wrong; the
---     repair brings back exactly what was there (privileges, policies and
---     triggers compared field by field), nine new secrets and the history; a
+--     the secrets, the jobs and the history gone, the database counts as an
+--     unrepaired copy, the row is not rewritten and the check names what is
+--     wrong; the repair brings back exactly what was there (privileges,
+--     policies, triggers and jobs compared field by field), nine new secrets
+--     and the history; a job saved as switched off comes back switched off; a
 --     second run does nothing.
 --   4 What exists is left alone: a policy with the saved name and another
---     definition is not replaced; with one secret gone, that one is made and
---     the other eight keep their values.
---   5 An object that cannot be made, and privileges that cannot be set, are
---     named, kept as pending and tried again on the next run; while one is
---     pending the row is not rewritten; an object whose table is not here is
---     counted, not failed.
+--     definition is not replaced, nor a job with another schedule; with one
+--     secret gone, that one is made and the other eight keep their values.
+--   5 An object that cannot be made, privileges that cannot be set and a job
+--     that cannot be scheduled are named, kept as pending and tried again on
+--     the next run; while one is pending the row is not rewritten; an object
+--     whose table is not here is counted, not failed.
 --   6 Lists that must follow the code: every *_secret a function reads from
 --     the vault is one the repair makes; the image columns set_project_url
 --     moves are exactly the ones with the image guard's trigger.
@@ -118,6 +121,20 @@ create function pg_temp.acl_changed(p_a text, p_b text) returns integer language
    where coalesce(a.acl, '[]'::jsonb) <> coalesce(b.acl, '[]'::jsonb);
 $$;
 
+-- pg_cron's own account of its jobs. Without the ids a job scheduled again equals the one it
+-- replaces; with them, nothing may have been scheduled again.
+create function pg_temp.jobs(p_ids boolean) returns jsonb language plpgsql stable as $$
+declare
+  v jsonb := '[]'::jsonb;
+begin
+  if to_regclass('cron.job') is not null then
+    select coalesce(jsonb_agg(jsonb_build_array(j.jobname, j.schedule, j.command, j.active, j.username, j.database,
+                                                case when p_ids then j.jobid end)
+                              order by j.jobname, j.username, j.schedule, j.command, j.jobid), '[]'::jsonb)
+      into v from cron.job j;
+  end if;
+  return v;
+end $$;
 create function pg_temp.has_problem(p_check jsonb, p_like text) returns boolean language sql as $$
   select exists (select 1 from jsonb_array_elements_text(p_check -> 'problems') x where x like p_like);
 $$;
@@ -224,12 +241,33 @@ declare
   v_fp   jsonb := pg_temp.fp();
   v_sql  text;
   v_n    integer;
+  v_jobs jsonb;
 begin
+  -- One job is switched off for the whole test, so that the row, the round trip and the check
+  -- all meet a job that is not on (every job the migrations schedule is on).
+  if to_regclass('cron.job') is not null then
+    perform cron.alter_job(j.jobid, active := false)
+       from (select c.jobid from cron.job c
+              where c.username = current_user and c.jobname <> 'restore-extras-refresh'
+              order by c.jobname limit 1) j;
+    if (select count(*) from cron.job c where not c.active) <> 1 then
+      raise exception 'setup: exactly one job should be switched off now';
+    end if;
+  end if;
+  v_jobs := pg_temp.jobs(true);
+  -- The row is emptied first: everything it holds below is what this refresh wrote.
+  update private.restore_extras
+     set made_at = now() - interval '1 day', objects = '[]'::jsonb, acls = '[]'::jsonb, jobs = '[]'::jsonb,
+         migrations = '[]'::jsonb, expect = '{}'::jsonb
+   where id = 1;
   v_r := private.restore_extras_refresh();
   if pg_temp.b(v_r, 'kept') is not false then
     raise exception 'FAIL 2 the row was not rewritten on a healthy database: %', v_r;
   end if;
   select * into v_row from private.restore_extras where id = 1;
+  if v_row.made_at is distinct from now() then
+    raise exception 'FAIL 2 the row does not say when it was written';
+  end if;
   if v_row.objects is distinct from private.restore_extras_scan() or jsonb_array_length(v_row.objects) <> pg_temp.n(v_r, 'objects') then
     raise exception 'FAIL 2 the row does not hold what the catalogs hold';
   end if;
@@ -265,6 +303,29 @@ begin
      or not exists (select 1 from jsonb_array_elements(v_row.acls) a
                      where a ->> 'k' = 'n' and a ->> 'o' = 'public' and (a -> 'a' ->> 'authenticated') = 'USAGE') then
     raise exception 'FAIL 2 the privileges in the row are not what the migrations set';
+  end if;
+  -- The scheduled jobs: the row holds each job of the migration owner by name, with its
+  -- schedule, command and state; pg_cron's own table is the other account. And every job this
+  -- database has is one the row can carry: the migration owner's, with a name.
+  if to_regclass('cron.job') is not null then
+    if (select coalesce(jsonb_agg(jsonb_build_array(x ->> 'name', x ->> 'schedule', x ->> 'command', (x ->> 'active')::boolean)
+                                  order by x ->> 'name'), '[]'::jsonb)
+          from jsonb_array_elements(v_row.jobs) x)
+         is distinct from
+       (select coalesce(jsonb_agg(jsonb_build_array(j.jobname, j.schedule, j.command, j.active) order by j.jobname), '[]'::jsonb)
+          from cron.job j
+         where j.jobname is not null
+           and j.username = (select pg_get_userbyid(c.relowner) from pg_class c where c.oid = 'public.meta'::regclass))
+       or jsonb_array_length(v_row.jobs) <> pg_temp.n(v_r, 'jobs')
+       or not exists (select 1 from jsonb_array_elements(v_row.jobs) x
+                       where x ->> 'name' = 'restore-extras-refresh' and x ->> 'schedule' = '33 3 * * *'
+                         and x ->> 'command' = 'select private.restore_extras_refresh()' and x ->> 'active' = 'true') then
+      raise exception 'FAIL 2 the row does not hold the scheduled jobs pg_cron has';
+    end if;
+    if jsonb_array_length(v_row.jobs) <> (select count(*) from cron.job) then
+      raise exception 'FAIL 2 % of the % scheduled jobs are not the migration owner''s or have no name: a backup cannot carry them',
+        (select count(*) from cron.job) - jsonb_array_length(v_row.jobs), (select count(*) from cron.job);
+    end if;
   end if;
   -- As many entries as the catalogs' own account has, of each kind.
   if (select count(*) from jsonb_array_elements(v_row.objects) o where o ->> 'kind' = 'policy')
@@ -338,7 +399,8 @@ begin
      or pg_temp.n(v_r, 'privileges_set') <> 0 or pg_temp.n(v_r, 'privileges_not_here') <> 0
      or pg_temp.n(v_r, 'tables_missing') <> 0 or jsonb_array_length(v_r -> 'not_made') <> 0
      or pg_temp.n(v_r, 'secrets_made') <> 0 or jsonb_array_length(v_r -> 'secrets_failed') <> 0
-     or pg_temp.n(v_r, 'migrations_recorded') <> 0 or v_r ->> 'history_error' is not null then
+     or pg_temp.n(v_r, 'migrations_recorded') <> 0 or v_r ->> 'history_error' is not null
+     or pg_temp.n(v_r, 'jobs_made') <> 0 or pg_temp.jobs(true) <> v_jobs then
     raise exception 'FAIL 2 the repair changed a healthy database: %', v_r - 'saved_at';
   end if;
   insert into rs_acl select 'healthy', a.k, a.ident, a.acl from pg_temp.acl_objects() a;
@@ -367,7 +429,7 @@ begin
   end if;
   update private.restore_extras set expect = v_row.expect where id = 1;
   insert into rs_state values ('fp', v_fp), ('counts', private.restore_counts()), ('objects', v_row.objects),
-                              ('migrations', v_row.migrations), ('acls', v_row.acls);
+                              ('migrations', v_row.migrations), ('acls', v_row.acls), ('jobs', v_row.jobs);
   insert into rs_lines (line) values ('2 a healthy database: ok');
 end $$;
 
@@ -384,11 +446,14 @@ declare
   n_pol     integer;
   n_trg     integer;
   n_hist    integer := 0;
-  n_cron    integer;
+  n_jobs    integer := 0;
   n_acl     integer;
   v_made    timestamptz;
   v_kind    text;
   v_c       jsonb;
+  v_jobs    jsonb := pg_temp.jobs(false);
+  v_name    text;
+  v_id      bigint;
 begin
   select count(*) filter (where o ->> 'kind' = 'policy'), count(*) filter (where o ->> 'kind' = 'trigger')
     into n_pol, n_trg from jsonb_array_elements(v_objects) o;
@@ -429,6 +494,14 @@ begin
   if jsonb_array_length(pg_temp.fp() -> 'policies') <> 0 or jsonb_array_length(pg_temp.fp() -> 'triggers') <> 0 then
     raise exception 'FAIL 3 setup: the objects are still here';
   end if;
+  -- (The scheduled jobs too: a dump has no row of cron.job.)
+  if to_regclass('cron.job') is not null then
+    select count(*) into n_jobs from cron.job j where j.username = current_user and j.jobname is not null;
+    perform cron.unschedule(j.jobname) from cron.job j where j.username = current_user and j.jobname is not null;
+    if n_jobs = 0 or exists (select 1 from cron.job) then
+      raise exception 'FAIL 3 setup: the scheduled jobs are still here (% were the caller''s)', n_jobs;
+    end if;
+  end if;
 
   if not private.restore_is_unrepaired() then
     raise exception 'FAIL 3 a copy without the generated secrets does not count as unrepaired';
@@ -437,6 +510,7 @@ begin
   if pg_temp.b(v_r, 'kept') is not true or v_r ->> 'why' is distinct from 'not_repaired'
      or (select objects from private.restore_extras where id = 1) is distinct from v_objects
      or (select acls from private.restore_extras where id = 1) is distinct from (select v from rs_state where k = 'acls')
+     or (select jobs from private.restore_extras where id = 1) is distinct from (select v from rs_state where k = 'jobs')
      or (select made_at from private.restore_extras where id = 1) is distinct from v_made then
     raise exception 'FAIL 3 the row was rewritten on an unrepaired copy: %', v_r;
   end if;
@@ -455,19 +529,26 @@ begin
   if n_hist > 0 and not pg_temp.has_problem(v_r, n_hist || ' saved migration versions are not recorded here') then
     raise exception 'FAIL 3 the check does not count the unrecorded migrations';
   end if;
+  if n_jobs > 0 and (not pg_temp.has_problem(v_r, format('%s scheduled jobs are missing or differ from the saved ones (%%', n_jobs))
+                     or not pg_temp.has_problem(v_r, format('cron\_jobs: 0 here, %s saved', n_jobs))) then
+    raise exception 'FAIL 3 the check does not count the jobs that are not scheduled: %', v_r -> 'problems';
+  end if;
 
   v_r := private.restore_repair();
-  if to_regclass('cron.job') is not null then
-    select count(*) into n_cron from cron.job;
-  end if;
   if pg_temp.b(v_r, 'restored_copy') is not true
      or pg_temp.n(v_r, 'privileges_set') < n_acl or pg_temp.n(v_r, 'privileges_not_here') <> 0
      or pg_temp.n(v_r, 'policies_made') <> n_pol or pg_temp.n(v_r, 'triggers_made') <> n_trg
      or pg_temp.n(v_r, 'tables_missing') <> 0 or jsonb_array_length(v_r -> 'not_made') <> 0
      or pg_temp.n(v_r, 'secrets_made') <> 9 or jsonb_array_length(v_r -> 'secrets_failed') <> 0
-     or pg_temp.n(v_r, 'migrations_recorded') <> n_hist or v_r ->> 'history_error' is not null then
-    raise exception 'FAIL 3 the repair reports other numbers than what was taken away (% privileges, % policies, % triggers, % migrations): %',
-      n_acl, n_pol, n_trg, n_hist, v_r - 'saved_at';
+     or pg_temp.n(v_r, 'migrations_recorded') <> n_hist or v_r ->> 'history_error' is not null
+     or pg_temp.n(v_r, 'jobs_made') <> n_jobs or pg_temp.n(v_r, 'cron_jobs') is distinct from nullif(n_jobs, 0) then
+    raise exception 'FAIL 3 the repair reports other numbers than what was taken away (% privileges, % policies, % triggers, % migrations, % jobs): %',
+      n_acl, n_pol, n_trg, n_hist, n_jobs, v_r - 'saved_at';
+  end if;
+  -- Every job is scheduled again as it was: name, schedule, command, state, owner and database.
+  if pg_temp.jobs(false) <> v_jobs then
+    raise exception 'FAIL 3 the scheduled jobs are not what they were (% now, % before)',
+      jsonb_array_length(pg_temp.jobs(false)), jsonb_array_length(v_jobs);
   end if;
   -- Every privilege is again exactly what it was: each grantee, privilege and grant option of
   -- every table, column, sequence and function, the two schemas and the defaults. (The repair
@@ -514,10 +595,22 @@ begin
      or private.restore_acl_scan() is distinct from (select v from rs_state where k = 'acls') then
     raise exception 'FAIL 3 a grant option that is not saved was not taken back: %', v_r - 'saved_at';
   end if;
-  -- pg_cron was told to read its jobs again (a data restore loads them without telling it).
-  if n_cron is not null then
-    if pg_temp.n(v_r, 'cron_jobs') <> n_cron or pg_temp.b(v_r, 'cron_reloaded') is not true then
-      raise exception 'FAIL 3 pg_cron was not told to read its % jobs again: %', n_cron, v_r - 'saved_at';
+  -- The job that was off came back off (the comparison above). Switched on, it is no longer
+  -- what the row saved, and the check says so; then it is put back.
+  if n_jobs > 0 then
+    select j.jobid, j.jobname into v_id, v_name from cron.job j where j.username = current_user and not j.active;
+    if v_name is null or (select x ->> 'active' from jsonb_array_elements((select v from rs_state where k = 'jobs')) x
+                           where x ->> 'name' = v_name) is distinct from 'false' then
+      raise exception 'FAIL 3 the job that was switched off is not off, or was not saved as off';
+    end if;
+    perform cron.alter_job(v_id, active := true);
+    if pg_temp.b(private.restore_check(), 'ok')
+       or not pg_temp.has_problem(private.restore_check(), format('1 scheduled jobs are missing or differ from the saved ones (%s)', v_name)) then
+      raise exception 'FAIL 3 the check does not name a job that is on and saved as off';
+    end if;
+    perform cron.alter_job(v_id, active := false);
+    if pg_temp.jobs(false) <> v_jobs then
+      raise exception 'FAIL 3 setup: the jobs are not back as they were';
     end if;
   end if;
   -- The catalogs hold again exactly what they held: every policy's command, roles and both
@@ -572,13 +665,14 @@ begin
   -- Again: nothing to do.
   v_r := private.restore_repair();
   if pg_temp.b(v_r, 'restored_copy') or pg_temp.n(v_r, 'policies_made') <> 0 or pg_temp.n(v_r, 'triggers_made') <> 0
-     or pg_temp.n(v_r, 'privileges_set') <> 0
+     or pg_temp.n(v_r, 'privileges_set') <> 0 or pg_temp.n(v_r, 'jobs_made') <> 0
      or pg_temp.n(v_r, 'secrets_made') <> 0 or pg_temp.n(v_r, 'migrations_recorded') <> 0
      or jsonb_array_length(v_r -> 'not_made') <> 0 or pg_temp.fp() <> v_fp then
     raise exception 'FAIL 3 a second repair did something: %', v_r - 'saved_at';
   end if;
   v_r := private.restore_extras_refresh();
   if pg_temp.b(v_r, 'kept') is not false or (select objects from private.restore_extras where id = 1) is distinct from v_objects
+     or (select jobs from private.restore_extras where id = 1) is distinct from (select v from rs_state where k = 'jobs')
      or (select acls from private.restore_extras where id = 1) is distinct from (select v from rs_state where k = 'acls') then
     raise exception 'FAIL 3 the row is not rewritten (or differs) after the repair: %', v_r;
   end if;
@@ -593,6 +687,9 @@ declare
   v_objects jsonb := (select v from rs_state where k = 'objects');
   v_o       jsonb;
   v_r       jsonb;
+  v_id      bigint;
+  v_name    text;
+  v_sched   text;
 begin
   select o into v_o from jsonb_array_elements(v_objects) o
    where o ->> 'kind' = 'policy' and o ->> 'name' = 'avatars_insert_own_folder';
@@ -612,6 +709,28 @@ begin
   v_r := private.restore_repair();
   if pg_temp.n(v_r, 'policies_made') <> 1 or pg_temp.fp() <> (select v from rs_state where k = 'fp') then
     raise exception 'FAIL 4 the one missing policy was not made alone';
+  end if;
+
+  -- A job that is here under its name with another schedule is not replaced either, and the
+  -- check says that it differs.
+  if to_regclass('cron.job') is not null then
+    select j.jobid, j.jobname, j.schedule into v_id, v_name, v_sched from cron.job j
+     where j.username = current_user order by j.jobname limit 1;
+    perform cron.alter_job(v_id, schedule := '1 1 1 1 *');
+    v_r := private.restore_repair();
+    if pg_temp.n(v_r, 'jobs_made') <> 0 or jsonb_array_length(v_r -> 'not_made') <> 0
+       or (select j.schedule from cron.job j where j.jobid = v_id) is distinct from '1 1 1 1 *' then
+      raise exception 'FAIL 4 the repair replaced a job that was there: %', v_r - 'saved_at';
+    end if;
+    v_r := private.restore_check();
+    if pg_temp.b(v_r, 'ok') or jsonb_array_length(v_r -> 'problems') <> 1
+       or not pg_temp.has_problem(v_r, format('1 scheduled jobs are missing or differ from the saved ones (%s)', v_name)) then
+      raise exception 'FAIL 4 the check does not name the job that differs: %', v_r -> 'problems';
+    end if;
+    perform cron.alter_job(v_id, schedule := v_sched);
+    if not pg_temp.b(private.restore_check(), 'ok') then
+      raise exception 'FAIL 4 setup: the job is not back on its schedule';
+    end if;
   end if;
 
   -- One generated secret gone: not a restored copy (the row is still rewritten), the check names
@@ -663,9 +782,12 @@ begin
                                  'sql', 'create policy rs_p on storage.rs_no_such_table for select to public using (true)'))
     into v_broken from jsonb_array_elements(v_objects) o;
   -- And privileges the same way: a grant to a role that is not here (two for one function: none
-  -- of that function's statements may stay), and an entry for a function that is not here.
+  -- of that function's statements may stay), and an entry for a function that is not here. And
+  -- a job with a schedule pg_cron does not take.
   update private.restore_extras
      set objects = v_broken,
+         jobs = jobs || jsonb_build_array(jsonb_build_object('name', 'rs-no-such-schedule', 'schedule', 'every now and then',
+                                                             'command', 'select 1', 'active', true)),
          acls = acls || jsonb_build_array(
            jsonb_build_object('k', 'f', 'o', 'public.set_project_url(text)',
                               'a', jsonb_build_object('authenticated', 'EXECUTE', 'rs_no_such_role', 'EXECUTE')),
@@ -676,14 +798,17 @@ begin
   v_r := private.restore_repair();
   if pg_temp.n(v_r, 'policies_made') <> 0 or pg_temp.n(v_r, 'tables_missing') <> 1
      or pg_temp.n(v_r, 'privileges_set') <> 0 or pg_temp.n(v_r, 'privileges_not_here') <> 1
-     or jsonb_array_length(v_r -> 'not_made') <> 3
+     or pg_temp.n(v_r, 'jobs_made') <> 0 or jsonb_array_length(v_r -> 'not_made') <> 4
+     or not exists (select 1 from jsonb_array_elements_text(v_r -> 'not_made') x
+                     where x ~ '^job rs-no-such-schedule: [0-9A-Z]{5}$')
+     or exists (select 1 from cron.job j where j.jobname = 'rs-no-such-schedule')
      or not exists (select 1 from jsonb_array_elements_text(v_r -> 'not_made') x
                      where x = 'policy chat_images_insert on storage.objects: 3F000')
      or not exists (select 1 from jsonb_array_elements_text(v_r -> 'not_made') x
                      where x = 'view rs_view on storage.objects: not a policy or a trigger')
      or not exists (select 1 from jsonb_array_elements_text(v_r -> 'not_made') x
                      where x = 'privileges of f public.set_project_url(text): 42704')
-     or (select jsonb_array_length(pending) from private.restore_extras where id = 1) is distinct from 3 then
+     or (select jsonb_array_length(pending) from private.restore_extras where id = 1) is distinct from 4 then
     raise exception 'FAIL 5 what cannot be made or set is not reported and kept: %', v_r - 'saved_at';
   end if;
   -- The grant that could be given went with the one that could not: all of an object or none.
@@ -696,7 +821,8 @@ begin
     raise exception 'FAIL 5 the row was rewritten while an object is pending: %', v_r;
   end if;
   v_r := private.restore_check();
-  if pg_temp.b(v_r, 'ok') is not false or pg_temp.n(v_r, 'pending') <> 3
+  if pg_temp.b(v_r, 'ok') is not false or pg_temp.n(v_r, 'pending') <> 4
+     or not pg_temp.has_problem(v_r, '1 scheduled jobs are missing or differ from the saved ones (rs-no-such-schedule)')
      or not pg_temp.has_problem(v_r, 'privileges differ from the saved ones on 1 objects (f public.set_project_url(text))')
      or not exists (select 1 from jsonb_array_elements_text(v_r -> 'notes') x
                      where x = '1 objects the row holds privileges for are not here')
@@ -707,7 +833,9 @@ begin
   end if;
 
   -- The cause put right (here: the row), the next run makes it and nothing is pending.
-  update private.restore_extras set objects = v_objects, acls = (select v from rs_state where k = 'acls') where id = 1;
+  update private.restore_extras
+     set objects = v_objects, acls = (select v from rs_state where k = 'acls'), jobs = (select v from rs_state where k = 'jobs')
+   where id = 1;
   v_r := private.restore_repair();
   if pg_temp.n(v_r, 'policies_made') <> 1 or jsonb_array_length(v_r -> 'not_made') <> 0
      or pg_temp.n(v_r, 'tables_missing') <> 0
