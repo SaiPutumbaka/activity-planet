@@ -35,8 +35,10 @@
 --      empty runs in a row (the panel still lists from 3), names up to three
 --      sources and repeats once per set of sources and ISO week, not daily.
 --   5. ops_health_alerts (migration 77 body): http_errors needs at least 3
---      failed calls that are at least half of the calls of the last 6 hours,
---      and says how many of how many and the most common failure; cron_failures
+--      failed calls that are at least half of the calls of the last 6 hours, or
+--      10 failed calls whatever the total (one function that always fails must
+--      not hide behind a busy one that works), and says how many of how many
+--      and the most common failure; cron_failures
 --      names up to three jobs. The job now runs every hour at minute 17; a
 --      notice is keyed by the UTC day of the latest failure, so the hourly run
 --      does not announce yesterday's failure again after midnight.
@@ -514,10 +516,13 @@ comment on function public.collector_health_alerts() is
 -- ---------------------------------------------------------------------------
 create or replace function private.ops_http_alert_due(p_total integer, p_failed integer)
 returns boolean language sql immutable set search_path = '' as $$
-  select coalesce(p_failed, 0) >= 3 and coalesce(p_failed, 0) * 2 >= coalesce(p_total, 0);
+  -- Half of the window, or 10 on their own: one function that fails every time must not hide
+  -- behind another that is called often and works.
+  select coalesce(p_failed, 0) >= 3
+         and (coalesce(p_failed, 0) * 2 >= coalesce(p_total, 0) or coalesce(p_failed, 0) >= 10);
 $$;
 comment on function private.ops_http_alert_due(integer, integer) is
-  'Migration 85, internal: whether failed outbound calls are worth an alert: at least 3, and at least half of the calls in the window. One or two failures among twenty are retried by the next tick and say nothing.';
+  'Migration 85, internal: whether failed outbound calls are worth an alert: at least 3 that are at least half of the calls in the window, or 10 whatever the total (pg_net does not keep which function a call was for, so one function that always fails could otherwise hide behind a busy one that works). One to three failures among twenty are retried by the next tick and say nothing.';
 
 create or replace function public.ops_health_alerts()
 returns integer language plpgsql security definer set search_path = '' as $$
@@ -590,7 +595,7 @@ begin
   return v_n;
 end $$;
 comment on function public.ops_health_alerts() is
-  'Migration 77, 85, pg_cron ops-health-alerts hourly at minute 17: http_errors when at least 3 pg_net calls of the last 6 hours failed (timeout, error or HTTP 400 and over) and they are at least half of the calls (payload count, total, top: timeout, error or the status code); cron_failures for failed pg_cron runs of the last day (payload count, names: up to three job names); no_upcoming_events when no published plan lies ahead. Each goes to every active moderator and admin at most once a UTC day: the day of the latest failure for the first two, so a failure before midnight is not announced again after it. Returns the notices added.';
+  'Migration 77, 85, pg_cron ops-health-alerts hourly at minute 17: http_errors when at least 3 pg_net calls of the last 6 hours failed (timeout, error or HTTP 400 and over) and they are at least half of the calls, or when 10 failed (payload count, total, top: timeout, error or the status code); cron_failures for failed pg_cron runs of the last day (payload count, names: up to three job names); no_upcoming_events when no published plan lies ahead. Each goes to every active moderator and admin at most once a UTC day: the day of the latest failure for the first two, so a failure before midnight is not announced again after it. Returns the notices added.';
 
 -- Every hour instead of once a day at 13:17 UTC, so an outage at any hour is inside the 6 hours
 -- pg_net remembers. The dedupe key still allows one notice per alert and UTC day (the day of

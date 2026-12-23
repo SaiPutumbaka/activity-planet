@@ -22,7 +22,8 @@
 --     sources_stale stays quiet while the ingest job is overdue and names the
 --     source once it is not; a member gets none.
 --   5 Outbound calls and scheduled jobs: 1 to 3 failures among 22 are no
---     alert, half of them are; with real rows the http_errors notice says how
+--     alert, half of them are, and so are 10 whatever the total; with real
+--     rows the http_errors notice says how
 --     many of how many and the most common failure, cron_failures names the
 --     job, each is keyed by the UTC day of its latest failure, and a second
 --     run adds nothing.
@@ -324,12 +325,17 @@ declare
   n        public.notifications%rowtype;
 begin
   -- What December 2026 looked like: one to three failures in a window of about 22 calls.
-  if private.ops_http_alert_due(22, 1) or private.ops_http_alert_due(22, 3) or private.ops_http_alert_due(22, 10) then
+  if private.ops_http_alert_due(22, 1) or private.ops_http_alert_due(22, 3) or private.ops_http_alert_due(22, 9)
+     or private.ops_http_alert_due(500, 9) then
     raise exception 'FAIL 5 a few failed calls among many are an alert';
   end if;
   if not private.ops_http_alert_due(22, 11) or not private.ops_http_alert_due(22, 22)
      or not private.ops_http_alert_due(5, 3) or not private.ops_http_alert_due(3, 3) then
     raise exception 'FAIL 5 half of the calls failing is not an alert';
+  end if;
+  -- One function that fails every time among a busy one that works: 10 are enough on their own.
+  if not private.ops_http_alert_due(22, 10) or not private.ops_http_alert_due(500, 10) then
+    raise exception 'FAIL 5 ten failed calls are not an alert';
   end if;
   -- Two failures are never enough, however few calls there were.
   if private.ops_http_alert_due(2, 2) or private.ops_http_alert_due(0, 0)
