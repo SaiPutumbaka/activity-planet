@@ -9,6 +9,7 @@ const {
   parseCollectorHealth,
   removalExplainer,
   startLabel,
+  senderHint,
   startsHint,
   startsLines,
 } = await import("../collector-admin");
@@ -106,24 +107,47 @@ describe("job starts and uptime on the health page", () => {
       starts({
         state: "on",
         last: { job: "verify", at: "2026-12-23T18:07:00Z", outcome: "ok", status: 204 },
-        uptime: { state: "on", at: "2026-12-23T18:16:00Z", ok: 2, failed: 0, waiting: 0 },
+        uptime: {
+          state: "on",
+          at: "2026-12-23T18:16:00Z",
+          ok: 1,
+          failed: 0,
+          lost: 1,
+          waiting: 0,
+          stuck: true,
+        },
       }),
     ).toEqual({
       state: "on",
       last: { job: "verify", at: "2026-12-23T18:07:00Z", outcome: "ok", status: 204 },
-      uptime: { state: "on", at: "2026-12-23T18:16:00Z", ok: 2, failed: 0, waiting: 0 },
+      uptime: {
+        state: "on",
+        at: "2026-12-23T18:16:00Z",
+        ok: 1,
+        failed: 0,
+        lost: 1,
+        waiting: 0,
+        stuck: true,
+      },
     });
-    // No start yet, no round yet, and values of the wrong type.
+    // No start yet, no round yet, and values of the wrong type. A database that does not send
+    // lost and stuck yet reads as none lost and not stuck.
     expect(starts({ state: "no_token", last: null, uptime: { state: "on", at: null } })).toEqual({
       state: "no_token",
       last: null,
-      uptime: { state: "on", at: null, ok: 0, failed: 0, waiting: 0 },
+      uptime: { state: "on", at: null, ok: 0, failed: 0, lost: 0, waiting: 0, stuck: false },
     });
     expect(starts({ state: 7, last: { job: "verify" }, uptime: "x" })).toEqual({
       state: "",
       last: null,
-      uptime: { state: "", at: null, ok: 0, failed: 0, waiting: 0 },
+      uptime: { state: "", at: null, ok: 0, failed: 0, lost: 0, waiting: 0, stuck: false },
     });
+    // Only a real true means stuck.
+    for (const notTrue of ["true", 1, null, undefined, {}]) {
+      expect(starts({ state: "on", uptime: { state: "on", stuck: notTrue } }).uptime.stuck).toBe(
+        false,
+      );
+    }
     expect(
       starts({ state: "on", last: { job: "verify", at: "2026-12-23T18:07:00Z", status: "204" } })
         .last,
@@ -193,6 +217,59 @@ describe("job starts and uptime on the health page", () => {
       { label: "Uptime check, every 15 minutes", value: "at 18:31 · 1 up · 1 down", warn: true },
     ]);
     expect(startsHint("refused")).toContain("new token");
+
+    // A token is saved, but it is not one the database can send: a warning, and what to do.
+    expect(
+      startsLines(starts({ state: "bad_token", last: null, uptime: { state: "on" } }), when)[0],
+    ).toEqual({
+      label: "Jobs started by the database",
+      value: "the saved token cannot be used",
+      warn: true,
+    });
+    expect(startsHint("bad_token")).toContain("paste the token again");
+
+    // A round nobody answered says nothing about the site: shown, and a warning.
+    expect(
+      startsLines(
+        starts({
+          state: "on",
+          last: null,
+          uptime: { state: "on", at: "2026-12-23T18:31:00Z", ok: 1, lost: 1 },
+        }),
+        when,
+      )[2],
+    ).toEqual({
+      label: "Uptime check, every 15 minutes",
+      value: "at 18:31 · 1 up · 1 no answer",
+      warn: true,
+    });
+
+    // No call gets an answer, and no token is saved: the starter's line cannot say it (nothing
+    // is started anyway), so the uptime line warns and one sentence says what it means.
+    const silent = starts({
+      state: "no_token",
+      last: null,
+      uptime: { state: "on", at: "2026-12-23T18:31:00Z", waiting: 2, stuck: true },
+    });
+    expect(startsLines(silent, when)).toEqual([
+      { label: "Jobs started by the database", value: "waiting for the GitHub token", warn: false },
+      { label: "Uptime check, every 15 minutes", value: "at 18:31 · 2 waiting", warn: true },
+    ]);
+    expect(senderHint(silent)).toContain("got an answer");
+    expect(senderHint(silent)).toContain("section 10");
+    // With a token the starter's own state says it, once.
+    const paused = starts({
+      state: "stuck",
+      last: null,
+      uptime: { state: "on", at: "2026-12-23T18:31:00Z", lost: 2, stuck: true },
+    });
+    expect(senderHint(paused)).toBeNull();
+    expect(startsLines(paused, when).map((l) => l.warn)).toEqual([true, true]);
+    // Answers are coming: nothing to say.
+    expect(
+      senderHint(starts({ state: "no_token", last: null, uptime: { state: "on", ok: 2 } })),
+    ).toBeNull();
+
     // The database's calls get no answer: starts are paused so that nothing piles up.
     expect(
       startsLines(
@@ -259,13 +336,13 @@ describe("job starts and uptime on the health page", () => {
       { label: "Jobs started by the database", value: "switched off", warn: false },
       { label: "Uptime check, every 15 minutes", value: "unknown", warn: false },
     ]);
-    // A round that failed while the check is off is not a warning.
+    // A round that failed or got no answer while the check is off is not a warning.
     expect(
       startsLines(
         starts({
           state: "off",
           last: null,
-          uptime: { state: "off", at: "2026-12-23T18:31:00Z", failed: 2 },
+          uptime: { state: "off", at: "2026-12-23T18:31:00Z", failed: 1, lost: 1, stuck: true },
         }),
         when,
       )[1]!.warn,

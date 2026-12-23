@@ -95,8 +95,14 @@ create function pg_temp.jobs_fresh(p_tag text) returns void language sql as $$
     from unnest(array['ingest', 'discovery', 'verify', 'places_extract', 'places_files']) j;
 $$;
 
+-- Calls waiting to go out to the addresses this file is about: GitHub and the two uptime
+-- addresses. Nothing else on staging asks for them, so the rows other sessions commit to this
+-- queue at any moment (the notification worker, the timed jobs, pg_net taking a row) cannot
+-- move the count between two readings.
 create function pg_temp.queued() returns bigint language sql as $$
-  select count(*) from net.http_request_queue;
+  select count(*) from net.http_request_queue q
+   where q.url like 'https://api.github.com/%'
+      or q.url in ('https://activityplanet.app/api/health', 'https://app.activityplanet.app/');
 $$;
 
 -- How many health notices of one kind a person has.
@@ -172,8 +178,9 @@ begin
   foreach v_fn in array array[
     'private.ops_requests_settle()', 'private.ops_github_refused(timestamptz)', 'private.ops_job_held(text)',
     'private.ops_github_dispatch(text, text, jsonb)', 'private.ops_job_plan(text)', 'private.ops_job_start(text)',
+    'private.ops_token_clean(text)',
     'private.ops_uptime_targets()', 'private.ops_uptime_check()', 'private.ops_starts_status()',
-    'private.ops_scorecard_due(timestamptz)', 'private.ops_sender_stuck()'] loop
+    'private.ops_scorecard_due(timestamptz)', 'private.ops_sender_stuck()', 'private.ops_job_ran_on_time(text)'] loop
     foreach v_role in array array['anon', 'authenticated', 'service_role'] loop
       if has_function_privilege(v_role, v_fn, 'execute') then
         raise exception 'FAIL 1 % may run %', v_role, v_fn;
@@ -182,6 +189,7 @@ begin
   end loop;
   if has_function_privilege('anon', 'public.collector_first_night_dispatch()', 'execute')
      or has_function_privilege('authenticated', 'public.collector_first_night_dispatch()', 'execute')
+     or has_function_privilege('service_role', 'public.collector_first_night_dispatch()', 'execute')
      or has_function_privilege('anon', 'public.ops_health_alerts()', 'execute')
      or has_function_privilege('authenticated', 'public.ops_health_alerts()', 'execute')
      or not has_function_privilege('service_role', 'public.ops_health_alerts()', 'execute')
@@ -266,6 +274,10 @@ declare
   v_real text := public.project_url();
   v_prod text := 'https://gtesfiqxqontescqpllo.supabase.co';
   v_s    jsonb;
+  -- Written as bytes, so this file stays plain text and runs on a database of any encoding.
+  v_bom  text := convert_from('\xefbbbf'::bytea, 'UTF8');
+  v_zwsp text := convert_from('\xe2808b'::bytea, 'UTF8');
+  v_nbsp text := convert_from('\xc2a0'::bytea, 'UTF8');
 begin
   if coalesce(v_real, '') like '%gtesfiqxqontescqpllo%' then
     raise exception 'FAIL 2 this check is written for staging; project_url is production''s';
@@ -295,10 +307,41 @@ begin
   if exists (select 1 from public.meta where key = 'first_night_dispatched_at') then
     raise exception 'FAIL 2 the first-night limit was written although nothing was sent';
   end if;
-  -- c. A token that is only spaces and line ends is no token.
+  -- c. What a usable token is: the spaces, line ends and invisible characters a paste can carry
+  -- (here a byte order mark, a zero-width space and a no-break space) are dropped from both
+  -- ends; a space or anything else that is not plain printable text inside it makes it unusable.
+  if private.ops_token_clean('abc') is distinct from 'abc'
+     or private.ops_token_clean(E' \t abc\r\n') is distinct from 'abc'
+     or private.ops_token_clean(v_bom || 'abc' || v_zwsp || v_nbsp || E'\n') is distinct from 'abc'
+     or private.ops_token_clean(repeat('a', 255)) is distinct from repeat('a', 255)
+     or private.ops_token_clean('!a~') is distinct from '!a~' then
+    raise exception 'FAIL 2 a usable token was changed or refused';
+  end if;
+  if private.ops_token_clean(null) is not null or private.ops_token_clean('') is not null
+     or private.ops_token_clean(E' \n\t ') is not null or private.ops_token_clean(v_nbsp) is not null
+     or private.ops_token_clean('token: abc') is not null or private.ops_token_clean(E'ab\nc') is not null
+     or private.ops_token_clean('ab' || v_nbsp || 'c') is not null or private.ops_token_clean('ab' || v_zwsp || 'c') is not null
+     or private.ops_token_clean('ab' || chr(127) || 'c') is not null or private.ops_token_clean(repeat('a', 256)) is not null then
+    raise exception 'FAIL 2 an unusable token was let through';
+  end if;
+  -- A saved token that is only spaces and line ends is no token, and the page says so.
   perform vault.create_secret(E' \n\t ', 'github_actions_token', 'job starts test; rolled back');
   if private.ops_job_start('ingest') is not null then
     raise exception 'FAIL 2 an empty token was used';
+  end if;
+  if private.ops_starts_status() ->> 'state' <> 'bad_token' then
+    raise exception 'FAIL 2 an empty saved token is not shown as unusable';
+  end if;
+  -- Nor is one pasted with a label in front of it: nothing is sent or recorded, and the page
+  -- does not say the starts are on.
+  perform vault.update_secret((select id from vault.secrets where name = 'github_actions_token'),
+                              'token: ' || current_setting('t.token'));
+  if private.ops_job_start('ingest') is not null or public.collector_first_night_dispatch() is not null
+     or private.ops_github_dispatch('ingest', 'collector-ingest.yml', '{}'::jsonb) is not null then
+    raise exception 'FAIL 2 a token with a space inside was used';
+  end if;
+  if private.ops_starts_status() ->> 'state' <> 'bad_token' then
+    raise exception 'FAIL 2 a saved token that cannot be used is not shown as unusable';
   end if;
   -- d. A real-looking one, pasted with a line end, at the real address again: still nothing.
   perform vault.update_secret((select id from vault.secrets where name = 'github_actions_token'),
@@ -374,7 +417,8 @@ begin
   end if;
   v_s := private.ops_starts_status();
   if v_s #>> '{uptime,state}' <> 'on' or (v_s #>> '{uptime,ok}')::integer <> 2 or (v_s #>> '{uptime,failed}')::integer <> 0
-     or (v_s #>> '{uptime,waiting}')::integer <> 0 or v_s #>> '{uptime,at}' is null then
+     or (v_s #>> '{uptime,waiting}')::integer <> 0 or v_s #>> '{uptime,at}' is null
+     or (v_s #>> '{uptime,lost}')::integer <> 0 or (v_s #>> '{uptime,stuck}')::boolean then
     raise exception 'FAIL 3 status after a good round %', v_s -> 'uptime';
   end if;
 
@@ -675,7 +719,7 @@ begin
   select * into v_q from net.http_request_queue q where q.id = v_id;
   if v_id is null or pg_temp.queued() <> v_q0 + 1 or (select count(*) from private.ops_requests) <> 1
      or v_q.url <> v_base || 'collector-ingest.yml/dispatches'
-     or convert_from(v_q.body, 'UTF8')::jsonb <> '{"ref": "main", "inputs": {"region": "new"}}'::jsonb
+     or convert_from(v_q.body, 'UTF8')::jsonb <> '{"ref": "main", "inputs": {"region": "new", "region_limit": "5"}}'::jsonb
      or v_q.headers ->> 'Authorization' <> 'Bearer ' || v_tok
      or not exists (select 1 from public.meta where key = 'first_night_dispatched_at') then
     raise exception 'FAIL 4 a new member-made region did not start the first-night run as expected';
@@ -746,6 +790,7 @@ declare
   v_id   bigint;
   v_n    integer;
   v_got  text[];
+  v_s    jsonb;
 begin
   -- Settling: what each answer becomes.
   insert into private.ops_requests (kind, target, request_id, round_at) values
@@ -869,10 +914,39 @@ begin
   if (private.ops_starts_status() ->> 'state') <> 'stuck' then
     raise exception 'FAIL 5 the panel does not say the starts are paused: %', private.ops_starts_status() ->> 'state';
   end if;
+  -- The uptime part says it too, and whatever the starter's state: before a token is saved, or
+  -- with the starts switched off, that line is the only place the page can show it.
+  v_s := private.ops_starts_status();
+  if not (v_s #>> '{uptime,stuck}')::boolean or (v_s #>> '{uptime,waiting}')::integer <> 1
+     or (v_s #>> '{uptime,lost}')::integer <> 0 or (v_s #>> '{uptime,ok}')::integer <> 0
+     or (v_s #>> '{uptime,failed}')::integer <> 0 then
+    raise exception 'FAIL 5 the uptime part does not show a stalled sender: %', v_s -> 'uptime';
+  end if;
+  insert into public.meta (key, value) values ('ops_job_starts', 'off');
+  v_s := private.ops_starts_status();
+  if v_s ->> 'state' <> 'off' or not (v_s #>> '{uptime,stuck}')::boolean then
+    raise exception 'FAIL 5 with the starts off the uptime part no longer shows a stalled sender: %', v_s;
+  end if;
+  delete from public.meta where key = 'ops_job_starts';
+  -- Off production nothing is asked, so the page does not call anything stuck there.
+  update public.meta set value = 'https://example.supabase.co' where key = 'project_url';
+  v_s := private.ops_starts_status();
+  if v_s ->> 'state' <> 'not_production' or (v_s #>> '{uptime,stuck}')::boolean then
+    raise exception 'FAIL 5 the uptime part says stuck off production: %', v_s;
+  end if;
+  update public.meta set value = 'https://gtesfiqxqontescqpllo.supabase.co' where key = 'project_url';
+  if coalesce(public.project_url(), '') not like '%gtesfiqxqontescqpllo%' then
+    raise exception 'FAIL 5 project_url could not be set back for the checks';
+  end if;
   -- One answer, even a failed one, shows the sender works.
   update private.ops_requests set outcome = 'failed', status_code = 503, checked_at = now() where request_id = -7100003;
   if private.ops_sender_stuck() or (private.ops_starts_status() ->> 'state') <> 'on' then
     raise exception 'FAIL 5 an answered call did not lift the pause';
+  end if;
+  v_s := private.ops_starts_status();
+  if (v_s #>> '{uptime,stuck}')::boolean or (v_s #>> '{uptime,failed}')::integer <> 1
+     or (v_s #>> '{uptime,waiting}')::integer <> 0 or (v_s #>> '{uptime,lost}')::integer <> 0 then
+    raise exception 'FAIL 5 the uptime part after one answer: %', v_s -> 'uptime';
   end if;
   if private.ops_job_start('ingest') is null then
     raise exception 'FAIL 5 starts did not resume once a call was answered';
@@ -892,6 +966,19 @@ begin
    where request_id = -7100003;
   if not private.ops_sender_stuck() then
     raise exception 'FAIL 5 a call waiting 2 minutes for its answer was not counted';
+  end if;
+  delete from private.ops_requests;
+  -- A round nobody answered is shown as lost, not as nothing: both addresses asked 12 minutes
+  -- ago, no answer, and a timed job (not the next uptime round) has read the answers since.
+  insert into private.ops_requests (kind, target, request_id, attempt, round_at, requested_at)
+  values ('uptime', 'site', -7200001, 1, now() - interval '12 minutes', now() - interval '12 minutes'),
+         ('uptime', 'app',  -7200002, 1, now() - interval '12 minutes', now() - interval '12 minutes');
+  perform private.ops_requests_settle();
+  v_s := private.ops_starts_status();
+  if (v_s #>> '{uptime,lost}')::integer <> 2 or (v_s #>> '{uptime,waiting}')::integer <> 0
+     or (v_s #>> '{uptime,ok}')::integer <> 0 or (v_s #>> '{uptime,failed}')::integer <> 0
+     or not (v_s #>> '{uptime,stuck}')::boolean then
+    raise exception 'FAIL 5 a round nobody answered is not shown as lost: %', v_s -> 'uptime';
   end if;
   delete from private.ops_requests;
 
@@ -944,6 +1031,120 @@ begin
   update public.feed_sources set organizer_refresh_requested_at = null where id = v_src;
   delete from private.ops_requests;
   perform pg_temp.jobs_fresh(v_tag);
+
+  -- discovery is not started while its last run of the past 24 hours failed: with a probe code
+  -- that fails the gate, GitHub's own late run makes the one try a day, not this start as well.
+  update public.collector_job_runs set outcome = 'failed', finished_at = now() - interval '17 hours' where job = 'discovery';
+  v_q0 := pg_temp.queued();
+  if (private.ops_job_plan('discovery') ->> 'due')::boolean or private.ops_job_start('discovery') is not null
+     or pg_temp.queued() <> v_q0 then
+    raise exception 'FAIL 5 discovery was started although its last run failed 17 hours ago';
+  end if;
+  -- Another job's failed run holds nothing, and neither does a partial one.
+  update public.collector_job_runs set outcome = 'failed' where job = 'places_files';
+  if not (private.ops_job_plan('places_files') ->> 'due')::boolean then
+    raise exception 'FAIL 5 a failed run holds a job other than discovery';
+  end if;
+  update public.collector_job_runs set outcome = 'partial' where job = 'discovery';
+  if not (private.ops_job_plan('discovery') ->> 'due')::boolean then
+    raise exception 'FAIL 5 a partial discovery run holds the start';
+  end if;
+  update public.collector_job_runs set outcome = 'failed' where job = 'discovery';
+  -- The latest run decides: an older good one does not lift it, a later good one does.
+  insert into public.collector_job_runs (job, run_id, finished_at, outcome)
+  values ('discovery', 'js-' || v_tag || '-older', now() - interval '20 hours', 'ok');
+  if (private.ops_job_plan('discovery') ->> 'due')::boolean then
+    raise exception 'FAIL 5 an older good run lifted the wait after a failed discovery run';
+  end if;
+  insert into public.collector_job_runs (job, run_id, finished_at, outcome)
+  values ('discovery', 'js-' || v_tag || '-later', now() - interval '9 hours', 'ok');
+  if not (private.ops_job_plan('discovery') ->> 'due')::boolean then
+    raise exception 'FAIL 5 a later good run did not bring the discovery start back';
+  end if;
+  -- A failed run over 24 hours old no longer holds it (without GitHub's run it is tried again).
+  delete from public.collector_job_runs
+   where job = 'discovery' and run_id in ('js-' || v_tag || '-older', 'js-' || v_tag || '-later');
+  update public.collector_job_runs set finished_at = now() - interval '25 hours' where job = 'discovery';
+  if not (private.ops_job_plan('discovery') ->> 'due')::boolean or private.ops_job_start('discovery') is null then
+    raise exception 'FAIL 5 a failed discovery run of 25 hours ago still holds the start';
+  end if;
+  delete from private.ops_requests;
+  perform pg_temp.jobs_fresh(v_tag);
+
+  -- One budget a night for places extract: its scheduled runs ask whether the database's start
+  -- already ran well, and stand down when it did. Nothing asked: no.
+  update public.collector_job_runs set finished_at = now() - interval '30 hours';
+  if private.ops_job_ran_on_time('places_extract') or private.ops_job_ran_on_time('nope')
+     or private.ops_job_ran_on_time(null) then
+    raise exception 'FAIL 5 ran on time although the database asked for nothing';
+  end if;
+  -- Asked 7 hours ago, GitHub accepted, and the run recorded ok soon after: yes.
+  perform pg_temp.start_row('places_extract', 204, 'ok', null, interval '7 hours');
+  if private.ops_job_ran_on_time('places_extract') then
+    raise exception 'FAIL 5 ran on time although no run was recorded since the start';
+  end if;
+  update public.collector_job_runs set finished_at = now() - interval '6 hours 50 minutes' where job = 'places_extract';
+  if not private.ops_job_ran_on_time('places_extract') then
+    raise exception 'FAIL 5 a good run after the database''s start is not seen';
+  end if;
+  -- Only that job: another job's start or run says nothing about it.
+  if private.ops_job_ran_on_time('places_files') or private.ops_job_ran_on_time('discovery') then
+    raise exception 'FAIL 5 one job''s start counts for another';
+  end if;
+  update public.collector_job_runs set finished_at = now() - interval '30 hours' where job = 'places_extract';
+  update public.collector_job_runs set finished_at = now() - interval '6 hours' where job = 'places_files';
+  if private.ops_job_ran_on_time('places_extract') then
+    raise exception 'FAIL 5 another job''s run counts for places extract';
+  end if;
+  if private.ops_job_ran_on_time('places_files') then
+    raise exception 'FAIL 5 a job nobody asked the database to start ran on time by another job''s start';
+  end if;
+  update public.collector_job_runs set finished_at = now() - interval '30 hours' where job = 'places_files';
+  -- A partial run counts; a failed one does not (GitHub's own run is then the retry).
+  update public.collector_job_runs set finished_at = now() - interval '6 hours 50 minutes', outcome = 'partial' where job = 'places_extract';
+  if not private.ops_job_ran_on_time('places_extract') then
+    raise exception 'FAIL 5 a partial run after the start is not seen';
+  end if;
+  update public.collector_job_runs set outcome = 'failed' where job = 'places_extract';
+  if private.ops_job_ran_on_time('places_extract') then
+    raise exception 'FAIL 5 a failed run counts as the night''s run';
+  end if;
+  -- A run recorded before the start (last night's) is not tonight's.
+  update public.collector_job_runs set finished_at = now() - interval '7 hours 10 minutes', outcome = 'ok' where job = 'places_extract';
+  if private.ops_job_ran_on_time('places_extract') then
+    raise exception 'FAIL 5 a run recorded before the start counts';
+  end if;
+  -- The start GitHub refused is still the night's start: with a good run after it (GitHub's own,
+  -- or one by hand) the night is done; without one it is not.
+  update private.ops_requests set status_code = 401, outcome = 'failed' where target = 'places_extract';
+  if private.ops_job_ran_on_time('places_extract') then
+    raise exception 'FAIL 5 a refused start with no run counts';
+  end if;
+  update public.collector_job_runs set finished_at = now() - interval '2 hours' where job = 'places_extract';
+  if not private.ops_job_ran_on_time('places_extract') then
+    raise exception 'FAIL 5 a good run after a refused start is not seen';
+  end if;
+  -- The latest start decides: a run that finds a newer start with nothing after it goes ahead,
+  -- although the start before it (22 hours 59 minutes ago here) had its good run.
+  update private.ops_requests set status_code = 204, outcome = 'ok', requested_at = now() - interval '22 hours 59 minutes'
+   where target = 'places_extract';
+  update public.collector_job_runs set finished_at = now() - interval '22 hours 50 minutes' where job = 'places_extract';
+  if not private.ops_job_ran_on_time('places_extract') then
+    raise exception 'FAIL 5 a start of 22 hours 59 minutes ago with its good run is not seen';
+  end if;
+  perform pg_temp.start_row('places_extract', null, null, null, interval '20 seconds');
+  if private.ops_job_ran_on_time('places_extract') then
+    raise exception 'FAIL 5 a run would stand down for the start before its own';
+  end if;
+  delete from private.ops_requests where target = 'places_extract' and requested_at > now() - interval '1 hour';
+  -- Over 23 hours old it says nothing any more: last night's start is out of sight before
+  -- tonight's time comes round, so a run that asks just before tonight's start goes ahead.
+  update private.ops_requests set requested_at = now() - interval '23 hours 1 minute' where target = 'places_extract';
+  if private.ops_job_ran_on_time('places_extract') then
+    raise exception 'FAIL 5 a start over 23 hours old still counts';
+  end if;
+  delete from private.ops_requests;
+  perform pg_temp.jobs_fresh(v_tag);
   insert into js_lines (line) values ('5 answers and guards: ok');
 end $$;
 
@@ -958,7 +1159,11 @@ declare
   v_noon_y timestamptz := date_trunc('day', now(), 'UTC') - interval '12 hours';
   v_total integer;
   v_failed integer;
+  v_total2 integer;
+  v_failed2 integer;
   v_add  integer;
+  -- The coming UTC midnight (hours, not "1 day": a day is as long as the session's zone says).
+  v_midnight timestamptz := date_trunc('day', now(), 'UTC') + interval '24 hours';
   n      public.notifications%rowtype;
   v_week date := private.scorecard_last_week();
   v_due  boolean := private.ops_scorecard_due(now());
@@ -987,11 +1192,20 @@ begin
   insert into net._http_response (id, status_code, timed_out, created)
   select -6100000 - g, 598, false, now() from generate_series(1, v_add) g;
   perform public.ops_health_alerts();
+  -- The alert counts every answer of the last 6 hours, other sessions' too, and the pg_net
+  -- worker commits and removes answers at any moment. So the others are read again after the
+  -- call, and what the alert counted must lie between the two readings. They nearly always
+  -- agree, and the check is then exact.
+  select count(*), count(*) filter (where r.timed_out or r.error_msg is not null or r.status_code >= 400)
+    into v_total2, v_failed2
+    from net._http_response r
+   where r.created > now() - interval '6 hours' and r.id not between -6999999 and -6000000;
   select * into n from public.notifications where user_id = um and kind = 'ops_alert' and payload ->> 'alert' = 'http_errors';
-  if n.id is null or (n.payload ->> 'count')::integer <> v_failed + v_add
-     or (n.payload ->> 'total')::integer <> v_total + v_add then
-    raise exception 'FAIL 6 http_errors counts % of %, expected % of %',
-      n.payload ->> 'count', n.payload ->> 'total', v_failed + v_add, v_total + v_add;
+  if n.id is null
+     or (n.payload ->> 'count')::integer not between least(v_failed, v_failed2) + v_add and greatest(v_failed, v_failed2) + v_add
+     or (n.payload ->> 'total')::integer not between least(v_total, v_total2) + v_add and greatest(v_total, v_total2) + v_add then
+    raise exception 'FAIL 6 http_errors counts % of %, expected % of % (or % of %)',
+      n.payload ->> 'count', n.payload ->> 'total', v_failed + v_add, v_total + v_add, v_failed2 + v_add, v_total2 + v_add;
   end if;
   if (select count(*) from private.ops_requests t where t.request_id between -6000030 and -6000001 and t.outcome = 'failed') <> 30 then
     raise exception 'FAIL 6 the health job did not settle the tracked calls';
@@ -1049,16 +1263,45 @@ begin
   values ('job_start', 'ingest', -6400001, now() - interval '15 minutes', 'lost', now());
   perform public.ops_health_alerts();
   select * into n from public.notifications where user_id = um and kind = 'ops_alert' and payload ->> 'alert' = 'calls_unanswered';
+  -- Under the UTC day of the newest lost call.
   if pg_temp.told(um, 'calls_unanswered') <> 1 or (n.payload ->> 'count')::integer <> 4 or n.payload ? 'key'
-     or n.dedupe_key <> 'ops_alert:calls_unanswered:' || to_char((now() - interval '20 minutes') at time zone 'UTC', 'YYYY-MM-DD') || ':' || um then
+     or n.dedupe_key <> 'ops_alert:calls_unanswered:' || to_char((now() - interval '15 minutes') at time zone 'UTC', 'YYYY-MM-DD') || ':' || um then
     raise exception 'FAIL 6 the calls_unanswered notice: % %', n.dedupe_key, n.payload;
-  end if;
-  -- A lost start is told by calls_unanswered only, and a lost uptime probe is not an outage.
-  if pg_temp.told(um, 'job_start_failed') <> 2 then
-    raise exception 'FAIL 6 a lost start was also told as a failed one';
   end if;
   if public.ops_health_alerts() <> 0 then
     raise exception 'FAIL 6 the same lost calls were told twice';
+  end if;
+  -- A lost start is not a failed one: three of them in one day (the number that makes
+  -- job_start_failed) are told by calls_unanswered only. The earlier job_start_failed notices
+  -- go first; with them in place a wrong one would be dropped as already told and this check
+  -- could not fail.
+  delete from public.notifications where user_id = um and kind = 'ops_alert' and payload ->> 'alert' = 'job_start_failed';
+  insert into private.ops_requests (kind, target, request_id, requested_at, outcome, checked_at)
+  select 'job_start', 'ingest', -6400001 - g, now() - interval '15 minutes', 'lost', now() from generate_series(1, 2) g;
+  if public.ops_health_alerts() <> 0 or pg_temp.told(um, 'job_start_failed') <> 0
+     or pg_temp.told(um, 'calls_unanswered') <> 1 then
+    raise exception 'FAIL 6 lost starts were told as failed ones, or the same lost calls twice';
+  end if;
+  -- An outage that runs past midnight is told once more, under the new day; and when it is
+  -- over, the old calls sliding out of the 3 hours change nothing, because the key is the day
+  -- of the newest lost call. The window has no upper end, so a call dated just after the coming
+  -- UTC midnight stands for the first one lost on the new day.
+  insert into private.ops_requests (kind, target, request_id, round_at, requested_at, outcome, checked_at)
+  values ('uptime', 'site', -6500001, v_midnight + interval '1 minute', v_midnight + interval '1 minute', 'lost', now());
+  perform public.ops_health_alerts();
+  select * into n from public.notifications
+   where user_id = um and kind = 'ops_alert'
+     and dedupe_key = 'ops_alert:calls_unanswered:' || to_char(v_midnight at time zone 'UTC', 'YYYY-MM-DD') || ':' || um;
+  if pg_temp.told(um, 'calls_unanswered') <> 2 or n.id is null or (n.payload ->> 'count')::integer <> 7 then
+    raise exception 'FAIL 6 the outage was not told once more under the new day: % notices, %',
+      pg_temp.told(um, 'calls_unanswered'), n.payload;
+  end if;
+  -- The calls of the old day leave the window: still the new day's key, nothing new is told.
+  delete from private.ops_requests where request_id between -6400003 and -6400001;
+  update private.ops_requests set requested_at = v_midnight + interval '2 minutes', round_at = v_midnight + interval '2 minutes'
+   where request_id between -6300003 and -6300001;
+  if public.ops_health_alerts() <> 0 or pg_temp.told(um, 'calls_unanswered') <> 2 then
+    raise exception 'FAIL 6 the same outage was told again after the old day''s calls left the window';
   end if;
 
   -- Rows older than 7 days are removed, younger ones stay.

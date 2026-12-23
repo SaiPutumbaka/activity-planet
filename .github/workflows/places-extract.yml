@@ -20,6 +20,11 @@ name: Places extract
 #   * workflow_dispatch with scheduled ticked: the production database starting the scheduled run
 #     at its time (migration 86: GitHub starts schedules hours late). It decides exactly as the
 #     schedule, variable included, and ignores the other inputs.
+#   One budget a night: the schedule above still fires, hours after the database's start. Before
+#   a scheduled run of either kind reads the queue it asks the database whether tonight's start
+#   already ran well (private.ops_job_ran_on_time) and, if so, stands down: nothing is built or
+#   downloaded and no run is recorded. If the question cannot be answered the run goes ahead, and
+#   so does GitHub's own run when the database's start was refused or its run failed.
 #
 # Per-run budget (D-042 slice 2, design 5.1 and 7; dispatch inputs, the schedule uses the
 # defaults): at most 12 tiles, 6 Geofabrik files and 6 GB of downloads (every extract counts,
@@ -146,10 +151,13 @@ jobs:
         run: |
           target=none; region=""; post=false; force=false; allow_drop=false; refresh=false; want=""
           max_tiles=12; max_downloads=6; max_download_gb=6; max_extract_gb=3
+          # Who started a scheduled run: github (its own schedule) or database; empty otherwise.
+          starter=""
+          [ "$EVENT" = "schedule" ] && starter=github
           # GitHub starts scheduled runs hours late, so the production database starts this one
           # at its time with scheduled ticked (migration 86, private.ops_job_start). Such a run
           # decides exactly as a scheduled one: the same switch, queue, budget and Sunday rule.
-          if [ "$EVENT" = "workflow_dispatch" ] && [ "$IN_SCHEDULED" = "true" ]; then EVENT=schedule; fi
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$IN_SCHEDULED" = "true" ]; then EVENT=schedule; starter=database; fi
           case "$EVENT" in
             schedule)
               # Refreshes on Sundays (UTC) only; wanted tiles every night.
@@ -199,12 +207,12 @@ jobs:
           [ "$target" = "production" ] && ref="$PROD_PROJECT_REF"
           [ "$allow_drop" = "true" ] || allow_drop=false
           kinds=wanted; [ "$refresh" = "true" ] && kinds=wanted,refresh
-          echo "target=$target region=$region post=$post force=$force allow_drop=$allow_drop kinds=$kinds want=${want:-none}"
+          echo "target=$target region=$region post=$post force=$force allow_drop=$allow_drop kinds=$kinds want=${want:-none} starter=${starter:-none}"
           echo "budget: $max_tiles tiles, $max_downloads files, $max_download_gb GB, largest extract $max_extract_gb GB"
           {
             echo "target=$target"; echo "project_ref=$ref"; echo "region=$region"
             echo "post=$post"; echo "force=$force"; echo "allow_drop=$allow_drop"
-            echo "kinds=$kinds"; echo "want=$want"
+            echo "kinds=$kinds"; echo "want=$want"; echo "starter=$starter"
             echo "max_tiles=$max_tiles"; echo "max_downloads=$max_downloads"
             echo "max_download_gb=$max_download_gb"; echo "max_extract_gb=$max_extract_gb"
             echo "week=$(date -u +%G-W%V)"
@@ -261,13 +269,32 @@ jobs:
           case "$WANT" in *[!0-9,]*) echo "bad want_tiles"; exit 1 ;; esac
           supabase db query --linked "with i as (insert into public.place_tiles (id, status) select t, 'wanted'::public.place_tile_status from unnest(array[$WANT]::integer[]) t where t between 0 and 259199 on conflict (id) do nothing returning id) select count(*) as added from i"
 
+      # One budget a night (migration 86). GitHub's own schedule fires hours after the database
+      # started tonight's run, and each run has a full budget (12 tiles, 6 Geofabrik files, 6 GB).
+      # So a scheduled run of either kind first asks the database whether tonight's start already
+      # ran well; if it did, this run takes an empty queue, every later step is skipped, and no
+      # run is recorded (the record is the first run's). Anything but a clear yes goes ahead.
       - name: Tiles queue
+        id: queue
         if: steps.mode.outputs.post == 'true'
         env:
+          SUPABASE_ACCESS_TOKEN: ${{ steps.mode.outputs.target == 'production' && (secrets.SUPABASE_PROD_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN) || (secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN) }}
           PROJECT_REF: ${{ steps.mode.outputs.project_ref }}
           KINDS: ${{ steps.mode.outputs.kinds }}
+          STARTER: ${{ steps.mode.outputs.starter }}
         run: |
           mkdir -p work
+          if [ -n "$STARTER" ]; then
+            out=$(supabase db query --linked "select 'ONTIME:' || coalesce(private.ops_job_ran_on_time('places_extract'), false)::text as v" 2>/dev/null || true)
+            ran=$(printf '%s' "$out" | grep -oE 'ONTIME:(true|false)' | head -1 | cut -d: -f2 || true)
+            echo "scheduled run started by $STARTER; tonight's start already ran well: ${ran:-unknown}"
+            if [ "$ran" = "true" ]; then
+              echo "Standing down: one budget a night. Nothing is built and no run is recorded."
+              echo '{"tiles": []}' > work/queue.json
+              echo "stand_down=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
           code=$(curl -sS -o work/queue.json -w '%{http_code}' -H "x-collector-secret: $COLLECTOR_SECRET" \
             "https://$PROJECT_REF.supabase.co/functions/v1/collector/tiles?status=$KINDS&limit=100")
           [ "$code" = "200" ] || { echo "tiles queue: HTTP $code"; exit 1; }
@@ -533,7 +560,7 @@ jobs:
       # The run's record for the collector health panel (migration 63, collector_job_runs): counts
       # only. A project or function without the route answers 404, which is ignored.
       - name: Record the run
-        if: always() && env.COLLECTOR_SECRET != ''
+        if: always() && env.COLLECTOR_SECRET != '' && steps.queue.outputs.stand_down != 'true'
         env:
           PROJECT_REF: ${{ steps.mode.outputs.project_ref }}
           RUN_ID: ${{ steps.mode.outputs.run_id }}

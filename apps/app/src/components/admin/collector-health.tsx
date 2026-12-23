@@ -11,6 +11,7 @@ import {
   centroidShare,
   collectorHealthQuery,
   jobLabel,
+  senderHint,
   startsHint,
   startsLines,
   type CollectorHealth,
@@ -82,6 +83,7 @@ function Row({ label, value, warn }: { label: string; value: ReactNode; warn?: b
 function StartsCard({ starts }: { starts: NonNullable<CollectorHealth["starts"]> }) {
   const lines = startsLines(starts, formatWhen);
   const hint = startsHint(starts.state);
+  const sender = senderHint(starts);
   return (
     <Card title="Job starts and uptime" alert={lines.some((l) => l.warn)}>
       <ul className="flex flex-col gap-1.5 text-[14px]">
@@ -90,6 +92,7 @@ function StartsCard({ starts }: { starts: NonNullable<CollectorHealth["starts"]>
         ))}
       </ul>
       {hint ? <p className="text-[12px] text-text-2">{hint}</p> : null}
+      {sender ? <p className="text-[12px] text-text-2">{sender}</p> : null}
     </Card>
   );
 }

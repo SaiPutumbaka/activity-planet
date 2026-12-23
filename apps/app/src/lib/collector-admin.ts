@@ -228,7 +228,10 @@ export interface CollectorHealth {
    * null from an older database.
    */
   starts: {
-    /** on, no_token, refused, stuck (the database's calls get no answer), off or not_production. */
+    /**
+     * on, no_token, bad_token (what is saved cannot be used as a token), refused, stuck (the
+     * database's calls get no answer), off or not_production.
+     */
     state: string;
     /** The latest start: outcome is ok, failed, lost, or null while GitHub's answer is awaited. */
     last: { job: string; at: string; outcome: string | null; status: number | null } | null;
@@ -239,7 +242,15 @@ export interface CollectorHealth {
       at: string | null;
       ok: number;
       failed: number;
+      /** Asked, and no answer came at all, not even an error. */
+      lost: number;
       waiting: number;
+      /**
+       * None of the database's tracked calls of the last half hour got an answer: its sender
+       * (pg_net) is not working. Said here whatever the starter's state, because before a token
+       * is saved this is the only place the page can show it.
+       */
+      stuck: boolean;
     };
   } | null;
 }
@@ -277,7 +288,9 @@ function parseStarts(raw: unknown): CollectorHealth["starts"] {
       at: strOrNull(up.at),
       ok: num(up.ok),
       failed: num(up.failed),
+      lost: num(up.lost),
       waiting: num(up.waiting),
+      stuck: up.stuck === true,
     },
   };
 }
@@ -365,6 +378,7 @@ export interface HealthLine {
 const STARTER_STATES: Record<string, string> = {
   on: "on",
   no_token: "waiting for the GitHub token",
+  bad_token: "the saved token cannot be used",
   refused: "GitHub refused the token",
   stuck: "paused, the database's calls get no answer",
   off: "switched off",
@@ -383,7 +397,7 @@ export function startsLines(
     {
       label: "Jobs started by the database",
       value: STARTER_STATES[s.state] ?? "unknown",
-      warn: s.state === "refused" || s.state === "stuck",
+      warn: s.state === "refused" || s.state === "stuck" || s.state === "bad_token",
     },
   ];
   if (s.last) {
@@ -410,6 +424,7 @@ export function startsLines(
   const round = [
     u.ok > 0 ? `${u.ok} up` : "",
     u.failed > 0 ? `${u.failed} down` : "",
+    u.lost > 0 ? `${u.lost} no answer` : "",
     u.waiting > 0 ? `${u.waiting} waiting` : "",
   ].filter(Boolean);
   lines.push({
@@ -420,7 +435,8 @@ export function startsLines(
         : u.at
           ? [when(u.at), ...round].join(" · ")
           : "no round yet",
-    warn: u.state === "on" && u.failed > 0,
+    // No answer at all is a warning too: the check then says nothing about the site.
+    warn: u.state === "on" && (u.failed > 0 || u.lost > 0 || u.stuck),
   });
   return lines;
 }
@@ -429,11 +445,23 @@ export function startsLines(
 export function startsHint(state: string): string | null {
   if (state === "no_token")
     return "Until the token is saved, GitHub's own schedules run every job, usually hours late.";
+  if (state === "bad_token")
+    return "A token is saved, but it has a space or another character a token cannot have, so nothing is sent. Open the github_actions_token secret in the production vault and paste the token again, with nothing before or after it.";
   if (state === "refused")
     return "No start is sent for 6 hours after a refusal, or until a new token is saved. GitHub's own schedules still run every job.";
   if (state === "stuck")
     return "Starts resume by themselves once a call is answered. Email and push wait on the same sender; the runbook's section 10 says how to restart it.";
   return null;
+}
+
+/**
+ * One sentence when none of the database's calls gets an answer and the starter's own state does
+ * not already say so (stuck does): before a token is saved, or with the starts off or refused,
+ * the uptime line would otherwise only read "waiting".
+ */
+export function senderHint(s: NonNullable<CollectorHealth["starts"]>): string | null {
+  if (!s.uptime.stuck || s.state === "stuck") return null;
+  return "None of the database's calls of the last half hour got an answer. Email and push wait on the same sender; the runbook's section 10 says how to restart it.";
 }
 
 /** How many upcoming imported events still sit on an area centroid, as a whole percentage. */
