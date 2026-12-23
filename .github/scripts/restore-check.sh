@@ -127,22 +127,45 @@ ap_restore_check() (
   [ "$(_ap_local "select to_regclass('realtime.messages') is not null")" = t ] \
     || echo "::warning::the local stack has no realtime.messages: its policy is not part of this check"
 
+  # The hosted platform can be ahead of this CLI's local images: its auth and storage schemas
+  # then have a table or a column the local ones lack, and the data file's COPY of it would stop
+  # the restore. Those tables are the platform's; a new project is never older than the one a
+  # backup came from. So for this check only, the platform's tables in the data file are fitted
+  # to what the local stack has (restore-local-data.py), and what was left out is named.
+  _ap_local "select 'c', n.nspname, c.relname, a.attname from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('auth', 'storage') and c.relkind in ('r', 'p') and a.attnum > 0 and not a.attisdropped union all select 's', n.nspname, c.relname, '' from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('auth', 'storage') and c.relkind = 'S'" \
+    | tr '|' '\t' > "$work/local.tsv"
+  if skew=$(python3 "$repo/.github/scripts/restore-local-data.py" "$dir/data.sql" "$work/data.sql" "$work/local.tsv" 2>&1); then
+    [ "$skew" = none ] || echo "::notice::The local stack is older than the project. Left out of this check, in the platform's own schemas: $skew"
+  else
+    echo "::error::RESTORE FAIL (the data file could not be fitted to the local stack: $(printf '%s' "$skew" | tail -1 | cut -c1-200))"
+    supabase stop --no-backup > /dev/null 2>&1
+    exit 1
+  fi
+
   # The restore, as the guide runs it: one transaction that ends with the repair and the copy's
   # own address (here the local stack's, so that a moved link can be fetched below).
   if psql "$AP_LOCAL_URL" --no-psqlrc --single-transaction --variable ON_ERROR_STOP=1 --quiet -At \
        --variable ap_url=http://127.0.0.1:54321 \
        --file "$dir/roles.sql" --file "$dir/schema.sql" \
-       --command 'SET session_replication_role = replica' --file "$dir/data.sql" \
+       --command 'SET session_replication_role = replica' --file "$work/data.sql" \
        --file "$repo/.github/scripts/restore-proof.sql" > "$out" 2> "$log"; then
     echo "RESTORE PASS"
   else
     # The file, the line and the text all come from one line, the first ERROR or FATAL, so a
     # NOTICE from an earlier file can never label a data.sql error as schema.sql (whose text is
-    # printed). For data.sql only the position is printed: its errors hold rows.
+    # printed). For data.sql the text is hidden, because it can hold a row: only the position
+    # and the table whose rows were being loaded are printed, and the text itself when it is
+    # one of the few that name nothing but a table or a column.
     errline=$(grep -m1 -E '^psql:[^:]*/(roles|schema|data|restore-proof)\.sql:[0-9]+: (ERROR|FATAL):' "$log" || true)
     where=$(printf '%s' "$errline" | grep -o '\(roles\|schema\|data\|restore-proof\)\.sql:[0-9]*' | head -1 || true)
+    msg=$(printf '%s' "$errline" | sed 's/^.*\(ERROR\|FATAL\): *//' | cut -c1-200)
     case "$where" in
-      roles.sql:*|schema.sql:*|restore-proof.sql:*) msg=$(printf '%s' "$errline" | sed 's/^.*\(ERROR\|FATAL\): *//' | cut -c1-200) ;;
+      roles.sql:*|schema.sql:*|restore-proof.sql:*) ;;
+      data.sql:*)
+        tbl=$(head -n "${where#data.sql:}" "$work/data.sql" | grep -a -o '^COPY "[^"]*"\."[^"]*"' | tail -1 | tr -d '"' | cut -d' ' -f2 || true)
+        printf '%s' "$msg" | grep -qE '^(relation "[A-Za-z0-9_.]+" does not exist|column "[A-Za-z0-9_]+" of relation "[A-Za-z0-9_]+" does not exist|permission denied for (table|sequence|schema) [A-Za-z0-9_]+)$' \
+          || msg="(error text hidden: it can contain row data)"
+        msg="while loading ${tbl:-the first table}: $msg" ;;
       *) msg="(error text hidden: it can contain row data)" ;;
     esac
     echo "::error::RESTORE FAIL at ${where:-unknown}: $msg"
