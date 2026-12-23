@@ -11,15 +11,18 @@ import {
   centroidShare,
   collectorHealthQuery,
   jobLabel,
+  startsHint,
+  startsLines,
   type CollectorHealth,
 } from "@/lib/collector-admin";
 
 /**
  * The Events section of /admin/health (collector Slice 2; mod_collector_health, migration 63):
  * sources by lane and state, stale and failing sources, each job's last run with the overdue
- * flag and its limit (migration 85: 36 hours; organizer checks 24), regions behind, the
- * discovery gate's age, a week of discovery outcomes, geocoding coverage, today's API budgets
- * and open removals and claims.
+ * flag and its limit (migration 85: 36 hours; organizer checks 24), whether the database starts
+ * the jobs on time and its last uptime round (migration 86), regions behind, the discovery
+ * gate's age, a week of discovery outcomes, geocoding coverage, today's API budgets and open
+ * removals and claims.
  * Counts and source names only, never an error text or a member.
  */
 export function CollectorHealthSection() {
@@ -75,6 +78,22 @@ function Row({ label, value, warn }: { label: string; value: ReactNode; warn?: b
   );
 }
 
+/** Migration 86: the database's job starter and uptime check. */
+function StartsCard({ starts }: { starts: NonNullable<CollectorHealth["starts"]> }) {
+  const lines = startsLines(starts, formatWhen);
+  const hint = startsHint(starts.state);
+  return (
+    <Card title="Job starts and uptime" alert={lines.some((l) => l.warn)}>
+      <ul className="flex flex-col gap-1.5 text-[14px]">
+        {lines.map((l) => (
+          <Row key={l.label} label={l.label} value={l.value} warn={l.warn} />
+        ))}
+      </ul>
+      {hint ? <p className="text-[12px] text-text-2">{hint}</p> : null}
+    </Card>
+  );
+}
+
 function Body({ h }: { h: CollectorHealth }) {
   const jobsOverdue = h.jobs.some((j) => j.overdue);
   const share = centroidShare(h.geocoding);
@@ -102,6 +121,8 @@ function Body({ h }: { h: CollectorHealth }) {
           </p>
         ) : null}
       </Card>
+
+      {h.starts ? <StartsCard starts={h.starts} /> : null}
 
       <Card title="Sources">
         <ul className="flex flex-col gap-1 text-[14px]">

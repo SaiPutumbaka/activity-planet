@@ -17,6 +17,9 @@ name: Places extract
 #     PLACES_EXTRACT_SCHEDULE is "production" and production's tiles queue is not empty. Every
 #     night builds wanted (and filling) tiles worldwide; active tiles due a refresh (no OSM run for
 #     6 days) are added on Sundays (UTC) only. A dispatch takes refreshes when refresh is ticked.
+#   * workflow_dispatch with scheduled ticked: the production database starting the scheduled run
+#     at its time (migration 86: GitHub starts schedules hours late). It decides exactly as the
+#     schedule, variable included, and ignores the other inputs.
 #
 # Per-run budget (D-042 slice 2, design 5.1 and 7; dispatch inputs, the schedule uses the
 # defaults): at most 12 tiles, 6 Geofabrik files and 6 GB of downloads (every extract counts,
@@ -87,6 +90,10 @@ on:
         description: "Largest single Geofabrik extract, in GB"
         type: string
         default: "3"
+      scheduled:
+        description: "The database's job starter ticks this (migration 86): run exactly as the nightly schedule would, whatever the other inputs say"
+        type: boolean
+        default: false
   push:
     branches-ignore: [main]
     paths:
@@ -134,10 +141,15 @@ jobs:
           IN_MAX_DOWNLOADS: ${{ inputs.max_downloads }}
           IN_MAX_DOWNLOAD_GB: ${{ inputs.max_download_gb }}
           IN_MAX_EXTRACT_GB: ${{ inputs.max_extract_gb }}
+          IN_SCHEDULED: ${{ inputs.scheduled }}
           SCHEDULE_VAR: ${{ vars.PLACES_EXTRACT_SCHEDULE }}
         run: |
           target=none; region=""; post=false; force=false; allow_drop=false; refresh=false; want=""
           max_tiles=12; max_downloads=6; max_download_gb=6; max_extract_gb=3
+          # GitHub starts scheduled runs hours late, so the production database starts this one
+          # at its time with scheduled ticked (migration 86, private.ops_job_start). Such a run
+          # decides exactly as a scheduled one: the same switch, queue, budget and Sunday rule.
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$IN_SCHEDULED" = "true" ]; then EVENT=schedule; fi
           case "$EVENT" in
             schedule)
               # Refreshes on Sundays (UTC) only; wanted tiles every night.

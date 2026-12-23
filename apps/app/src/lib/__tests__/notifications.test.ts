@@ -522,6 +522,93 @@ describe("moderator alerts (migration 77)", () => {
     );
   });
 
+  // Migration 86.
+  it("says which job starts failed and how, what got no answer, and which scorecard", () => {
+    const body = (payload: Record<string, unknown>) =>
+      notificationCopy(item("ops_alert", { event_id: null, payload: parsePayload(payload) }), NOW)
+        .body;
+    // The jobs are named as on the health page; the most common answer says what to look at.
+    expect(
+      body({
+        alert: "job_start_failed",
+        day: "2026-12-23",
+        count: 3,
+        top: "401",
+        names: "discovery, first_night, ingest_new, verify",
+      }),
+    ).toBe(
+      "3 job starts failed on Dec 23 (UTC), mostly HTTP 401 (token refused): Source discovery, First read of a new region, Hourly read of new regions, Organizer checks.",
+    );
+    expect(
+      body({ alert: "job_start_failed", day: "2026-12-23", count: 1, top: "422", names: "ingest" }),
+    ).toBe(
+      "1 job start failed on Dec 23 (UTC), mostly HTTP 422 (inputs not accepted): Nightly events read.",
+    );
+    expect(
+      body({ alert: "job_start_failed", day: "2026-12-23", count: 1, top: "403", names: "verify" }),
+    ).toBe(
+      "1 job start failed on Dec 23 (UTC), mostly HTTP 403 (token not allowed): Organizer checks.",
+    );
+    expect(
+      body({ alert: "job_start_failed", day: "2026-12-23", count: 1, top: "404", names: "verify" }),
+    ).toBe("1 job start failed on Dec 23 (UTC), mostly HTTP 404 (not found): Organizer checks.");
+    expect(
+      body({ alert: "job_start_failed", day: "2026-12-23", count: 4, top: "502", names: "verify" }),
+    ).toBe("4 job starts failed on Dec 23 (UTC), mostly HTTP 502: Organizer checks.");
+    expect(
+      body({
+        alert: "job_start_failed",
+        day: "2026-12-23",
+        count: 3,
+        top: "timeout",
+        names: "verify",
+      }),
+    ).toBe("3 job starts failed on Dec 23 (UTC), mostly timeouts: Organizer checks.");
+    expect(
+      body({
+        alert: "job_start_failed",
+        day: "2026-12-23",
+        count: 3,
+        top: "error",
+        names: "verify",
+      }),
+    ).toBe("3 job starts failed on Dec 23 (UTC), mostly connection errors: Organizer checks.");
+    // Anything unexpected in top, day or count is left out, never shown as it came; a job the
+    // app does not know keeps its name.
+    expect(
+      body({
+        alert: "job_start_failed",
+        day: "<b>x</b>",
+        count: 0,
+        top: "<b>x</b>",
+        names: "later_job",
+      }),
+    ).toBe("Job starts failed in the last day: later_job.");
+    expect(body({ alert: "job_start_failed" })).toBe(
+      "The database could not start a job on GitHub.",
+    );
+
+    expect(body({ alert: "calls_unanswered", count: 5 })).toBe(
+      "5 calls from the database got no answer in the last 3 hours. Its sender may be stuck, which also holds email and push.",
+    );
+    expect(body({ alert: "calls_unanswered" })).toBe(
+      "Calls from the database got no answer in the last 3 hours. Its sender may be stuck, which also holds email and push.",
+    );
+
+    expect(body({ alert: "scorecard_missed", week: "2026-12-14", status: "skipped_no_key" })).toBe(
+      "Last week's scorecard (week of Dec 14) was not sent: the email key or address is not set.",
+    );
+    expect(body({ alert: "scorecard_missed", week: "2026-12-14", status: "failed" })).toBe(
+      "Last week's scorecard (week of Dec 14) was not sent: sending failed.",
+    );
+    expect(body({ alert: "scorecard_missed", week: "2026-12-14", status: "none" })).toBe(
+      "Last week's scorecard (week of Dec 14) was not sent: it did not run.",
+    );
+    expect(body({ alert: "scorecard_missed", week: "soon", status: "<b>x</b>" })).toBe(
+      "Last week's scorecard was not sent.",
+    );
+  });
+
   // Migration 84.
   it("names a new organizer sign-up and opens the Organizers list", () => {
     const one = item("organizer_signup_new", {

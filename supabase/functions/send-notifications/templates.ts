@@ -341,9 +341,42 @@ function shortDay(day: string | undefined): string | null {
 }
 
 /**
+ * Migration 86: the names the database's job starter records a start under, worded as the app's
+ * health page words them (startLabel in apps/app/src/lib/collector-admin.ts).
+ */
+const START_LABELS: Record<string, string> = {
+  ingest: "Nightly events read",
+  discovery: "Source discovery",
+  verify: "Organizer checks",
+  places_extract: "OpenStreetMap extract",
+  places_files: "Place files",
+  ingest_new: "Hourly read of new regions",
+  first_night: "First read of a new region",
+};
+
+const START_FAILURES: Record<string, string> = {
+  "401": "token refused",
+  "403": "token not allowed",
+  "404": "not found",
+  "422": "inputs not accepted",
+};
+
+/** Migration 86: how a failed job start was answered; null for anything unexpected. */
+function startFailure(top: string | undefined): string | null {
+  if (top === "timeout") return "timeouts";
+  if (top === "error") return "connection errors";
+  if (!top || !/^[1-5][0-9]{2}$/.test(top)) return null;
+  const why = START_FAILURES[top];
+  return why ? `HTTP ${top} (${why})` : `HTTP ${top}`;
+}
+
+/**
  * Migration 85: http_errors says how many of how many calls failed and how; cron_failures says
  * the day, how many jobs and up to three of their names. A notice queued before it carries a
  * count only and keeps the general sentence.
+ * Migration 86: job_start_failed (how many starts, the day, the most common answer, the jobs),
+ * calls_unanswered (how many) and scorecard_missed (the week and why). Each ends with where the
+ * steps are: docs/ops/runbooks.md, section 10.
  */
 function opsAlertBody(p: Record<string, unknown>): string | null {
   const alert = str(p.alert) ?? "";
@@ -377,6 +410,35 @@ function opsAlertBody(p: Record<string, unknown>): string | null {
     const more = jobs !== undefined && jobs > 3 ? ` and ${jobs - 3} more` : "";
     return `${subject} failed ${day ? `on ${day} (UTC)` : "in the last day"}: ${oneLine(names, 200)}${more}. Check cron.job_run_details.`;
   }
+  if (alert === "job_start_failed" && names) {
+    const day = shortDay(str(p.day));
+    const n = count !== undefined && count > 0 ? count : undefined;
+    const subject = n === undefined ? "Job starts" : n === 1 ? "1 job start" : `${n} job starts`;
+    const why = startFailure(str(p.top));
+    const jobs = oneLine(names, 200)
+      .split(",")
+      .map((j) => j.trim())
+      .filter(Boolean)
+      .map((j) => START_LABELS[j] ?? j);
+    return `${subject} failed ${day ? `on ${day} (UTC)` : "in the last day"}${why ? `, mostly ${why}` : ""}: ${jobs.join(", ")}. See runbook section 10.`;
+  }
+  if (alert === "calls_unanswered") {
+    const n = count !== undefined && count > 0 ? `${count} calls` : "Calls";
+    return `${n} from the database got no answer in the last 3 hours, so its sender (pg_net) was stuck or slow. If email or push is late, see runbook section 10.`;
+  }
+  if (alert === "scorecard_missed") {
+    const week = shortDay(str(p.week));
+    const status = str(p.status);
+    const why =
+      status === "skipped_no_key"
+        ? ": the email key or address is not set"
+        : status === "failed"
+          ? ": sending failed"
+          : status === "none"
+            ? ": it did not run"
+            : "";
+    return `Last week's scorecard${week ? ` (week of ${week})` : ""} was not sent${why}. See runbook section 10.`;
+  }
   return OPS_ALERTS[alert] ?? null;
 }
 
@@ -385,7 +447,8 @@ const OPS_ALERTS: Record<string, string> = {
   cron_failures: "Scheduled jobs failed in the last day. Check cron.job_run_details.",
   no_upcoming_events: "There are no upcoming plans in the feed. Check the collector.",
   site_down:
-    "The site or the app did not answer the uptime check. Check Vercel and the keepalive run.",
+    "The site or the app did not answer the uptime check twice in a row. Check Vercel; the health page shows the latest check.",
+  job_start_failed: "The database could not start a job on GitHub. See runbook section 10.",
   geo_search_cap:
     "Address search used up today's Geoapify lookups, so members type addresses by hand until midnight UTC. Check the health page for unusual use.",
 };

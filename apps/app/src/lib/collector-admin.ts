@@ -179,6 +179,20 @@ export function jobLabel(job: string): string {
   return JOB_LABELS[job as CollectorJob] ?? job;
 }
 
+/**
+ * Migration 86: the names the database's job starter records a start under. Five are the jobs
+ * above; ingest_new is the hourly read of new members' regions, first_night the read asked for
+ * the moment a member's region is created.
+ */
+const START_LABELS: Record<string, string> = {
+  ingest_new: "Hourly read of new regions",
+  first_night: "First read of a new region",
+};
+
+export function startLabel(job: string): string {
+  return START_LABELS[job] ?? jobLabel(job);
+}
+
 export interface CollectorHealth {
   generatedAt: string;
   /** Migration 85: the hours without a read after which a source is stale; null from an older database. */
@@ -209,6 +223,25 @@ export interface CollectorHealth {
   budgets: { source: string; used: number; cap: number | null }[];
   removalsOpen: number;
   claims: { pending: number; verifiedUnreviewed: number };
+  /**
+   * Migration 86: the database's own job starter and uptime check (private.ops_starts_status);
+   * null from an older database.
+   */
+  starts: {
+    /** on, no_token, refused, stuck (the database's calls get no answer), off or not_production. */
+    state: string;
+    /** The latest start: outcome is ok, failed, lost, or null while GitHub's answer is awaited. */
+    last: { job: string; at: string; outcome: string | null; status: number | null } | null;
+    uptime: {
+      /** on, off or not_production. */
+      state: string;
+      /** The latest round; the counts are its targets (the site, the app) by their latest answer. */
+      at: string | null;
+      ok: number;
+      failed: number;
+      waiting: number;
+    };
+  } | null;
 }
 
 type Obj = Record<string, unknown>;
@@ -221,6 +254,33 @@ const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const strOrNull = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
 const hoursOrNull = (v: unknown): number | null =>
   typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+
+function parseStarts(raw: unknown): CollectorHealth["starts"] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const s = obj(raw);
+  const last = obj(s.last);
+  const up = obj(s.uptime);
+  return {
+    state: str(s.state),
+    last:
+      str(last.job) && str(last.at)
+        ? {
+            job: str(last.job),
+            at: str(last.at),
+            outcome: strOrNull(last.outcome),
+            status:
+              typeof last.status === "number" && Number.isFinite(last.status) ? last.status : null,
+          }
+        : null,
+    uptime: {
+      state: str(up.state),
+      at: strOrNull(up.at),
+      ok: num(up.ok),
+      failed: num(up.failed),
+      waiting: num(up.waiting),
+    },
+  };
+}
 
 export function parseCollectorHealth(raw: unknown): CollectorHealth {
   const h = obj(raw);
@@ -292,7 +352,88 @@ export function parseCollectorHealth(raw: unknown): CollectorHealth {
       .sort((a, b) => a.source.localeCompare(b.source)),
     removalsOpen: num(h.removals_open),
     claims: { pending: num(claims.pending), verifiedUnreviewed: num(claims.verified_unreviewed) },
+    starts: parseStarts(h.starts),
   };
+}
+
+export interface HealthLine {
+  label: string;
+  value: string;
+  warn: boolean;
+}
+
+const STARTER_STATES: Record<string, string> = {
+  on: "on",
+  no_token: "waiting for the GitHub token",
+  refused: "GitHub refused the token",
+  stuck: "paused, the database's calls get no answer",
+  off: "switched off",
+  not_production: "production only",
+};
+
+/**
+ * Migration 86: what the health page says about the job starter and the uptime check, one line
+ * each plus the latest start. `when` writes a time for the reader.
+ */
+export function startsLines(
+  s: NonNullable<CollectorHealth["starts"]>,
+  when: (iso: string) => string,
+): HealthLine[] {
+  const lines: HealthLine[] = [
+    {
+      label: "Jobs started by the database",
+      value: STARTER_STATES[s.state] ?? "unknown",
+      warn: s.state === "refused" || s.state === "stuck",
+    },
+  ];
+  if (s.last) {
+    const o = s.last.outcome;
+    const answer =
+      o === "ok"
+        ? "accepted"
+        : o === "failed"
+          ? s.last.status
+            ? `failed (HTTP ${s.last.status})`
+            : "failed"
+          : o === "lost"
+            ? "no answer"
+            : "waiting for the answer";
+    lines.push({
+      label: "Last start",
+      value: `${startLabel(s.last.job)} · ${when(s.last.at)} · ${answer}`,
+      warn: o === "failed" || o === "lost",
+    });
+  } else if (s.state === "on") {
+    lines.push({ label: "Last start", value: "none yet", warn: false });
+  }
+  const u = s.uptime;
+  const round = [
+    u.ok > 0 ? `${u.ok} up` : "",
+    u.failed > 0 ? `${u.failed} down` : "",
+    u.waiting > 0 ? `${u.waiting} waiting` : "",
+  ].filter(Boolean);
+  lines.push({
+    label: "Uptime check, every 15 minutes",
+    value:
+      u.state !== "on"
+        ? (STARTER_STATES[u.state] ?? "unknown")
+        : u.at
+          ? [when(u.at), ...round].join(" · ")
+          : "no round yet",
+    warn: u.state === "on" && u.failed > 0,
+  });
+  return lines;
+}
+
+/** One sentence under those lines when the starter needs something from the founder. */
+export function startsHint(state: string): string | null {
+  if (state === "no_token")
+    return "Until the token is saved, GitHub's own schedules run every job, usually hours late.";
+  if (state === "refused")
+    return "No start is sent for 6 hours after a refusal, or until a new token is saved. GitHub's own schedules still run every job.";
+  if (state === "stuck")
+    return "Starts resume by themselves once a call is answered. Email and push wait on the same sender; the runbook's section 10 says how to restart it.";
+  return null;
 }
 
 /** How many upcoming imported events still sit on an area centroid, as a whole percentage. */

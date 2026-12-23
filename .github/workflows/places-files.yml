@@ -14,7 +14,9 @@ name: Places files
 #     (POST /collector/files/record), so the app is offered them (map_in_view p_files). Replaced
 #     files stay 7 days for devices holding the previous answer; files of tiles idle 180 days are
 #     deleted. The schedule does nothing unless the repository variable PLACES_EXTRACT_SCHEDULE is
-#     "production" (the same switch as the nightly extract, FOUNDER-TODO item 7).
+#     "production" (the same switch as the nightly extract, FOUNDER-TODO item 7). A dispatch with
+#     scheduled ticked is the production database starting the scheduled run at its time
+#     (migration 86: GitHub starts schedules hours late); it decides exactly as the schedule.
 #   * any other ref (dispatch, or a push that changes scripts/places/files_request.json, since
 #     dispatch only works once this file is on main): reads STAGING, builds the same files, uploads
 #     them as a workflow artifact and records them on staging as built, not published. It never
@@ -50,6 +52,10 @@ on:
         description: "Type production to read and publish PRODUCTION (only from main)"
         type: string
         default: ""
+      scheduled:
+        description: "The database's job starter ticks this (migration 86): run exactly as the nightly schedule would, whatever the other inputs say"
+        type: boolean
+        default: false
   push:
     branches-ignore: [main, gh-pages]
     paths:
@@ -91,9 +97,14 @@ jobs:
           IN_ALL: ${{ inputs.all }}
           IN_MAX: ${{ inputs.max_tiles }}
           IN_PRODUCTION: ${{ inputs.production }}
+          IN_SCHEDULED: ${{ inputs.scheduled }}
           SCHEDULE_VAR: ${{ vars.PLACES_EXTRACT_SCHEDULE }}
         run: |
           target=none; tiles=""; all=false; max=200
+          # GitHub starts scheduled runs hours late, so the production database starts this one
+          # at its time with scheduled ticked (migration 86, private.ops_job_start). Such a run
+          # decides exactly as a scheduled one.
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$IN_SCHEDULED" = "true" ]; then EVENT=schedule; fi
           case "$EVENT" in
             schedule)
               if [ "$SCHEDULE_VAR" = "production" ] && [ "$REF" = "refs/heads/main" ]; then

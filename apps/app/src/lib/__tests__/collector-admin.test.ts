@@ -2,8 +2,16 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("../supabase", () => ({ supabase: {} }));
 
-const { canRemove, centroidShare, jobLabel, parseCollectorHealth, removalExplainer } =
-  await import("../collector-admin");
+const {
+  canRemove,
+  centroidShare,
+  jobLabel,
+  parseCollectorHealth,
+  removalExplainer,
+  startLabel,
+  startsHint,
+  startsLines,
+} = await import("../collector-admin");
 const { queueItemLink, queueItemTab } = await import("../admin");
 const { notificationLink } = await import("../notifications");
 
@@ -83,6 +91,185 @@ describe("parseCollectorHealth", () => {
     expect(h.gate).toBeNull();
     expect(centroidShare(h.geocoding)).toBe(0);
     expect(h.geocoding.nominatim).toBe("on");
+    // Migration 86: an older database sends no starts.
+    expect(h.starts).toBeNull();
+  });
+});
+
+// Migration 86.
+describe("job starts and uptime on the health page", () => {
+  const when = (iso: string) => `at ${iso.slice(11, 16)}`;
+  const starts = (raw: unknown) => parseCollectorHealth({ starts: raw }).starts!;
+
+  it("reads the database's answer", () => {
+    expect(
+      starts({
+        state: "on",
+        last: { job: "verify", at: "2026-12-23T18:07:00Z", outcome: "ok", status: 204 },
+        uptime: { state: "on", at: "2026-12-23T18:16:00Z", ok: 2, failed: 0, waiting: 0 },
+      }),
+    ).toEqual({
+      state: "on",
+      last: { job: "verify", at: "2026-12-23T18:07:00Z", outcome: "ok", status: 204 },
+      uptime: { state: "on", at: "2026-12-23T18:16:00Z", ok: 2, failed: 0, waiting: 0 },
+    });
+    // No start yet, no round yet, and values of the wrong type.
+    expect(starts({ state: "no_token", last: null, uptime: { state: "on", at: null } })).toEqual({
+      state: "no_token",
+      last: null,
+      uptime: { state: "on", at: null, ok: 0, failed: 0, waiting: 0 },
+    });
+    expect(starts({ state: 7, last: { job: "verify" }, uptime: "x" })).toEqual({
+      state: "",
+      last: null,
+      uptime: { state: "", at: null, ok: 0, failed: 0, waiting: 0 },
+    });
+    expect(
+      starts({ state: "on", last: { job: "verify", at: "2026-12-23T18:07:00Z", status: "204" } })
+        .last,
+    ).toEqual({ job: "verify", at: "2026-12-23T18:07:00Z", outcome: null, status: null });
+    for (const none of [null, undefined, "on", 3, []]) {
+      expect(parseCollectorHealth({ starts: none }).starts).toBeNull();
+    }
+  });
+
+  it("names the starts as the jobs are named", () => {
+    expect(startLabel("verify")).toBe("Organizer checks");
+    expect(startLabel("ingest_new")).toBe("Hourly read of new regions");
+    expect(startLabel("first_night")).toBe("First read of a new region");
+    expect(startLabel("later_job")).toBe("later_job");
+  });
+
+  it("says whether the database starts the jobs, the last start and the last round", () => {
+    const on = startsLines(
+      starts({
+        state: "on",
+        last: { job: "ingest_new", at: "2026-12-23T18:23:00Z", outcome: "ok", status: 204 },
+        uptime: { state: "on", at: "2026-12-23T18:31:00Z", ok: 2, failed: 0, waiting: 0 },
+      }),
+      when,
+    );
+    expect(on).toEqual([
+      { label: "Jobs started by the database", value: "on", warn: false },
+      {
+        label: "Last start",
+        value: "Hourly read of new regions · at 18:23 · accepted",
+        warn: false,
+      },
+      { label: "Uptime check, every 15 minutes", value: "at 18:31 · 2 up", warn: false },
+    ]);
+
+    // Before the token is saved: the normal state, not a warning; the uptime check runs anyway.
+    const waiting = startsLines(
+      starts({
+        state: "no_token",
+        last: null,
+        uptime: { state: "on", at: "2026-12-23T18:31:00Z", ok: 1, failed: 0, waiting: 1 },
+      }),
+      when,
+    );
+    expect(waiting).toEqual([
+      { label: "Jobs started by the database", value: "waiting for the GitHub token", warn: false },
+      {
+        label: "Uptime check, every 15 minutes",
+        value: "at 18:31 · 1 up · 1 waiting",
+        warn: false,
+      },
+    ]);
+    expect(startsHint("no_token")).toContain("GitHub's own schedules");
+
+    // A refused token, a start GitHub answered with an error, a target that is down.
+    const bad = startsLines(
+      starts({
+        state: "refused",
+        last: { job: "verify", at: "2026-12-23T18:07:00Z", outcome: "failed", status: 401 },
+        uptime: { state: "on", at: "2026-12-23T18:31:00Z", ok: 1, failed: 1, waiting: 0 },
+      }),
+      when,
+    );
+    expect(bad).toEqual([
+      { label: "Jobs started by the database", value: "GitHub refused the token", warn: true },
+      { label: "Last start", value: "Organizer checks · at 18:07 · failed (HTTP 401)", warn: true },
+      { label: "Uptime check, every 15 minutes", value: "at 18:31 · 1 up · 1 down", warn: true },
+    ]);
+    expect(startsHint("refused")).toContain("new token");
+    // The database's calls get no answer: starts are paused so that nothing piles up.
+    expect(
+      startsLines(
+        starts({ state: "stuck", last: null, uptime: { state: "on", at: null } }),
+        when,
+      )[0],
+    ).toEqual({
+      label: "Jobs started by the database",
+      value: "paused, the database's calls get no answer",
+      warn: true,
+    });
+    expect(startsHint("stuck")).toContain("resume by themselves");
+    expect(startsHint("on")).toBeNull();
+    expect(startsHint("off")).toBeNull();
+
+    const last = (outcome: string | null, status: number | null) =>
+      startsLines(
+        starts({
+          state: "on",
+          last: { job: "verify", at: "2026-12-23T18:07:00Z", outcome, status },
+          uptime: { state: "on", at: null },
+        }),
+        when,
+      );
+    expect(last(null, null)[1]).toEqual({
+      label: "Last start",
+      value: "Organizer checks · at 18:07 · waiting for the answer",
+      warn: false,
+    });
+    expect(last("lost", null)[1]).toMatchObject({
+      value: "Organizer checks · at 18:07 · no answer",
+      warn: true,
+    });
+    expect(last("failed", null)[1]).toMatchObject({
+      value: "Organizer checks · at 18:07 · failed",
+      warn: true,
+    });
+    expect(last("ok", 204)[2]).toEqual({
+      label: "Uptime check, every 15 minutes",
+      value: "no round yet",
+      warn: false,
+    });
+
+    // On, and nothing started yet; switched off; staging; a state this app does not know.
+    expect(
+      startsLines(starts({ state: "on", last: null, uptime: { state: "off" } }), when),
+    ).toEqual([
+      { label: "Jobs started by the database", value: "on", warn: false },
+      { label: "Last start", value: "none yet", warn: false },
+      { label: "Uptime check, every 15 minutes", value: "switched off", warn: false },
+    ]);
+    expect(
+      startsLines(
+        starts({ state: "not_production", last: null, uptime: { state: "not_production" } }),
+        when,
+      ),
+    ).toEqual([
+      { label: "Jobs started by the database", value: "production only", warn: false },
+      { label: "Uptime check, every 15 minutes", value: "production only", warn: false },
+    ]);
+    expect(
+      startsLines(starts({ state: "off", last: null, uptime: { state: "later" } }), when),
+    ).toEqual([
+      { label: "Jobs started by the database", value: "switched off", warn: false },
+      { label: "Uptime check, every 15 minutes", value: "unknown", warn: false },
+    ]);
+    // A round that failed while the check is off is not a warning.
+    expect(
+      startsLines(
+        starts({
+          state: "off",
+          last: null,
+          uptime: { state: "off", at: "2026-12-23T18:31:00Z", failed: 2 },
+        }),
+        when,
+      )[1]!.warn,
+    ).toBe(false);
   });
 });
 

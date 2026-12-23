@@ -5,7 +5,7 @@ import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Database } from "@ap/core/types";
 
 import { attendanceWindowOpen } from "./attendance";
-import { jobLabel } from "./collector-admin";
+import { jobLabel, startLabel } from "./collector-admin";
 import { formatEventTime } from "./datetime";
 import { supabase } from "./supabase";
 
@@ -48,14 +48,20 @@ export interface NotificationPayload {
   /**
    * Migration 85: what the alert is about, comma separated: the job ids (jobs_overdue), up to
    * three source names (sources_stale, sources_failing) or pg_cron job names (cron_failures).
+   * Migration 86: the jobs whose starts failed (job_start_failed).
    */
   names?: string;
   /** http_errors (migration 85): the calls in the 6-hour window; count of them failed. */
   total?: number;
-  /** http_errors (migration 85): the most common failure: "timeout", "error" or an HTTP status. */
+  /**
+   * http_errors (migration 85) and job_start_failed (migration 86): the most common failure:
+   * "timeout", "error" or an HTTP status.
+   */
   top?: string;
-  /** cron_failures (migration 85): the UTC day the runs failed on (YYYY-MM-DD). */
+  /** cron_failures (migration 85), job_start_failed (migration 86): the UTC day (YYYY-MM-DD). */
   day?: string;
+  /** scorecard_missed (migration 86): the Monday (YYYY-MM-DD) of the week that was not sent. */
+  week?: string;
   /** cron_failures (migration 85): how many jobs failed that day; names holds up to three. */
   jobs?: number;
   /** Moderator alerts (migration 77). */
@@ -142,6 +148,7 @@ export function parsePayload(raw: unknown): NotificationPayload {
     total: num(r.total),
     top: str(r.top),
     day: str(r.day),
+    week: str(r.week),
     jobs: num(r.jobs),
     queue: str(r.queue),
     priority: num(r.priority),
@@ -571,6 +578,7 @@ function shortDay(day: string | undefined): string | null {
 /**
  * Migration 85: an ops alert says how many of how many calls failed and how, or which jobs failed
  * on which day. A notice from before it carries a count only and keeps the general sentence.
+ * Migration 86: job starts that failed, calls that got no answer, a scorecard that was not sent.
  */
 export function opsAlertBody(p: NotificationPayload): string | null {
   if (p.alert === "http_errors" && typeof p.count === "number" && typeof p.total === "number") {
@@ -597,8 +605,53 @@ export function opsAlertBody(p: NotificationPayload): string | null {
           : `${jobs} scheduled jobs`;
     return `${subject} failed ${day ? `on ${day} (UTC)` : "in the last day"}: ${namedList(p.names, jobs)}.`;
   }
+  // Migration 86: the database asked GitHub to start a job and GitHub refused, or the call never
+  // got there. How many starts, the day, the most common answer and the jobs.
+  if (p.alert === "job_start_failed" && p.names) {
+    const day = shortDay(p.day);
+    const n = typeof p.count === "number" && p.count > 0 ? p.count : undefined;
+    const subject = n === undefined ? "Job starts" : n === 1 ? "1 job start" : `${n} job starts`;
+    const why = startFailure(p.top);
+    const jobs = p.names
+      .split(",")
+      .map((j) => startLabel(j.trim()))
+      .filter(Boolean);
+    return `${subject} failed ${day ? `on ${day} (UTC)` : "in the last day"}${why ? `, mostly ${why}` : ""}: ${jobs.join(", ")}.`;
+  }
+  if (p.alert === "calls_unanswered") {
+    const n = typeof p.count === "number" && p.count > 0 ? `${p.count} calls` : "Calls";
+    return `${n} from the database got no answer in the last 3 hours. Its sender may be stuck, which also holds email and push.`;
+  }
+  if (p.alert === "scorecard_missed") {
+    const week = shortDay(p.week);
+    const why =
+      p.status === "skipped_no_key"
+        ? ": the email key or address is not set"
+        : p.status === "failed"
+          ? ": sending failed"
+          : p.status === "none"
+            ? ": it did not run"
+            : "";
+    return `Last week's scorecard${week ? ` (week of ${week})` : ""} was not sent${why}.`;
+  }
   return OPS_ALERTS[p.alert ?? ""] ?? null;
 }
+
+/** Migration 86: how a failed job start was answered; null for anything unexpected. */
+function startFailure(top: string | undefined): string | null {
+  if (top === "timeout") return "timeouts";
+  if (top === "error") return "connection errors";
+  if (!top || !/^[1-5][0-9]{2}$/.test(top)) return null;
+  const why = START_FAILURES[top];
+  return why ? `HTTP ${top} (${why})` : `HTTP ${top}`;
+}
+
+const START_FAILURES: Record<string, string> = {
+  "401": "token refused",
+  "403": "token not allowed",
+  "404": "not found",
+  "422": "inputs not accepted",
+};
 
 const OPS_ALERTS: Record<string, string> = {
   http_errors: "Server calls failed in the last day.",
@@ -606,6 +659,7 @@ const OPS_ALERTS: Record<string, string> = {
   no_upcoming_events: "There are no upcoming plans in the feed.",
   site_down: "The site or the app did not answer the uptime check.",
   geo_search_cap: "Address search used up today's lookups. Members type addresses until tomorrow.",
+  job_start_failed: "The database could not start a job on GitHub.",
 };
 
 /** "2 reports overdue. 1 takedowns due within 4 hours" (zero counts left out). */

@@ -345,6 +345,126 @@ Deno.test("a health alert says how many calls failed and how, and which jobs", (
   );
 });
 
+// Migration 86.
+Deno.test(
+  "a health alert names the job starts that failed, calls unanswered and a missing scorecard",
+  () => {
+    const body = (payload: Record<string, unknown>) =>
+      copyFor(n({ kind: "ops_alert", event_id: null, payload })).body;
+    assertEquals(
+      body({
+        alert: "job_start_failed",
+        day: "2026-12-23",
+        count: 3,
+        top: "401",
+        names: "discovery, first_night,\ningest_new, verify",
+      }),
+      "3 job starts failed on Dec 23 (UTC), mostly HTTP 401 (token refused): Source discovery, First read of a new region, Hourly read of new regions, Organizer checks. See runbook section 10.",
+    );
+    assertEquals(
+      body({ alert: "job_start_failed", day: "2026-12-23", count: 1, top: "422", names: "ingest" }),
+      "1 job start failed on Dec 23 (UTC), mostly HTTP 422 (inputs not accepted): Nightly events read. See runbook section 10.",
+    );
+    assertEquals(
+      body({ alert: "job_start_failed", day: "2026-12-23", count: 1, top: "403", names: "verify" }),
+      "1 job start failed on Dec 23 (UTC), mostly HTTP 403 (token not allowed): Organizer checks. See runbook section 10.",
+    );
+    assertEquals(
+      body({
+        alert: "job_start_failed",
+        day: "2026-12-23",
+        count: 2,
+        top: "404",
+        names: "places_files, places_extract",
+      }),
+      "2 job starts failed on Dec 23 (UTC), mostly HTTP 404 (not found): Place files, OpenStreetMap extract. See runbook section 10.",
+    );
+    assertEquals(
+      body({ alert: "job_start_failed", day: "2026-12-23", count: 4, top: "502", names: "verify" }),
+      "4 job starts failed on Dec 23 (UTC), mostly HTTP 502: Organizer checks. See runbook section 10.",
+    );
+    assertEquals(
+      body({
+        alert: "job_start_failed",
+        day: "2026-12-23",
+        count: 3,
+        top: "timeout",
+        names: "verify",
+      }),
+      "3 job starts failed on Dec 23 (UTC), mostly timeouts: Organizer checks. See runbook section 10.",
+    );
+    assertEquals(
+      body({
+        alert: "job_start_failed",
+        day: "2026-12-23",
+        count: 3,
+        top: "error",
+        names: "verify",
+      }),
+      "3 job starts failed on Dec 23 (UTC), mostly connection errors: Organizer checks. See runbook section 10.",
+    );
+    // Anything unexpected in top, day or count is left out; an unknown job keeps its name.
+    assertEquals(
+      body({
+        alert: "job_start_failed",
+        day: "see https://example.org",
+        count: 0,
+        top: "see https://example.org",
+        names: "later_job",
+      }),
+      "Job starts failed in the last day: later_job. See runbook section 10.",
+    );
+    assertEquals(
+      body({ alert: "job_start_failed" }),
+      "The database could not start a job on GitHub. See runbook section 10.",
+    );
+
+    assertEquals(
+      body({ alert: "calls_unanswered", count: 5 }),
+      "5 calls from the database got no answer in the last 3 hours, so its sender (pg_net) was stuck or slow. If email or push is late, see runbook section 10.",
+    );
+    assertEquals(
+      body({ alert: "calls_unanswered" }),
+      "Calls from the database got no answer in the last 3 hours, so its sender (pg_net) was stuck or slow. If email or push is late, see runbook section 10.",
+    );
+
+    assertEquals(
+      body({ alert: "scorecard_missed", week: "2026-12-14", status: "skipped_no_key" }),
+      "Last week's scorecard (week of Dec 14) was not sent: the email key or address is not set. See runbook section 10.",
+    );
+    assertEquals(
+      body({ alert: "scorecard_missed", week: "2026-12-14", status: "failed" }),
+      "Last week's scorecard (week of Dec 14) was not sent: sending failed. See runbook section 10.",
+    );
+    assertEquals(
+      body({ alert: "scorecard_missed", week: "2026-12-14", status: "none" }),
+      "Last week's scorecard (week of Dec 14) was not sent: it did not run. See runbook section 10.",
+    );
+    assertEquals(
+      body({ alert: "scorecard_missed", week: "soon", status: "see https://example.org" }),
+      "Last week's scorecard was not sent. See runbook section 10.",
+    );
+
+    // The usual notices fit a push whole (180 characters).
+    for (const payload of [
+      {
+        alert: "job_start_failed",
+        day: "2026-12-23",
+        count: 3,
+        top: "401",
+        names: "discovery, verify",
+      },
+      { alert: "calls_unanswered", count: 12 },
+      { alert: "scorecard_missed", week: "2026-12-14", status: "skipped_no_key" },
+    ]) {
+      const r = render(n({ kind: "ops_alert", event_id: null, payload }), links);
+      assert(r.push.body.length < 180);
+      assertEquals(r.push.body, body(payload));
+      assertStringIncludes(r.text, body(payload) ?? "");
+    }
+  },
+);
+
 Deno.test("a health alert's new body reaches the email and the push as plain text", () => {
   const r = render(
     n({
