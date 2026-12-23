@@ -15,13 +15,19 @@
 --      meta.notify_email_daily_cap but inside the account-wide email budget
 --      and its staff reserve. Every other line is unchanged.
 --   3. organizer_signups_alert_moderators (after insert on organizer_signups):
---      one notice per sign-up for the first 10 of a UTC day, then at most one
---      an hour, so a flood of sign-ups cannot use up the day's email. The
---      notice carries the reference, group, activity and city only; the
---      contact name and email stay in the admin panel. A repeat sign-up that
---      only updates the earlier row (same email and group inside 7 days)
+--      one notice per sign-up for the first 10 of a UTC day, then one for the
+--      rest of that day (11 a day at most for each moderator, so a flood of
+--      sign-ups cannot use up the account's 70 emails a day). The notice
+--      carries the reference, group, activity and city only, each folded to
+--      one line (the form is public and the email body keeps line breaks);
+--      the contact name and email stay in the admin panel. A repeat sign-up
+--      that only updates the earlier row (same email and group inside 7 days)
 --      sends nothing. An alert never stops a sign-up from being saved.
---   4. meta.schema_version 2.80 (never lowers a newer stamp).
+--   4. purge_organizer_signup_contacts (migration 83 body,
+--      20270116000100_organizer_signups.sql): also deletes organizer_signup_new
+--      notices older than 365 days, read or not, so the group name in a notice
+--      never outlives the sign-up's own purge.
+--   5. meta.schema_version 2.80 (never lowers a newer stamp).
 --
 -- Idempotent: safe to re-run. Checks: supabase/tests/organizer_signup_alerts.sql.
 -- ============================================================================
@@ -487,19 +493,28 @@ returns trigger language plpgsql security definer set search_path = '' as $$
 declare
   v_today integer;
   v_key   text;
+  v_pay   jsonb;
 begin
   select count(*) into v_today
     from public.organizer_signups s
    where s.created_at >= date_trunc('day', now() at time zone 'UTC') at time zone 'UTC';
-  -- The first 10 of a UTC day are a notice each; after that, one an hour.
-  v_key := case when v_today <= 10 then 'organizer_signup_new:' || new.id::text
-                else 'organizer_signup_new:' || to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24') end;
-  perform private.notify_moderators('organizer_signup_new', v_key,
-    jsonb_build_object('reference', new.reference,
-                       'group', left(new.group_name, 120),
-                       'activity', left(new.activity, 120),
-                       'city', left(new.city, 120),
-                       'more', v_today > 10));
+  if v_today <= 10 then
+    -- The first 10 of a UTC day are a notice each. The form is public and the email body keeps
+    -- line breaks, so every value is folded to one line before it is cut.
+    v_key := 'organizer_signup_new:' || new.id::text;
+    v_pay := jsonb_build_object(
+      'reference', new.reference,
+      'group', left(btrim(regexp_replace(new.group_name, '[[:cntrl:][:space:]]+', ' ', 'g')), 120),
+      'activity', left(btrim(regexp_replace(new.activity, '[[:cntrl:][:space:]]+', ' ', 'g')), 120),
+      'city', left(btrim(regexp_replace(new.city, '[[:cntrl:][:space:]]+', ' ', 'g')), 120),
+      'more', false);
+  else
+    -- After that, one notice for the rest of the day: 11 a day at most for each moderator, so a
+    -- flood cannot spend the account's email budget. It names no sign-up.
+    v_key := 'organizer_signup_new:more:' || to_char(now() at time zone 'UTC', 'YYYY-MM-DD');
+    v_pay := jsonb_build_object('more', true);
+  end if;
+  perform private.notify_moderators('organizer_signup_new', v_key, v_pay);
   return null;
 exception when others then
   -- An alert never stops a sign-up from being saved.
@@ -507,13 +522,40 @@ exception when others then
   return null;
 end $$;
 comment on function private.organizer_signups_alert_moderators() is
-  'Migration 84, trigger: queues an organizer_signup_new notice (reference, group, activity and city; no contact details) for every active moderator and admin when an organizer signs up on the site. One per sign-up for the first 10 of a UTC day, then at most one an hour.';
+  'Migration 84, trigger: queues an organizer_signup_new notice (reference, group, activity and city, each one line of at most 120 characters; no contact details) for every active moderator and admin when an organizer signs up on the site. One per sign-up for the first 10 of a UTC day, then one {more: true} notice for the rest of that day.';
 drop trigger if exists organizer_signups_alert_moderators on public.organizer_signups;
 create trigger organizer_signups_alert_moderators after insert on public.organizer_signups
   for each row execute function private.organizer_signups_alert_moderators();
 
 comment on function private.notify_moderators(text, text, jsonb) is
   'Migration 77, internal: queues a p_kind notice (report_new, takedown_new, moderation_due, ops_alert; migration 84 adds organizer_signup_new) for every active moderator and admin with dedupe key p_key:<moderator>. Returns the notices added.';
+
+-- ---------------------------------------------------------------------------
+-- 4. purge_organizer_signup_contacts (migration 83 body, 20270116000100_organizer_signups.sql)
+-- ---------------------------------------------------------------------------
+create or replace function public.purge_organizer_signup_contacts()
+returns integer language plpgsql security definer set search_path = '' as $$
+declare
+  v_n integer;
+begin
+  update public.organizer_signups
+     set contact_name = '', contact_email = '', email_hash = '', group_name = '', schedule = '',
+         link = null, message = '', note = '', client_hash = null, contact_cleared_at = now()
+   where contact_cleared_at is null
+     and ((status in ('onboarded', 'declined') and handled_at < now() - interval '365 days')
+          or created_at < now() - interval '730 days');
+  get diagnostics v_n = row_count;
+  update public.organizer_signups set client_hash = null
+   where client_hash is not null and created_at < now() - interval '2 days';
+  -- Migration 84: the alert's notice holds the group's name. A sign-up cannot have been closed for
+  -- a year before it is a year old, so this always runs before or with the clearing above
+  -- (purge_read_notifications only removes notices that were read).
+  delete from public.notifications n
+   where n.kind::text = 'organizer_signup_new' and n.created_at < now() - interval '365 days';
+  return v_n;
+end $$;
+comment on function public.purge_organizer_signup_contacts() is
+  'Migration 83, pg_cron organizer-signups-purge daily: clears the name, email, email hash, group name, schedule, link, message and note of organizer sign-ups closed (onboarded or declined) more than a year ago or received more than two years ago, and client hashes after two days. Reference, dates, activity, city and status stay. Migration 84: also deletes organizer_signup_new notices older than 365 days, read or not.';
 
 -- ---------------------------------------------------------------------------
 -- Privileges (explicit) and version stamp (last; never lowers a newer stamp)
@@ -524,6 +566,8 @@ revoke all on function public.enqueue_notification(uuid, public.notification_kin
   from public, anon, authenticated;
 revoke all on function public.claim_pending_notifications(integer) from public, anon, authenticated;
 grant execute on function public.claim_pending_notifications(integer) to service_role;
+revoke all on function public.purge_organizer_signup_contacts() from public, anon, authenticated;
+grant execute on function public.purge_organizer_signup_contacts() to service_role;
 
 insert into public.meta (key, value) values ('schema_version', '2.80')
   on conflict (key) do update set value = excluded.value, updated_at = now()

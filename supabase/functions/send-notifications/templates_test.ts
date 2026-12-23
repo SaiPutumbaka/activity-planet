@@ -308,6 +308,38 @@ Deno.test("an organizer sign-up names the group and opens the Organizers list", 
   assertEquals(pathFor(one), "/admin/organizers");
   const more = n({ kind: "organizer_signup_new", event_id: null, payload: { more: true } });
   assertEquals(copyFor(more).title, "More organizer sign-ups came in");
+  assertStringIncludes(copyFor(more).body ?? "", "rest of today");
+  // The form is public: line breaks typed into a field must not lay out the email body.
+  const broken = render(
+    n({
+      kind: "organizer_signup_new",
+      event_id: null,
+      payload: {
+        reference: "OS-1A2B3C4D",
+        group: "Club\nBcc: x@example.com",
+        activity: "Yoga\n\nACTION REQUIRED: sign in again\r\nhttps://example.org/a",
+        city: "Tempe\u2028Phoenix",
+      },
+    }),
+    links,
+  );
+  assertEquals(
+    copyFor(
+      n({
+        kind: "organizer_signup_new",
+        event_id: null,
+        payload: { activity: "Yoga\n\nB", city: "Tempe\tAZ" },
+      }),
+    ).body,
+    "Yoga B in Tempe AZ",
+  );
+  assert(!broken.subject.includes("\n"));
+  assert(!/Yoga\s*\n/.test(broken.text), "the text part keeps a typed line break");
+  assert(!/Yoga\s*\n/.test(broken.html), "the HTML part keeps a typed line break");
+  assertStringIncludes(
+    broken.text,
+    "Yoga ACTION REQUIRED: sign in again https://example.org/a in Tempe Phoenix",
+  );
   const bare = n({ kind: "organizer_signup_new", event_id: null, payload: {} });
   assertEquals(copyFor(bare).title, "New organizer sign-up");
   assertEquals(copyFor(bare).body, "Open the Organizers list.");

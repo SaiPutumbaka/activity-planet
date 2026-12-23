@@ -61,7 +61,7 @@ export interface NotificationPayload {
   group?: string;
   activity?: string;
   city?: string;
-  /** organizer_signup_new: past 10 a day, the rest of the hour shares one notice. */
+  /** organizer_signup_new: past 10 a day, the rest of the day shares one notice. */
   more?: boolean;
   title?: string;
   starts_at?: string;
@@ -510,7 +510,7 @@ export function notificationCopy(item: CopyInput, now: Date = new Date()): Notif
       if (p.more)
         return {
           title: "More organizer sign-ups came in",
-          body: "Over 10 today, so the rest of this hour is grouped.",
+          body: "Over 10 today, so the rest of today is one notice.",
         };
       const what = [p.activity, p.city].filter(Boolean).join(" in ");
       return {

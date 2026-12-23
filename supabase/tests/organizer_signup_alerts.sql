@@ -8,12 +8,14 @@
 --
 --   1 Static: version, the enum value, the trigger, privileges.
 --   2 Alert: a sign-up queues one organizer_signup_new notice for the
---     moderator (email and push pending, no contact details in the payload)
---     and none for the member; sending the same sign-up again queues nothing.
---   3 Roll-up: past 10 sign-ups in a UTC day, the rest of the hour shares one
---     notice marked more.
+--     moderator (email and push pending, no contact details in the payload,
+--     every value on one line even when the form sent line breaks) and none
+--     for the member; sending the same sign-up again queues nothing.
+--   3 Roll-up: past 10 sign-ups in a UTC day, the rest of the day shares one
+--     notice marked more, which names no sign-up.
 --   4 Claim: claim_pending_notifications hands the notice out for email as a
---     staff alert (outside the plan cap, inside the account budget).
+--     staff alert (outside the plan cap, inside the account budget; the
+--     account caps are pinned here so staging's own month does not decide).
 -- ============================================================================
 begin;
 
@@ -89,8 +91,8 @@ begin
    where created_at >= date_trunc('day', now() at time zone 'UTC') at time zone 'UTC';
 
   v := public.submit_organizer_signup('Sam Tester', 'aptest-' || v_tag || '-0@example.com',
-                                      'Alert Run Club ' || v_tag, 'Social 5K', 'Tempe', 'Tuesdays 7 PM',
-                                      'https://example.com/club', 'Hi', null);
+                                      'Alert Run Club ' || v_tag, E'Social 5K\n\nSign in again:\texample.org', E'Tempe\r\n',
+                                      'Tuesdays 7 PM', 'https://example.com/club', 'Hi', null);
   select id into v_id from public.organizer_signups where reference = v ->> 'reference';
   if v_id is null then raise exception 'FAIL 2 the sign-up was not saved'; end if;
 
@@ -101,10 +103,17 @@ begin
   if n.email_status <> 'pending' or n.push_status <> 'pending' then
     raise exception 'FAIL 2 notice channels are % and %', n.email_status, n.push_status;
   end if;
-  if n.payload ->> 'reference' <> v ->> 'reference' or n.payload ->> 'group' <> 'Alert Run Club ' || v_tag
-     or n.payload ->> 'activity' <> 'Social 5K' or n.payload ->> 'city' <> 'Tempe'
-     or (n.payload ->> 'more')::boolean then
+  -- "is distinct from": a missing key must fail too (a plain <> would be null and pass).
+  -- The activity was sent with line breaks and comes back as one line.
+  if n.payload ->> 'reference' is distinct from v ->> 'reference'
+     or n.payload ->> 'group' is distinct from 'Alert Run Club ' || v_tag
+     or n.payload ->> 'activity' is distinct from 'Social 5K Sign in again: example.org'
+     or n.payload ->> 'city' is distinct from 'Tempe'
+     or (n.payload ->> 'more')::boolean is distinct from false then
     raise exception 'FAIL 2 notice payload is wrong';
+  end if;
+  if n.payload::text ~ '\\[nrt]' then
+    raise exception 'FAIL 2 the notice keeps a line break from the form';
   end if;
   if n.payload::text ilike '%@example.com%' or n.payload::text ilike '%Sam Tester%' then
     raise exception 'FAIL 2 the notice carries contact details';
@@ -115,7 +124,8 @@ begin
 
   -- The same person and group again: the earlier row is updated, no new notice.
   v := public.submit_organizer_signup('Sam Tester', 'aptest-' || v_tag || '-0@example.com',
-                                      'Alert Run Club ' || v_tag, 'Social 5K', 'Tempe', null, null, null, null);
+                                      'Alert Run Club ' || v_tag, E'Social 5K\n\nSign in again:\texample.org', 'Tempe',
+                                      null, null, null, null);
   if not (v ->> 'repeat')::boolean then raise exception 'FAIL 2 the repeat was not recognised: %', v; end if;
   select count(*) into v_cnt from public.notifications where user_id = um and kind = 'organizer_signup_new';
   if v_cnt <> 1 then raise exception 'FAIL 2 the repeat queued % notices', v_cnt; end if;
@@ -144,10 +154,12 @@ begin
                                            'Group ' || i || ' ' || v_tag, 'Board games', 'Rostock',
                                            null, null, null, null);
   end loop;
-  -- 13 sign-ups today: 10 notices of their own, then one shared by the other 3.
+  -- 13 sign-ups today: 10 notices of their own, then one for the rest of the day, which names
+  -- no sign-up.
   select count(*) filter (where dedupe_key ~ ('^organizer_signup_new:[0-9a-f-]{36}:' || um::text || '$')),
-         count(*) filter (where dedupe_key ~ ('^organizer_signup_new:[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:' || um::text || '$')
-                            and (payload ->> 'more')::boolean)
+         count(*) filter (where dedupe_key = 'organizer_signup_new:more:' || to_char(now() at time zone 'UTC', 'YYYY-MM-DD')
+                                             || ':' || um::text
+                            and payload = '{"more": true}'::jsonb)
     into v_each, v_roll
     from public.notifications where user_id = um and kind = 'organizer_signup_new';
   if v_each <> 10 or v_roll <> 1 then
@@ -169,6 +181,9 @@ begin
   update public.notifications set claimed_at = now()
    where id <> v_first and (email_status = 'pending' or push_status = 'pending');
   delete from public.email_send_days where day = (now() at time zone 'UTC')::date;
+  -- The account budget also counts the month so far, so both caps are pinned (rolled back).
+  insert into public.meta (key, value) values ('email_daily_cap_total', '9999999'), ('email_monthly_cap_total', '9999999')
+    on conflict (key) do update set value = excluded.value;
   -- The plan cap is used up, so only a staff alert can still go out.
   insert into public.notification_email_days (day, reserved) values ((now() at time zone 'UTC')::date, 100000)
     on conflict (day) do update set reserved = 100000;

@@ -313,11 +313,16 @@ export function copyFor(
       if (p.more === true)
         return {
           title: "More organizer sign-ups came in",
-          body: "Over 10 today, so the rest of this hour is grouped. Open the Organizers list.",
+          body: "Over 10 today, so the rest of today is one notice. Open the Organizers list.",
         };
-      const group = str(p.group);
-      const what = [str(p.activity), str(p.city)].filter(Boolean).join(" in ");
-      const ref = str(p.reference);
+      // The form is public and the email body keeps line breaks, so each value is one line.
+      const line = (v: unknown) => {
+        const t = str(v);
+        return t ? oneLine(t, 120) : "";
+      };
+      const group = line(p.group);
+      const what = [line(p.activity), line(p.city)].filter(Boolean).join(" in ");
+      const ref = line(p.reference);
       return {
         title: group ? `New organizer sign-up: ${group}` : "New organizer sign-up",
         body:
