@@ -1,0 +1,867 @@
+-- ============================================================================
+-- Staging check for migration 20270120000100_restore_support.sql (migration 87),
+-- what a restore needs and a dump does not hold. One transaction, rolled back
+-- at the end. It does to this database what a restore into a new project does:
+-- it gives the client roles everything a new project grants by default on
+-- public, drops the triggers and policies the migrations made in the auth,
+-- storage and realtime schemas, deletes the generated vault secrets and empties
+-- the migration history, then runs private.restore_repair() and compares the
+-- catalogs with what they held before. Nothing leaves the transaction: the
+-- grants, the drops, the new secrets and the address change of section 7 are
+-- all undone by the rollback (pg_net only sends what is committed), and no
+-- other session ever sees them. Secret values are compared as hashes inside DO
+-- blocks and never printed. Asserts in DO blocks that raise on failure. Prints
+-- pass/fail lines only.
+--
+--   1 Static: version; no client role (and not the service role) may run the
+--     new functions, set_project_url or read private.restore_extras; the
+--     nightly schedule.
+--   2 A healthy database: the row equals what the catalogs hold and lists the
+--     sign-up triggers and the storage and realtime policies, every name with
+--     its schema, and the privileges of every table, column and function; the
+--     check passes; the repair changes nothing.
+--   3 The round trip: with a new project's default grants back, the objects,
+--     the secrets and the history gone, the database counts as an unrepaired
+--     copy, the row is not rewritten and the check names what is wrong; the
+--     repair brings back exactly what was there (privileges, policies and
+--     triggers compared field by field), nine new secrets and the history; a
+--     second run does nothing.
+--   4 What exists is left alone: a policy with the saved name and another
+--     definition is not replaced; with one secret gone, that one is made and
+--     the other eight keep their values.
+--   5 An object that cannot be made, and privileges that cannot be set, are
+--     named, kept as pending and tried again on the next run; while one is
+--     pending the row is not rewritten; an object whose table is not here is
+--     counted, not failed.
+--   6 Lists that must follow the code: every *_secret a function reads from
+--     the vault is one the repair makes; the image columns set_project_url
+--     moves are exactly the ones with the image guard's trigger.
+--   7 Image links move with the address: links under the old address move to
+--     the new one and back unchanged (a hub cover whatever its path); a blocked
+--     image's link is cleared, not moved; a bad address is refused; the same
+--     address again moves nothing.
+-- ============================================================================
+begin;
+
+create temp table rs_lines (n serial, line text);
+create temp table rs_state (k text primary key, v jsonb);
+create temp table rs_secrets (stage text, name text, h text);
+
+-- The catalogs' own account of the covered objects (never the statements the row holds).
+create function pg_temp.fp() returns jsonb language sql stable set search_path = '' as $$
+  select jsonb_build_object(
+    'policies', (select coalesce(jsonb_agg(jsonb_build_array(n.nspname, c.relname, p.polname, p.polcmd::text, p.polpermissive,
+                          (select coalesce(jsonb_agg(r.rolname order by r.rolname), '["public"]'::jsonb)
+                             from pg_catalog.pg_roles r where r.oid = any (p.polroles)),
+                          pg_catalog.pg_get_expr(p.polqual, p.polrelid),
+                          pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid))
+                        order by n.nspname, c.relname, p.polname), '[]'::jsonb)
+                   from pg_catalog.pg_policy p
+                   join pg_catalog.pg_class c on c.oid = p.polrelid
+                   join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+                  where n.nspname in ('auth', 'storage', 'realtime')),
+    'triggers', (select coalesce(jsonb_agg(jsonb_build_array(n.nspname, c.relname, t.tgname, t.tgenabled::text,
+                          pg_catalog.pg_get_triggerdef(t.oid))
+                        order by n.nspname, c.relname, t.tgname), '[]'::jsonb)
+                   from pg_catalog.pg_trigger t
+                   join pg_catalog.pg_class c on c.oid = t.tgrelid
+                   join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+                   join pg_catalog.pg_proc f on f.oid = t.tgfoid
+                   join pg_catalog.pg_namespace fn on fn.oid = f.pronamespace
+                  where not t.tgisinternal and n.nspname in ('auth', 'storage', 'realtime')
+                    and fn.nspname in ('public', 'private')));
+$$;
+
+-- The catalogs' own account of the privileges, one row for each object: every grantee (the
+-- owner too), privilege and grant option, read with aclexplode. Not what the row holds.
+create function pg_temp.acl_objects() returns table (k text, ident text, acl jsonb) language sql stable set search_path = '' as $$
+  with me as (select c.relowner as oid from pg_catalog.pg_class c where c.oid = 'public.meta'::regclass),
+  o as (
+    select 'n' as k, n.nspname::text as ident, coalesce(n.nspacl, pg_catalog.acldefault('n', n.nspowner)) as acl
+      from pg_catalog.pg_namespace n where n.nspname in ('public', 'private')
+    union all
+    select case when c.relkind = 'S' then 'S' else 'r' end, format('%I.%I', n.nspname, c.relname),
+           coalesce(c.relacl, pg_catalog.acldefault(case when c.relkind = 'S' then 's' else 'r' end::"char", c.relowner))
+      from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+     where n.nspname in ('public', 'private') and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')
+       and not exists (select 1 from pg_catalog.pg_depend d
+                        where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e')
+    union all
+    select 'c', format('%I.%I.%I', n.nspname, c.relname, a.attname), a.attacl
+      from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+     where n.nspname in ('public', 'private') and a.attacl is not null and a.attnum > 0 and not a.attisdropped
+    union all
+    select 'f', p.oid::regprocedure::text, coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))
+      from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+     where n.nspname in ('public', 'private')
+       and not exists (select 1 from pg_catalog.pg_depend d
+                        where d.classid = 'pg_catalog.pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+    union all
+    select 'd', coalesce(n.nspname, '') || ' ' || d.defaclobjtype::text, d.defaclacl
+      from pg_catalog.pg_default_acl d left join pg_catalog.pg_namespace n on n.oid = d.defaclnamespace
+     where d.defaclrole = (select oid from me) and (d.defaclnamespace = 0 or n.nspname in ('public', 'private')))
+  select o.k, o.ident,
+         coalesce((select jsonb_agg(distinct jsonb_build_array(
+                             case when x.grantee = 0 then 'PUBLIC' else pg_catalog.pg_get_userbyid(x.grantee)::text end,
+                             x.privilege_type, x.is_grantable))
+                     from pg_catalog.aclexplode(o.acl) x), '[]'::jsonb)
+    from o;
+$$;
+create temp table rs_acl (stage text, k text, ident text, acl jsonb);
+-- The objects whose privileges differ between two stages (an object in one stage only counts,
+-- unless it has no privileges there: a default that was never set).
+create function pg_temp.acl_changed(p_a text, p_b text) returns integer language sql as $$
+  select count(*)::int
+    from (select * from rs_acl where stage = p_a) a
+    full join (select * from rs_acl where stage = p_b) b on b.k = a.k and b.ident = a.ident
+   where coalesce(a.acl, '[]'::jsonb) <> coalesce(b.acl, '[]'::jsonb);
+$$;
+
+create function pg_temp.has_problem(p_check jsonb, p_like text) returns boolean language sql as $$
+  select exists (select 1 from jsonb_array_elements_text(p_check -> 'problems') x where x like p_like);
+$$;
+
+-- A number or a true/false of a result. A key that is missing fails here: read as null it
+-- would pass every comparison below without a word.
+create function pg_temp.n(p jsonb, p_key text) returns integer language plpgsql as $$
+begin
+  if p is null or jsonb_typeof(p -> p_key) is distinct from 'number' then
+    raise exception 'FAIL the result has no number %: %', p_key, p;
+  end if;
+  return (p ->> p_key)::integer;
+end $$;
+create function pg_temp.b(p jsonb, p_key text) returns boolean language plpgsql as $$
+begin
+  if p is null or jsonb_typeof(p -> p_key) is distinct from 'boolean' then
+    raise exception 'FAIL the result has no true or false %: %', p_key, p;
+  end if;
+  return (p ->> p_key)::boolean;
+end $$;
+
+-- Fixtures for section 7, made while the sign-up trigger is still here.
+do $$
+declare
+  u1 uuid := gen_random_uuid();
+  u2 uuid := gen_random_uuid();
+  v_tag text := substr(replace(gen_random_uuid()::text, '-', ''), 1, 10);
+begin
+  insert into auth.users (id, instance_id, aud, role, email, created_at, updated_at)
+  select u, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
+         'rs-' || substr(u::text, 1, 8) || '-' || v_tag || '@example.com', now(), now()
+    from unnest(array[u1, u2]) as u;
+  update public.profile_private set birth_date = date '1990-05-05' where user_id in (u1, u2);
+  update public.profiles set onboarding_completed_at = now(), guidelines_accepted_at = now(), first_name = 'Tester'
+   where id in (u1, u2);
+  if (select count(*) from public.profiles where id in (u1, u2)) <> 2 then
+    raise exception 'setup: the sign-up trigger made no profiles';
+  end if;
+  perform set_config('t.u1', u1::text, true);
+  perform set_config('t.u2', u2::text, true);
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 1. Static
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  v_fn   text;
+  v_role text;
+begin
+  if (select string_to_array(value, '.')::int[] from public.meta where key = 'schema_version') < array[2, 83] then
+    raise exception 'FAIL 1 schema_version is older than 2.83';
+  end if;
+  foreach v_fn in array array[
+    'private.restore_extras_scan()', 'private.restore_counts()', 'private.restore_generated_secrets()',
+    'private.restore_acl(aclitem[], oid)', 'private.restore_acl_now(text, text, text)', 'private.restore_acl_scan()',
+    'private.restore_acl_statements(text, text, text, jsonb, jsonb)',
+    'private.restore_is_unrepaired()', 'private.restore_extras_refresh()', 'private.restore_repair()',
+    'private.restore_check()', 'private.moved_image_url(text, text, text, boolean)', 'public.set_project_url(text)',
+    'public.clear_foreign_image_urls()'] loop
+    foreach v_role in array array['anon', 'authenticated', 'service_role'] loop
+      if has_function_privilege(v_role, v_fn, 'execute') then
+        raise exception 'FAIL 1 % may run %', v_role, v_fn;
+      end if;
+    end loop;
+    if exists (select 1 from pg_proc p, aclexplode(p.proacl) a
+                where p.oid = v_fn::regprocedure and a.grantee = 0 and a.privilege_type = 'EXECUTE') then
+      raise exception 'FAIL 1 everyone may run %', v_fn;
+    end if;
+    if not exists (select 1 from pg_proc p where p.oid = v_fn::regprocedure
+                      and 'search_path=""' = any (coalesce(p.proconfig, '{}'))) then
+      raise exception 'FAIL 1 % has no empty search_path', v_fn;
+    end if;
+  end loop;
+  -- The private ones run with the caller's rights: only the migration owner has any there.
+  if exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+              where n.nspname = 'private' and p.proname like 'restore\_%' and p.prosecdef) then
+    raise exception 'FAIL 1 a restore function runs with its owner''s rights';
+  end if;
+  if not (select c.relrowsecurity from pg_class c where c.oid = 'private.restore_extras'::regclass)
+     or has_table_privilege('anon', 'private.restore_extras', 'select')
+     or has_table_privilege('authenticated', 'private.restore_extras', 'select')
+     or has_table_privilege('authenticated', 'private.restore_extras', 'update')
+     or has_table_privilege('service_role', 'private.restore_extras', 'select')
+     or has_table_privilege('service_role', 'private.restore_extras', 'update') then
+    raise exception 'FAIL 1 private.restore_extras is open to a client role';
+  end if;
+  if to_regclass('cron.job') is not null
+     and (select count(*) from cron.job j
+           where j.jobname = 'restore-extras-refresh' and j.schedule = '33 3 * * *' and j.active
+             and j.command = 'select private.restore_extras_refresh()') <> 1 then
+    raise exception 'FAIL 1 the nightly refresh is not scheduled as the migration sets it';
+  end if;
+  insert into rs_lines (line) values ('1 static: ok');
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 2. A healthy database
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  v_r    jsonb;
+  v_row  private.restore_extras%rowtype;
+  v_fp   jsonb := pg_temp.fp();
+  v_sql  text;
+  v_n    integer;
+begin
+  v_r := private.restore_extras_refresh();
+  if pg_temp.b(v_r, 'kept') is not false then
+    raise exception 'FAIL 2 the row was not rewritten on a healthy database: %', v_r;
+  end if;
+  select * into v_row from private.restore_extras where id = 1;
+  if v_row.objects is distinct from private.restore_extras_scan() or jsonb_array_length(v_row.objects) <> pg_temp.n(v_r, 'objects') then
+    raise exception 'FAIL 2 the row does not hold what the catalogs hold';
+  end if;
+  if v_row.expect is distinct from private.restore_counts() or jsonb_array_length(v_row.pending) is distinct from 0 then
+    raise exception 'FAIL 2 the saved counts differ from the counts now, or something is pending';
+  end if;
+  -- The privileges: the row holds what a scan gives now, one entry for every object the
+  -- catalogs' own account has (and the twelve default privileges, set or not).
+  insert into rs_acl select 'before', a.k, a.ident, a.acl from pg_temp.acl_objects() a;
+  if v_row.acls is distinct from private.restore_acl_scan() or jsonb_array_length(v_row.acls) <> pg_temp.n(v_r, 'privileges') then
+    raise exception 'FAIL 2 the row does not hold the privileges the catalogs hold';
+  end if;
+  if (select count(*) from jsonb_array_elements(v_row.acls) a where a ->> 'k' <> 'd')
+       <> (select count(*) from rs_acl where stage = 'before' and k <> 'd')
+     or (select count(*) from jsonb_array_elements(v_row.acls) a where a ->> 'k' = 'd') <> 12
+     or exists (select 1 from rs_acl b where b.stage = 'before' and b.k <> 'd'
+                 and not exists (select 1 from jsonb_array_elements(v_row.acls) a
+                                  where a ->> 'k' = b.k
+                                    and (a ->> 'o') || coalesce('.' || quote_ident(a ->> 'c'), '') = b.ident)) then
+    raise exception 'FAIL 2 the row and the catalogs count different objects with privileges';
+  end if;
+  -- What every database built by the migrations has: nobody but the owner may run the
+  -- functions of this migration, no client role holds anything on its table, and what the
+  -- migration owner creates in public is not given to anon or authenticated (migration 2).
+  if (select a -> 'a' from jsonb_array_elements(v_row.acls) a where a ->> 'k' = 'f' and a ->> 'o' = 'public.set_project_url(text)')
+       is distinct from '{}'::jsonb
+     or (select a -> 'a' from jsonb_array_elements(v_row.acls) a where a ->> 'k' = 'f' and a ->> 'o' = 'private.restore_repair()')
+       is distinct from '{}'::jsonb
+     or (select a -> 'a' from jsonb_array_elements(v_row.acls) a where a ->> 'k' = 'r' and a ->> 'o' = 'private.restore_extras')
+       is distinct from '{}'::jsonb
+     or exists (select 1 from jsonb_array_elements(v_row.acls) a
+                 where a ->> 'k' = 'd' and a ->> 'o' = 'public' and ((a -> 'a') ? 'anon' or (a -> 'a') ? 'authenticated' or (a -> 'a') ? 'PUBLIC'))
+     or not exists (select 1 from jsonb_array_elements(v_row.acls) a
+                     where a ->> 'k' = 'n' and a ->> 'o' = 'public' and (a -> 'a' ->> 'authenticated') = 'USAGE') then
+    raise exception 'FAIL 2 the privileges in the row are not what the migrations set';
+  end if;
+  -- As many entries as the catalogs' own account has, of each kind.
+  if (select count(*) from jsonb_array_elements(v_row.objects) o where o ->> 'kind' = 'policy')
+       <> jsonb_array_length(v_fp -> 'policies')
+     or (select count(*) from jsonb_array_elements(v_row.objects) o where o ->> 'kind' = 'trigger')
+       <> jsonb_array_length(v_fp -> 'triggers') then
+    raise exception 'FAIL 2 the row and the catalogs count different objects';
+  end if;
+  -- What every database built by the migrations has there.
+  select o ->> 'sql' into v_sql from jsonb_array_elements(v_row.objects) o
+   where o ->> 'kind' = 'trigger' and o ->> 'schema' = 'auth' and o ->> 'table' = 'users'
+     and o ->> 'name' = 'on_auth_user_created';
+  if v_sql is null or v_sql !~ '^CREATE TRIGGER on_auth_user_created AFTER INSERT ON auth\.users FOR EACH ROW EXECUTE FUNCTION public\.handle_new_user\(\)$' then
+    raise exception 'FAIL 2 the sign-up trigger is not in the row as expected';
+  end if;
+  if not exists (select 1 from jsonb_array_elements(v_row.objects) o
+                  where o ->> 'kind' = 'trigger' and o ->> 'name' = 'on_auth_user_email_changed'
+                    and o ->> 'sql' like '% ON auth.users %EXECUTE FUNCTION public.handle_user_email_change()') then
+    raise exception 'FAIL 2 the email change trigger is not in the row';
+  end if;
+  select o ->> 'sql' into v_sql from jsonb_array_elements(v_row.objects) o
+   where o ->> 'kind' = 'policy' and o ->> 'schema' = 'storage' and o ->> 'table' = 'objects'
+     and o ->> 'name' = 'avatars_insert_own_folder';
+  if v_sql is null
+     or v_sql not like 'create policy avatars_insert_own_folder on storage.objects as permissive for insert to authenticated with check (%' then
+    raise exception 'FAIL 2 the avatars insert policy is not in the row as expected';
+  end if;
+  select count(*) into v_n from jsonb_array_elements(v_row.objects) o
+   where o ->> 'kind' = 'policy' and o ->> 'schema' = 'storage' and o ->> 'table' = 'objects';
+  if v_n < 10 then
+    raise exception 'FAIL 2 only % storage policies are in the row', v_n;
+  end if;
+  if not exists (select 1 from jsonb_array_elements(v_row.objects) o
+                  where o ->> 'kind' = 'policy' and o ->> 'schema' = 'realtime' and o ->> 'table' = 'messages'
+                    and o ->> 'name' = 'chat_topics_read')
+     or not exists (select 1 from jsonb_array_elements(v_row.objects) o
+                     where o ->> 'kind' = 'policy' and o ->> 'name' = 'chat_images_insert') then
+    raise exception 'FAIL 2 the chat policies are not in the row';
+  end if;
+  -- Every function a statement calls is named with its schema: no bare uid() or is_moderator().
+  if exists (select 1 from jsonb_array_elements(v_row.objects) o
+              where o ->> 'sql' ~ '(^|[^.a-z_])(uid|role|jwt|foldername|is_moderator|handle_new_user)\(') then
+    raise exception 'FAIL 2 a statement in the row calls a function without its schema';
+  end if;
+  -- The history as the CLI keeps it.
+  if to_regclass('supabase_migrations.schema_migrations') is not null then
+    execute 'select count(*) from supabase_migrations.schema_migrations' into v_n;
+    if v_n = 0 or jsonb_array_length(v_row.migrations) <> v_n or pg_temp.n(v_r, 'migrations') <> v_n then
+      raise exception 'FAIL 2 the row lists % migrations, the history has %', jsonb_array_length(v_row.migrations), v_n;
+    end if;
+  end if;
+  if private.restore_is_unrepaired() then
+    raise exception 'FAIL 2 a healthy database counts as an unrepaired copy';
+  end if;
+  v_r := private.restore_check();
+  if pg_temp.b(v_r, 'ok') is not true or jsonb_array_length(v_r -> 'problems') <> 0
+     or pg_temp.b(v_r, 'unrepaired') or pg_temp.n(v_r, 'pending') <> 0 then
+    raise exception 'FAIL 2 the check finds problems on a healthy database: %', v_r -> 'problems';
+  end if;
+  if not exists (select 1 from jsonb_array_elements_text(v_r -> 'notes') x where x like 'this database calls itself %') then
+    raise exception 'FAIL 2 the check does not say which address the database has';
+  end if;
+
+  insert into rs_secrets select 'before', d.name, md5(d.decrypted_secret) from vault.decrypted_secrets d
+   where d.name in (select g.name from private.restore_generated_secrets() g);
+  if (select count(*) from rs_secrets where stage = 'before') <> 9 then
+    raise exception 'FAIL 2 this database has % of the nine generated secrets', (select count(*) from rs_secrets);
+  end if;
+  v_r := private.restore_repair();
+  if pg_temp.b(v_r, 'restored_copy') or pg_temp.n(v_r, 'policies_made') <> 0 or pg_temp.n(v_r, 'triggers_made') <> 0
+     or pg_temp.n(v_r, 'privileges_set') <> 0 or pg_temp.n(v_r, 'privileges_not_here') <> 0
+     or pg_temp.n(v_r, 'tables_missing') <> 0 or jsonb_array_length(v_r -> 'not_made') <> 0
+     or pg_temp.n(v_r, 'secrets_made') <> 0 or jsonb_array_length(v_r -> 'secrets_failed') <> 0
+     or pg_temp.n(v_r, 'migrations_recorded') <> 0 or v_r ->> 'history_error' is not null then
+    raise exception 'FAIL 2 the repair changed a healthy database: %', v_r - 'saved_at';
+  end if;
+  insert into rs_acl select 'healthy', a.k, a.ident, a.acl from pg_temp.acl_objects() a;
+  if pg_temp.acl_changed('before', 'healthy') <> 0 then
+    raise exception 'FAIL 2 the repair changed privileges on a healthy database';
+  end if;
+  if pg_temp.fp() <> v_fp
+     or exists (select 1 from rs_secrets b
+                 where not exists (select 1 from vault.decrypted_secrets d
+                                    where d.name = b.name and md5(d.decrypted_secret) = b.h)) then
+    raise exception 'FAIL 2 the repair touched an object or a secret of a healthy database';
+  end if;
+  -- A count lower than the row saved is a problem, a higher one only a note; a lost extension is a problem.
+  update private.restore_extras
+     set expect = expect || jsonb_build_object('tables', (expect ->> 'tables')::int + 1,
+                                               'functions', (expect ->> 'functions')::int - 1,
+                                               'extensions', (expect -> 'extensions') || '["rs_no_such_extension"]'::jsonb)
+   where id = 1;
+  v_r := private.restore_check();
+  if pg_temp.b(v_r, 'ok') is not false or jsonb_array_length(v_r -> 'problems') <> 2
+     or not pg_temp.has_problem(v_r, format('tables: %s here, %s saved', (v_row.expect ->> 'tables')::int, (v_row.expect ->> 'tables')::int + 1))
+     or not pg_temp.has_problem(v_r, 'missing extension rs_no_such_extension')
+     or not exists (select 1 from jsonb_array_elements_text(v_r -> 'notes') x
+                     where x = format('functions: %s here, %s saved', (v_row.expect ->> 'functions')::int, (v_row.expect ->> 'functions')::int - 1)) then
+    raise exception 'FAIL 2 the check does not tell a lower count from a higher one: %', v_r -> 'problems';
+  end if;
+  update private.restore_extras set expect = v_row.expect where id = 1;
+  insert into rs_state values ('fp', v_fp), ('counts', private.restore_counts()), ('objects', v_row.objects),
+                              ('migrations', v_row.migrations), ('acls', v_row.acls);
+  insert into rs_lines (line) values ('2 a healthy database: ok');
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 3. The round trip
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  v_objects jsonb := (select v from rs_state where k = 'objects');
+  v_migs    jsonb := (select v from rs_state where k = 'migrations');
+  v_fp      jsonb := (select v from rs_state where k = 'fp');
+  v_o       jsonb;
+  v_r       jsonb;
+  n_pol     integer;
+  n_trg     integer;
+  n_hist    integer := 0;
+  n_cron    integer;
+  n_acl     integer;
+  v_made    timestamptz;
+  v_kind    text;
+  v_c       jsonb;
+begin
+  select count(*) filter (where o ->> 'kind' = 'policy'), count(*) filter (where o ->> 'kind' = 'trigger')
+    into n_pol, n_trg from jsonb_array_elements(v_objects) o;
+  select made_at into v_made from private.restore_extras where id = 1;
+
+  -- What a restore into a new project does to the privileges: everything in public is created
+  -- again under the new project's defaults, which give the three client roles all of it, and
+  -- the dump holds no REVOKE for them.
+  foreach v_kind in array array['tables', 'functions', 'sequences'] loop
+    execute format('grant all on all %s in schema public to anon, authenticated, service_role', v_kind);
+    execute format('alter default privileges for role %I in schema public grant all on %s to anon, authenticated, service_role',
+                   (select pg_get_userbyid(c.relowner) from pg_class c where c.oid = 'public.meta'::regclass), v_kind);
+  end loop;
+  -- (And the other way, which no restore does but a repair must also undo: a saved grant gone.)
+  select a into v_c from jsonb_array_elements((select v from rs_state where k = 'acls')) a
+   where a ->> 'k' = 'c' and (a -> 'a') ? 'authenticated' order by a ->> 'o', a ->> 'c' limit 1;
+  if v_c is null then raise exception 'setup: no column with a grant of its own'; end if;
+  execute format('revoke all (%I) on table %s from authenticated', v_c ->> 'c', to_regclass(v_c ->> 'o'));
+  execute 'revoke usage on schema private from authenticated';
+  -- (And a privilege that is saved, now held with the right to pass it on.)
+  execute 'grant usage on schema private to service_role with grant option';
+  insert into rs_acl select 'open', a.k, a.ident, a.acl from pg_temp.acl_objects() a;
+  n_acl := pg_temp.acl_changed('before', 'open');
+  if n_acl < 10 or not has_function_privilege('anon', 'public.set_project_url(text)', 'execute')
+     or not has_table_privilege('anon', 'public.profiles', 'delete') then
+    raise exception 'setup: the default grants did not come back (% objects changed)', n_acl;
+  end if;
+
+  -- What a restore into a new project leaves out.
+  for v_o in select x.value from jsonb_array_elements(v_objects) x loop
+    execute format('drop %s %I on %I.%I', v_o ->> 'kind', v_o ->> 'name', v_o ->> 'schema', v_o ->> 'table');
+  end loop;
+  delete from vault.secrets s where s.name in (select g.name from private.restore_generated_secrets() g);
+  if to_regclass('supabase_migrations.schema_migrations') is not null then
+    execute 'delete from supabase_migrations.schema_migrations';
+    n_hist := jsonb_array_length(v_migs);
+  end if;
+  if jsonb_array_length(pg_temp.fp() -> 'policies') <> 0 or jsonb_array_length(pg_temp.fp() -> 'triggers') <> 0 then
+    raise exception 'FAIL 3 setup: the objects are still here';
+  end if;
+
+  if not private.restore_is_unrepaired() then
+    raise exception 'FAIL 3 a copy without the generated secrets does not count as unrepaired';
+  end if;
+  v_r := private.restore_extras_refresh();
+  if pg_temp.b(v_r, 'kept') is not true or v_r ->> 'why' is distinct from 'not_repaired'
+     or (select objects from private.restore_extras where id = 1) is distinct from v_objects
+     or (select acls from private.restore_extras where id = 1) is distinct from (select v from rs_state where k = 'acls')
+     or (select made_at from private.restore_extras where id = 1) is distinct from v_made then
+    raise exception 'FAIL 3 the row was rewritten on an unrepaired copy: %', v_r;
+  end if;
+  v_r := private.restore_check();
+  if pg_temp.b(v_r, 'ok') is not false or pg_temp.b(v_r, 'unrepaired') is not true
+     or not pg_temp.has_problem(v_r, format('privileges differ from the saved ones on %s objects (%%', n_acl))
+     or not pg_temp.has_problem(v_r, 'missing trigger on_auth_user_created on auth.users')
+     or not pg_temp.has_problem(v_r, 'missing policy avatars_insert_own_folder on storage.objects')
+     or not pg_temp.has_problem(v_r, 'missing policy chat_topics_read on realtime.messages')
+     or not pg_temp.has_problem(v_r, 'missing or unreadable vault secret collector_secret')
+     or (select count(*) from jsonb_array_elements_text(v_r -> 'problems') x where x like 'missing or unreadable vault secret %') <> 9
+     or (select count(*) from jsonb_array_elements_text(v_r -> 'problems') x where x like 'missing policy %') <> n_pol
+     or (select count(*) from jsonb_array_elements_text(v_r -> 'problems') x where x like 'missing trigger %') <> n_trg then
+    raise exception 'FAIL 3 the check does not name what is missing';
+  end if;
+  if n_hist > 0 and not pg_temp.has_problem(v_r, n_hist || ' saved migration versions are not recorded here') then
+    raise exception 'FAIL 3 the check does not count the unrecorded migrations';
+  end if;
+
+  v_r := private.restore_repair();
+  if to_regclass('cron.job') is not null then
+    select count(*) into n_cron from cron.job;
+  end if;
+  if pg_temp.b(v_r, 'restored_copy') is not true
+     or pg_temp.n(v_r, 'privileges_set') < n_acl or pg_temp.n(v_r, 'privileges_not_here') <> 0
+     or pg_temp.n(v_r, 'policies_made') <> n_pol or pg_temp.n(v_r, 'triggers_made') <> n_trg
+     or pg_temp.n(v_r, 'tables_missing') <> 0 or jsonb_array_length(v_r -> 'not_made') <> 0
+     or pg_temp.n(v_r, 'secrets_made') <> 9 or jsonb_array_length(v_r -> 'secrets_failed') <> 0
+     or pg_temp.n(v_r, 'migrations_recorded') <> n_hist or v_r ->> 'history_error' is not null then
+    raise exception 'FAIL 3 the repair reports other numbers than what was taken away (% privileges, % policies, % triggers, % migrations): %',
+      n_acl, n_pol, n_trg, n_hist, v_r - 'saved_at';
+  end if;
+  -- Every privilege is again exactly what it was: each grantee, privilege and grant option of
+  -- every table, column, sequence and function, the two schemas and the defaults. (The repair
+  -- sets more objects than the n_acl that were changed: taking the table-level grants away
+  -- again takes the columns' own grants with them, and those are then given back.)
+  insert into rs_acl select 'repaired', a.k, a.ident, a.acl from pg_temp.acl_objects() a;
+  if pg_temp.acl_changed('before', 'repaired') <> 0 then
+    raise exception 'FAIL 3 % objects do not have the privileges they had (first: %)', pg_temp.acl_changed('before', 'repaired'),
+      (select a.k || ' ' || a.ident from rs_acl a join rs_acl b on b.stage = 'repaired' and b.k = a.k and b.ident = a.ident
+        where a.stage = 'before' and a.acl <> b.acl
+       union all
+       select a.k || ' ' || a.ident || ' (gone)' from rs_acl a
+        where a.stage = 'before' and a.acl <> '[]'::jsonb
+          and not exists (select 1 from rs_acl b where b.stage = 'repaired' and b.k = a.k and b.ident = a.ident)
+       order by 1 limit 1);
+  end if;
+  if has_function_privilege('anon', 'public.set_project_url(text)', 'execute')
+     or has_function_privilege('authenticated', 'public.set_project_url(text)', 'execute')
+     or has_function_privilege('service_role', 'public.set_project_url(text)', 'execute')
+     or has_table_privilege('anon', 'public.profiles', 'delete')
+     or not has_schema_privilege('authenticated', 'private', 'usage')
+     or not has_schema_privilege('service_role', 'private', 'usage')
+     or has_schema_privilege('service_role', 'private', 'usage with grant option')
+     or private.restore_acl_scan() is distinct from (select v from rs_state where k = 'acls') then
+    raise exception 'FAIL 3 a privilege a restore gives back is still there, or a saved one is not';
+  end if;
+  -- A saved right to pass a privilege on is given too, and only that changes (the row is made
+  -- to say so for one schema, then put back).
+  update private.restore_extras
+     set acls = (select jsonb_agg(case when a ->> 'k' = 'n' and a ->> 'o' = 'private'
+                                       then jsonb_set(a, '{a,service_role}', '"USAGE*"') else a end order by n)
+                   from jsonb_array_elements(acls) with ordinality x(a, n))
+   where id = 1;
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'privileges_set') <> 1 or jsonb_array_length(v_r -> 'not_made') <> 0
+     or not has_schema_privilege('service_role', 'private', 'usage with grant option') then
+    raise exception 'FAIL 3 a saved grant option was not given: %', v_r - 'saved_at';
+  end if;
+  update private.restore_extras set acls = (select v from rs_state where k = 'acls') where id = 1;
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'privileges_set') <> 1 or jsonb_array_length(v_r -> 'not_made') <> 0
+     or has_schema_privilege('service_role', 'private', 'usage with grant option')
+     or not has_schema_privilege('service_role', 'private', 'usage')
+     or private.restore_acl_scan() is distinct from (select v from rs_state where k = 'acls') then
+    raise exception 'FAIL 3 a grant option that is not saved was not taken back: %', v_r - 'saved_at';
+  end if;
+  -- pg_cron was told to read its jobs again (a data restore loads them without telling it).
+  if n_cron is not null then
+    if pg_temp.n(v_r, 'cron_jobs') <> n_cron or pg_temp.b(v_r, 'cron_reloaded') is not true then
+      raise exception 'FAIL 3 pg_cron was not told to read its % jobs again: %', n_cron, v_r - 'saved_at';
+    end if;
+  end if;
+  -- The catalogs hold again exactly what they held: every policy's command, roles and both
+  -- expressions, every trigger's definition and state.
+  if pg_temp.fp() <> v_fp then
+    raise exception 'FAIL 3 the catalogs differ from before: % policies and % triggers now, % and % before',
+      jsonb_array_length(pg_temp.fp() -> 'policies'), jsonb_array_length(pg_temp.fp() -> 'triggers'),
+      jsonb_array_length(v_fp -> 'policies'), jsonb_array_length(v_fp -> 'triggers');
+  end if;
+  insert into rs_secrets select 'after', d.name, md5(d.decrypted_secret) from vault.decrypted_secrets d
+   where d.name in (select g.name from private.restore_generated_secrets() g)
+     and d.decrypted_secret ~ '^[0-9a-f]{64}$';
+  if (select count(*) from rs_secrets where stage = 'after') <> 9
+     or exists (select 1 from rs_secrets a join rs_secrets b on b.name = a.name and b.stage = 'before'
+                 where a.stage = 'after' and a.h = b.h)
+     or (select count(distinct h) from rs_secrets where stage = 'after') <> 9 then
+    raise exception 'FAIL 3 the nine secrets are not nine new values of 32 random bytes';
+  end if;
+  if n_hist > 0 then
+    execute 'select count(*) from supabase_migrations.schema_migrations h
+              where h.version in (select m ->> ''version'' from jsonb_array_elements($1) m)
+                and h.name is not distinct from (select m ->> ''name'' from jsonb_array_elements($1) m
+                                                  where m ->> ''version'' = h.version)'
+       into n_hist using v_migs;
+    if n_hist <> jsonb_array_length(v_migs) then
+      raise exception 'FAIL 3 the history has % of the % saved versions with their names', n_hist, jsonb_array_length(v_migs);
+    end if;
+    execute 'select count(*) from supabase_migrations.schema_migrations' into n_hist;
+    if n_hist <> jsonb_array_length(v_migs) then
+      raise exception 'FAIL 3 the history has rows the row never listed';
+    end if;
+  end if;
+  if private.restore_is_unrepaired() or private.restore_counts() <> (select v from rs_state where k = 'counts') then
+    raise exception 'FAIL 3 still an unrepaired copy, or the counts changed';
+  end if;
+  v_r := private.restore_check();
+  if pg_temp.b(v_r, 'ok') is not true or pg_temp.b(v_r, 'unrepaired') then
+    raise exception 'FAIL 3 the check finds problems after the repair: %', v_r -> 'problems';
+  end if;
+  -- A new sign-up gets its profile again.
+  declare
+    u3 uuid := gen_random_uuid();
+  begin
+    insert into auth.users (id, instance_id, aud, role, email, created_at, updated_at)
+    values (u3, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
+            'rs-' || substr(u3::text, 1, 8) || '@example.com', now(), now());
+    if not exists (select 1 from public.profiles where id = u3) then
+      raise exception 'FAIL 3 a sign-up after the repair has no profile';
+    end if;
+  end;
+
+  -- Again: nothing to do.
+  v_r := private.restore_repair();
+  if pg_temp.b(v_r, 'restored_copy') or pg_temp.n(v_r, 'policies_made') <> 0 or pg_temp.n(v_r, 'triggers_made') <> 0
+     or pg_temp.n(v_r, 'privileges_set') <> 0
+     or pg_temp.n(v_r, 'secrets_made') <> 0 or pg_temp.n(v_r, 'migrations_recorded') <> 0
+     or jsonb_array_length(v_r -> 'not_made') <> 0 or pg_temp.fp() <> v_fp then
+    raise exception 'FAIL 3 a second repair did something: %', v_r - 'saved_at';
+  end if;
+  v_r := private.restore_extras_refresh();
+  if pg_temp.b(v_r, 'kept') is not false or (select objects from private.restore_extras where id = 1) is distinct from v_objects
+     or (select acls from private.restore_extras where id = 1) is distinct from (select v from rs_state where k = 'acls') then
+    raise exception 'FAIL 3 the row is not rewritten (or differs) after the repair: %', v_r;
+  end if;
+  insert into rs_lines (line) values ('3 the round trip: ok');
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 4. What exists is left alone
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  v_objects jsonb := (select v from rs_state where k = 'objects');
+  v_o       jsonb;
+  v_r       jsonb;
+begin
+  select o into v_o from jsonb_array_elements(v_objects) o
+   where o ->> 'kind' = 'policy' and o ->> 'name' = 'avatars_insert_own_folder';
+  execute format('drop policy %I on %I.%I', v_o ->> 'name', v_o ->> 'schema', v_o ->> 'table');
+  execute format('create policy %I on %I.%I for select to authenticated using (false)',
+                 v_o ->> 'name', v_o ->> 'schema', v_o ->> 'table');
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'policies_made') <> 0
+     or not exists (select 1 from pg_policy p
+                     where p.polrelid = format('%I.%I', v_o ->> 'schema', v_o ->> 'table')::regclass
+                       and p.polname = v_o ->> 'name' and p.polcmd = 'r'
+                       and pg_get_expr(p.polqual, p.polrelid) = 'false') then
+    raise exception 'FAIL 4 the repair replaced a policy that was there';
+  end if;
+  -- Back to the saved one for the sections below.
+  execute format('drop policy %I on %I.%I', v_o ->> 'name', v_o ->> 'schema', v_o ->> 'table');
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'policies_made') <> 1 or pg_temp.fp() <> (select v from rs_state where k = 'fp') then
+    raise exception 'FAIL 4 the one missing policy was not made alone';
+  end if;
+
+  -- One generated secret gone: not a restored copy (the row is still rewritten), the check names
+  -- it, the repair makes that one and leaves the other eight as they are.
+  delete from rs_secrets;
+  insert into rs_secrets select 'eight', d.name, md5(d.decrypted_secret) from vault.decrypted_secrets d
+   where d.name in (select g.name from private.restore_generated_secrets() g) and d.name <> 'scorecard_secret';
+  delete from vault.secrets where name = 'scorecard_secret';
+  if private.restore_is_unrepaired() or pg_temp.b(private.restore_extras_refresh(), 'kept') then
+    raise exception 'FAIL 4 one missing secret makes this an unrepaired copy';
+  end if;
+  v_r := private.restore_check();
+  if pg_temp.b(v_r, 'ok') or jsonb_array_length(v_r -> 'problems') <> 1
+     or not pg_temp.has_problem(v_r, 'missing or unreadable vault secret scorecard_secret') then
+    raise exception 'FAIL 4 the check does not name the one missing secret: %', v_r -> 'problems';
+  end if;
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'secrets_made') <> 1 or pg_temp.b(v_r, 'restored_copy')
+     or (select count(*) from rs_secrets b join vault.decrypted_secrets d on d.name = b.name and md5(d.decrypted_secret) = b.h) <> 8
+     or not exists (select 1 from vault.decrypted_secrets d where d.name = 'scorecard_secret' and d.decrypted_secret ~ '^[0-9a-f]{64}$')
+     or not pg_temp.b(private.restore_check(), 'ok') then
+    raise exception 'FAIL 4 the repair did not make the one missing secret alone: %', v_r - 'saved_at';
+  end if;
+  insert into rs_lines (line) values ('4 what exists is left alone: ok');
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 5. An object that cannot be made
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  v_objects jsonb := (select v from rs_state where k = 'objects');
+  v_broken  jsonb;
+  v_o       jsonb;
+  v_r       jsonb;
+begin
+  select o into v_o from jsonb_array_elements(v_objects) o
+   where o ->> 'kind' = 'policy' and o ->> 'name' = 'chat_images_insert';
+  -- The row as a damaged backup would hold it: one statement that cannot run (a schema that
+  -- is not here), one entry that is neither kind, one for a table this database does not have.
+  select jsonb_agg(case when o = v_o
+                        then o || jsonb_build_object('sql', format(
+                               'create policy %I on %I.%I for select to authenticated using (rs_no_such_schema.nope())',
+                               o ->> 'name', o ->> 'schema', o ->> 'table'))
+                        else o end)
+         || jsonb_build_array(
+              jsonb_build_object('kind', 'view', 'schema', 'storage', 'table', 'objects', 'name', 'rs_view', 'sql', 'select 1'),
+              jsonb_build_object('kind', 'policy', 'schema', 'storage', 'table', 'rs_no_such_table', 'name', 'rs_p',
+                                 'sql', 'create policy rs_p on storage.rs_no_such_table for select to public using (true)'))
+    into v_broken from jsonb_array_elements(v_objects) o;
+  -- And privileges the same way: a grant to a role that is not here (two for one function: none
+  -- of that function's statements may stay), and an entry for a function that is not here.
+  update private.restore_extras
+     set objects = v_broken,
+         acls = acls || jsonb_build_array(
+           jsonb_build_object('k', 'f', 'o', 'public.set_project_url(text)',
+                              'a', jsonb_build_object('authenticated', 'EXECUTE', 'rs_no_such_role', 'EXECUTE')),
+           jsonb_build_object('k', 'f', 'o', 'public.rs_no_such_function()', 'a', '{}'::jsonb))
+   where id = 1;
+  execute format('drop policy %I on %I.%I', v_o ->> 'name', v_o ->> 'schema', v_o ->> 'table');
+
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'policies_made') <> 0 or pg_temp.n(v_r, 'tables_missing') <> 1
+     or pg_temp.n(v_r, 'privileges_set') <> 0 or pg_temp.n(v_r, 'privileges_not_here') <> 1
+     or jsonb_array_length(v_r -> 'not_made') <> 3
+     or not exists (select 1 from jsonb_array_elements_text(v_r -> 'not_made') x
+                     where x = 'policy chat_images_insert on storage.objects: 3F000')
+     or not exists (select 1 from jsonb_array_elements_text(v_r -> 'not_made') x
+                     where x = 'view rs_view on storage.objects: not a policy or a trigger')
+     or not exists (select 1 from jsonb_array_elements_text(v_r -> 'not_made') x
+                     where x = 'privileges of f public.set_project_url(text): 42704')
+     or (select jsonb_array_length(pending) from private.restore_extras where id = 1) is distinct from 3 then
+    raise exception 'FAIL 5 what cannot be made or set is not reported and kept: %', v_r - 'saved_at';
+  end if;
+  -- The grant that could be given went with the one that could not: all of an object or none.
+  if has_function_privilege('authenticated', 'public.set_project_url(text)', 'execute') then
+    raise exception 'FAIL 5 half of an object''s privileges were set';
+  end if;
+  v_r := private.restore_extras_refresh();
+  if pg_temp.b(v_r, 'kept') is not true or v_r ->> 'why' is distinct from 'pending'
+     or (select objects from private.restore_extras where id = 1) is distinct from v_broken then
+    raise exception 'FAIL 5 the row was rewritten while an object is pending: %', v_r;
+  end if;
+  v_r := private.restore_check();
+  if pg_temp.b(v_r, 'ok') is not false or pg_temp.n(v_r, 'pending') <> 3
+     or not pg_temp.has_problem(v_r, 'privileges differ from the saved ones on 1 objects (f public.set_project_url(text))')
+     or not exists (select 1 from jsonb_array_elements_text(v_r -> 'notes') x
+                     where x = '1 objects the row holds privileges for are not here')
+     or not pg_temp.has_problem(v_r, 'missing policy chat_images_insert on storage.objects')
+     or not exists (select 1 from jsonb_array_elements_text(v_r -> 'notes') x
+                     where x = 'no table storage.rs_no_such_table here, so policy rs_p was not made') then
+    raise exception 'FAIL 5 the check does not show the pending object and the missing table';
+  end if;
+
+  -- The cause put right (here: the row), the next run makes it and nothing is pending.
+  update private.restore_extras set objects = v_objects, acls = (select v from rs_state where k = 'acls') where id = 1;
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'policies_made') <> 1 or jsonb_array_length(v_r -> 'not_made') <> 0
+     or pg_temp.n(v_r, 'tables_missing') <> 0
+     or (select jsonb_array_length(pending) from private.restore_extras where id = 1) is distinct from 0
+     or pg_temp.fp() <> (select v from rs_state where k = 'fp') then
+    raise exception 'FAIL 5 the next run did not make the pending object: %', v_r - 'saved_at';
+  end if;
+  v_r := private.restore_extras_refresh();
+  if pg_temp.b(v_r, 'kept') is not false or (private.restore_check() ->> 'ok')::boolean is not true then
+    raise exception 'FAIL 5 not back to a healthy database';
+  end if;
+  insert into rs_lines (line) values ('5 an object that cannot be made: ok');
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 6. Lists that must follow the code
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  v_name text;
+  v_cols text;
+begin
+  -- A function that reads a generated secret names it as a literal ending in _secret, itself or
+  -- for the helper it reads through. Every such literal in the database's functions is one the
+  -- repair makes, and every one the repair makes is read somewhere and is in the vault.
+  select string_agg(distinct m[1], ', ') into v_name
+    from pg_proc p join pg_namespace n on n.oid = p.pronamespace,
+         regexp_matches(p.prosrc, '''([a-z][a-z0-9_]*_secret)''', 'g') m
+   where n.nspname in ('public', 'private')
+     and m[1] not in (select g.name from private.restore_generated_secrets() g);
+  if v_name is not null then
+    raise exception 'FAIL 6 a function names a secret the repair does not make: % (a new vault secret goes into private.restore_generated_secrets)', v_name;
+  end if;
+  select string_agg(g.name, ', ') into v_name from private.restore_generated_secrets() g
+   where not exists (select 1 from vault.secrets s where s.name = g.name)
+      or not exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                      where n.nspname in ('public', 'private') and p.proname <> 'restore_generated_secrets'
+                        and position('''' || g.name || '''' in p.prosrc) > 0);
+  if v_name is not null or (select count(*) from private.restore_generated_secrets()) <> 9 then
+    raise exception 'FAIL 6 the repair makes a secret this database does not have or no function reads: %', v_name;
+  end if;
+  -- The image columns: the ones with the image guard's trigger, and set_project_url moves each.
+  select string_agg(n.nspname || '.' || c.relname || '.' ||
+                    convert_from(substring(t.tgargs from 1 for octet_length(t.tgargs) - 1), 'utf8'), ' '
+                    order by c.relname)
+    into v_cols
+    from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace
+   where t.tgfoid = 'public.image_guard_on_reference()'::regprocedure and not t.tgisinternal;
+  if v_cols is distinct from 'public.coach_photos.url public.event_series.cover_url public.events.cover_url public.hub_chapters.cover_url public.hubs.cover_url public.profiles.avatar_url' then
+    raise exception 'FAIL 6 the image columns changed: % (public.set_project_url must move the new one too)', v_cols;
+  end if;
+  if exists (select 1 from unnest(array['update public.profiles p set avatar_url', 'update public.events e set cover_url',
+                                        'update public.event_series s set cover_url', 'update public.hubs h set cover_url',
+                                        'update public.hub_chapters c set cover_url', 'update public.coach_photos c set url']) x
+              where position(x in (select p.prosrc from pg_proc p where p.oid = 'public.set_project_url(text)'::regprocedure)) = 0) then
+    raise exception 'FAIL 6 public.set_project_url does not move one of the six image columns';
+  end if;
+  insert into rs_lines (line) values ('6 lists that must follow the code: ok');
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 7. Image links move with the address
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  u1      uuid := current_setting('t.u1')::uuid;
+  u2      uuid := current_setting('t.u2')::uuid;
+  v_old   text := public.project_url();
+  v_new   text := 'https://aaaaaaaaaaaaaaaaaaaa.supabase.co';
+  v_tail  text := '/storage/v1/object/public/';
+  v_hub   uuid;
+  v_hub2  uuid;
+  v_odd   text := 'avatars/shared/Hub cover (1).jpg';
+  v_event uuid;
+  v_r     jsonb;
+  v_n     bigint;
+begin
+  if v_old is null or v_old = v_new then
+    raise exception 'setup: this database has no address of its own';
+  end if;
+  select h.id into v_hub from public.hubs h join public.hub_categories c on c.slug = h.category_slug
+   where h.is_active and not c.is_sensitive and coalesce(h.min_age, 0) < 21 order by h.slug limit 1;
+  select h.id into v_hub2 from public.hubs h where h.is_active and h.id <> v_hub order by h.slug limit 1;
+  if v_hub is null or v_hub2 is null then raise exception 'setup: no two hubs'; end if;
+
+  update public.profiles set avatar_url = v_old || v_tail || 'avatars/' || u1 || '/a.jpg' where id = u1;
+  update public.profiles set avatar_url = v_old || v_tail || 'avatars/' || u2 || '/b.jpg' where id = u2;
+  update public.hubs set cover_url = v_old || v_tail || 'avatars/' || u1 || '/hub.jpg' where id = v_hub;
+  -- A hub cover has no guard of its own: one whose path the guards would not take moves as well.
+  update public.hubs set cover_url = v_old || v_tail || v_odd where id = v_hub2;
+  insert into public.events (hub_id, host_id, title, starts_at, ends_at, location_hint, approx_point, cover_url)
+  values (v_hub, u1, 'RS plan with a cover', now() + interval '1 day', now() + interval '1 day 2 hours', 'Here',
+          extensions.ST_SetSRID(extensions.ST_MakePoint(-140.61, -61.61), 4326)::extensions.geography,
+          v_old || v_tail || 'avatars/' || u1 || '/cover.jpg')
+  returning id into v_event;
+  -- The second person's photo is one the image guard has refused.
+  update public.image_hashes set status = 'blocked', blocked_at = now()
+   where bucket = 'avatars' and path = u2 || '/b.jpg';
+  get diagnostics v_n = row_count;
+  if v_n <> 1 then raise exception 'setup: the image guard recorded no object for the second photo'; end if;
+
+  -- A bad address is refused and changes nothing.
+  begin
+    perform public.set_project_url('https://example.com');
+    raise exception 'FAIL 7 an address that is no project was taken';
+  exception when check_violation then
+    if sqlerrm <> 'invalid_project_url' then raise; end if;
+  end;
+  -- The same address again: nothing moves, nothing is cleared.
+  v_r := public.set_project_url(v_old);
+  if pg_temp.n(v_r, 'moved') <> 0 or pg_temp.n(v_r, 'profiles') <> 0 or pg_temp.n(v_r, 'events') <> 0
+     or (select avatar_url from public.profiles where id = u2) is null then
+    raise exception 'FAIL 7 the same address moved or cleared something: %', v_r;
+  end if;
+
+  -- The address of another project, as after a restore.
+  v_r := public.set_project_url(v_new);
+  if public.project_url() is distinct from v_new or pg_temp.n(v_r, 'moved') < 4 or pg_temp.n(v_r, 'profiles') < 1 then
+    raise exception 'FAIL 7 the new address: %', v_r;
+  end if;
+  if (select cover_url from public.hubs where id = v_hub2) is distinct from v_new || v_tail || v_odd then
+    raise exception 'FAIL 7 a hub cover with a path of its own did not move';
+  end if;
+  if (select avatar_url from public.profiles where id = u1) is distinct from v_new || v_tail || 'avatars/' || u1 || '/a.jpg'
+     or (select cover_url from public.hubs where id = v_hub) is distinct from v_new || v_tail || 'avatars/' || u1 || '/hub.jpg'
+     or (select cover_url from public.events where id = v_event) is distinct from v_new || v_tail || 'avatars/' || u1 || '/cover.jpg' then
+    raise exception 'FAIL 7 a link did not move to the new address';
+  end if;
+  if (select avatar_url from public.profiles where id = u2) is not null then
+    raise exception 'FAIL 7 the link to a blocked image was kept';
+  end if;
+  -- Nothing is left under the old address in the columns that are cleared when foreign.
+  if exists (select 1 from public.profiles p where left(p.avatar_url, char_length(v_old)) = v_old)
+     or exists (select 1 from public.events e where e.kind <> 'imported' and left(e.cover_url, char_length(v_old)) = v_old) then
+    raise exception 'FAIL 7 a link still has the old address';
+  end if;
+
+  -- And back: the same links as at the start.
+  v_r := public.set_project_url(v_old);
+  if public.project_url() is distinct from v_old or pg_temp.n(v_r, 'moved') < 4
+     or (select cover_url from public.hubs where id = v_hub2) is distinct from v_old || v_tail || v_odd
+     or (select avatar_url from public.profiles where id = u1) is distinct from v_old || v_tail || 'avatars/' || u1 || '/a.jpg'
+     or (select cover_url from public.hubs where id = v_hub) is distinct from v_old || v_tail || 'avatars/' || u1 || '/hub.jpg'
+     or (select cover_url from public.events where id = v_event) is distinct from v_old || v_tail || 'avatars/' || u1 || '/cover.jpg'
+     or (select avatar_url from public.profiles where id = u2) is not null then
+    raise exception 'FAIL 7 the links did not come back unchanged: %', v_r;
+  end if;
+  insert into rs_lines (line) values ('7 image links move with the address: ok');
+end $$;
+
+select line as restore_support from (
+  select 0 as n, 'restore_support: all assertions passed' as line
+  union all
+  select n, line from rs_lines) x
+order by n;
+
+rollback;

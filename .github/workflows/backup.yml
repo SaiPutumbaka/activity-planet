@@ -18,19 +18,34 @@ name: Back up production
 #
 # The only required setting is vars.BACKUP_AGE_RECIPIENT, the age public key (age1...); the
 # private key stays offline with Sai and is never in GitHub, Supabase or this repository. Until it
-# is set the job only says what is missing. The restore check (the dump restored into a throwaway
-# database on the runner, pass or fail only) runs when asked for by hand and by itself on the 1st
-# of each month; a failed check ends the run red after the upload. Fail-safe: the recipient is checked by encrypting a
-# test string before anything is dumped; every step runs with set -euo pipefail; the plaintext only
-# ever exists in the runner's temporary disk (umask 077) and is deleted before upload; tar's output
-# goes straight into age, so no unencrypted archive is written; a run with no working target fails.
-# Nothing readable reaches this public repository's logs or artifacts: every command whose output
-# could hold data goes to /dev/null, and logs show sizes, counts and HTTP codes only. Restore steps:
-# docs/ops/backup-restore.md.
+# is set the job only says what is missing.
+#
+# The restore check runs when asked for by hand and by itself on the 1st of each month; a failed
+# check ends the run red after the upload. It does what docs/ops/backup-restore.md tells a person
+# to do, on the runner: the dump goes into an empty local Supabase stack (like a new project) in
+# one transaction that ends with private.restore_repair() (migration 87: the privileges, triggers,
+# policies, secrets and migration history a dump does not hold), then the copy is proven:
+# private.restore_check(), its schema dumped again and compared line by line with the source's,
+# the address change, and the bucket files uploaded with the guide's command and read back
+# (.github/scripts/restore-check.sh). It prints pass or fail, counts, and names of schema objects.
+#
+# Fail-safe: the recipient is checked by encrypting a test string before anything is dumped; every
+# step runs with set -euo pipefail; the plaintext only ever exists in the runner's temporary disk
+# (umask 077) and is deleted before upload; tar's output goes straight into age, so no unencrypted
+# archive is written; a run with no working target fails. Nothing readable reaches this public
+# repository's logs or artifacts: every command whose output could hold data goes to /dev/null or
+# a private file, and logs show sizes, counts, HTTP codes and schema object names only. Restore
+# steps: docs/ops/backup-restore.md.
 #
 # The backup job runs from main only (the production environment). From any branch, Run workflow
-# with storage_selftest ticked checks the staging target alone: it uploads 1 KB of random bytes
-# (no data) to prod-backups/selftest/, lists it and deletes it, and prints pass or fail.
+# with one of two boxes ticked does something else instead, and never reads production:
+#   storage_selftest  checks the staging target alone: it uploads 1 KB of random bytes (no data)
+#                     to prod-backups/selftest/, lists it and deletes it, and prints pass or fail.
+#   restore_drill     the whole restore check above with STAGING as the source: dumps staging and
+#                     copies its buckets onto the runner, restores, repairs and compares. Nothing
+#                     is encrypted or uploaded, and the runner's copy is deleted at the end. It is
+#                     how a change to the dump, the repair or the guide is proven before a real
+#                     restore depends on it.
 
 on:
   schedule:
@@ -45,12 +60,17 @@ on:
         description: "Only check the staging bucket target with 1 KB of random bytes (any branch; no production access)"
         type: boolean
         default: false
+      restore_drill:
+        description: "Only rehearse a restore with STAGING as the source: dump, restore locally, repair, compare (any branch; no production access; nothing uploaded)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# The two rehearsals queue on their own, so one started by hand never displaces a waiting backup.
 concurrency:
-  group: backup
+  group: ${{ inputs.restore_drill == true && 'backup-drill' || inputs.storage_selftest == true && 'backup-selftest' || 'backup' }}
   cancel-in-progress: false
 
 env:
@@ -86,8 +106,43 @@ jobs:
           [ "$n" -ge 1 ] && [ "$left" = 0 ] || { echo "::error::SELFTEST FAIL"; exit 1; }
           echo "SELFTEST PASS"
 
+  restore-drill:
+    if: inputs.restore_drill == true && inputs.storage_selftest != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
+        with:
+          version: 2.122.0
+      # Staging only: the ref is fixed here, and with a staging-only token (launch audit H5)
+      # production cannot be reached at all. The dump stays on this runner's temporary disk.
+      - name: Dump staging and copy its buckets
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_STAGING_DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          source .github/scripts/restore-check.sh
+          dir="$RUNNER_TEMP/ap-backup"; mkdir -p "$dir/storage"
+          supabase link --project-ref "$STAGING_PROJECT_REF" > /dev/null 2>&1 || { echo "::error::could not link to staging"; exit 1; }
+          ap_dump "$dir"
+          ap_copy_buckets "$dir/storage"
+          ap_dump_internal "$RUNNER_TEMP/ap-internal.sql"
+      - name: Restore into a throwaway local stack, repair and compare
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          umask 077
+          source .github/scripts/restore-check.sh
+          ap_restore_check "$RUNNER_TEMP/ap-backup" "$RUNNER_TEMP/ap-internal.sql"
+      - name: Clean up
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ap-backup" "$RUNNER_TEMP/ap-restore" "$RUNNER_TEMP/ap-restore.log" "$RUNNER_TEMP/ap-restore.out" "$RUNNER_TEMP/ap-internal.sql"
+
   backup:
-    if: github.ref == 'refs/heads/main' && inputs.storage_selftest != true
+    if: github.ref == 'refs/heads/main' && inputs.storage_selftest != true && inputs.restore_drill != true
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production
@@ -170,21 +225,21 @@ jobs:
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_PROD_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_PROD_DB_PASSWORD }}
+          VERIFY: ${{ steps.cfg.outputs.verify }}
         run: |
           set -euo pipefail
           umask 077
+          source .github/scripts/restore-check.sh
           dir="$RUNNER_TEMP/ap-backup"; mkdir -p "$dir/storage"
           supabase link --project-ref "$PROD_PROJECT_REF" > /dev/null 2>&1
-          supabase db dump --linked --role-only -f "$dir/roles.sql" > /dev/null 2>&1
-          supabase db dump --linked -f "$dir/schema.sql" > /dev/null 2>&1
-          supabase db dump --linked --data-only --use-copy -f "$dir/data.sql" > /dev/null 2>&1
-          for f in roles schema data; do
-            test -s "$dir/$f.sql" || { echo "::error::$f dump is empty"; exit 1; }
-          done
-          echo "Dumps written: $(du -sh "$dir" | cut -f1)"
+          ap_dump "$dir"
+          # Only the restore check reads this one (it is not part of the backup). Made here, so the
+          # check itself runs without any production credential.
+          if [ "$VERIFY" = true ]; then ap_dump_internal "$RUNNER_TEMP/ap-internal.sql" || true; fi
 
       # Storage files are not in the database dump. Each bucket is copied on its own; a bucket that
-      # cannot be copied fails the run (a backup without the evidence buckets is not a backup).
+      # cannot be copied fails the run (a backup without the evidence buckets is not a backup). An
+      # empty bucket is fine.
       - name: Copy the Storage buckets
         if: steps.cfg.outputs.ready == 'true'
         env:
@@ -192,58 +247,27 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          dir="$RUNNER_TEMP/ap-backup/storage"
-          for b in avatars chat-images chat-evidence legal-hold; do
-            mkdir -p "$dir/$b"
-            supabase --experimental storage cp -r "ss:///$b" "$dir/$b" --linked > /dev/null 2>&1 \
-              || { echo "::error::could not copy bucket $b"; exit 1; }
-            echo "bucket $b: $(find "$dir/$b" -type f | wc -l) files"
-          done
+          source .github/scripts/restore-check.sh
+          ap_copy_buckets "$RUNNER_TEMP/ap-backup/storage"
 
       # The restore target is a fresh, empty Supabase stack started in an empty directory (like a
-      # new project: Supabase's own auth and storage schemas, none of ours). Starting it in the
-      # checkout would apply every migration and the seed first, so the first "already exists"
-      # in schema.sql would stop the restore (launch audit follow-up). On failure it prints only
-      # where it stopped: the file and line, and the error text for roles.sql and schema.sql
-      # (schema, never rows). For data.sql only the line number is printed (rows stay hidden).
-      - name: Restore into a throwaway local database (pass or fail only)
+      # new project: Supabase's own auth, storage and realtime schemas, none of ours). Starting it
+      # in the checkout would apply every migration and the seed first, so the first "already
+      # exists" in schema.sql would stop the restore (launch audit follow-up). On a failed restore
+      # it prints only where it stopped: the file and line, and the error text for roles.sql and
+      # schema.sql (schema, never rows). For data.sql only the line number is printed (rows stay
+      # hidden). This step holds no credential of any project.
+      - name: Restore into a throwaway local stack, repair and compare (pass or fail only)
         id: verify
         if: steps.cfg.outputs.ready == 'true' && steps.cfg.outputs.verify == 'true'
         continue-on-error: true
         # A hung local stack must not use up the job's time: the upload comes after this step.
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: |
           set -uo pipefail
           umask 077
-          dir="$RUNNER_TEMP/ap-backup"
-          work="$RUNNER_TEMP/ap-restore"
-          rm -rf "$work"; mkdir -p "$work"; cd "$work"
-          supabase init > /dev/null 2>&1 || { echo "::error::RESTORE FAIL (supabase init)"; exit 1; }
-          supabase start -x realtime,imgproxy,kong,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor --ignore-health-check > /dev/null 2>&1 \
-            || { echo "::error::RESTORE FAIL (the empty local stack did not start)"; exit 1; }
-          url="postgresql://postgres:postgres@127.0.0.1:54322/postgres"
-          log="$RUNNER_TEMP/ap-restore.log"
-          if psql "$url" --single-transaction --variable ON_ERROR_STOP=1 --quiet \
-               --file "$dir/roles.sql" --file "$dir/schema.sql" \
-               --command 'SET session_replication_role = replica' --file "$dir/data.sql" > /dev/null 2> "$log"; then
-            echo "RESTORE PASS"
-            ok=1
-          else
-            # The file, the line and the text all come from one line, the first ERROR or FATAL, so
-            # a NOTICE from an earlier file can never label a data.sql error as schema.sql (whose
-            # text is printed). For data.sql only the position is printed: its errors hold rows.
-            errline=$(grep -m1 -E '^psql:[^:]*/(roles|schema|data)\.sql:[0-9]+: (ERROR|FATAL):' "$log" || true)
-            where=$(printf '%s' "$errline" | grep -o '\(roles\|schema\|data\)\.sql:[0-9]*' | head -1 || true)
-            case "$where" in
-              roles.sql:*|schema.sql:*) msg=$(printf '%s' "$errline" | sed 's/^.*\(ERROR\|FATAL\): *//' | cut -c1-200) ;;
-              *) msg="(error text hidden: it can contain row data)" ;;
-            esac
-            echo "::error::RESTORE FAIL at ${where:-unknown}: $msg"
-            ok=0
-          fi
-          rm -f "$log"
-          supabase stop --no-backup > /dev/null 2>&1 || true
-          [ "$ok" = 1 ]
+          source .github/scripts/restore-check.sh
+          ap_restore_check "$RUNNER_TEMP/ap-backup" "$RUNNER_TEMP/ap-internal.sql"
 
       # tar writes straight into age: no unencrypted archive ever exists. The plaintext folder is
       # deleted right after, before any upload.
@@ -383,4 +407,4 @@ jobs:
 
       - name: Clean up
         if: always()
-        run: rm -rf "$RUNNER_TEMP/ap-backup" "$RUNNER_TEMP/ap-restore" "$RUNNER_TEMP/ap-restore.log" "$RUNNER_TEMP/parts" "$RUNNER_TEMP"/activity-planet-prod-*.age "$RUNNER_TEMP/staging-key"
+        run: rm -rf "$RUNNER_TEMP/ap-backup" "$RUNNER_TEMP/ap-restore" "$RUNNER_TEMP/ap-restore.log" "$RUNNER_TEMP/ap-restore.out" "$RUNNER_TEMP/ap-internal.sql" "$RUNNER_TEMP/parts" "$RUNNER_TEMP"/activity-planet-prod-*.age "$RUNNER_TEMP/staging-key"

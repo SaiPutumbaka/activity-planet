@@ -1,0 +1,243 @@
+# Helpers for backup.yml: the dump, the bucket copy and the restore check, shared by the nightly
+# backup of production and the restore drill on staging. Sourced by a step that has run
+# `supabase link` in the checkout and has SUPABASE_ACCESS_TOKEN and SUPABASE_DB_PASSWORD of that
+# project. Every function returns 0 or 1 and prints counts, pass or fail, and names of schema
+# objects (tables, policies, functions: all of them are in this public repository). Never a row,
+# an address of a file, or a secret: output that could hold one goes to a private file or nowhere.
+
+AP_BUCKETS="avatars chat-images chat-evidence legal-hold"
+
+# ap_q <sql that returns one text value starting with APQ:>: prints what follows the marker, from
+# the linked project.
+ap_q() {
+  local out
+  out=$(supabase db query --linked "$1" 2> /dev/null) || return 1
+  printf '%s' "$out" | grep -o 'APQ:[A-Za-z0-9_=,:.-]*' | head -1 | cut -d: -f2-
+}
+
+# Text from its hex form (object names travel as hex, so no name ever meets a shell or a log).
+_ap_unhex() { python3 -c 'import binascii, sys; sys.stdout.write(binascii.unhexlify(sys.argv[1]).decode("utf-8"))' "$1"; }
+
+# ap_dump <dir>: roles.sql, schema.sql and data.sql of the linked project. First the row every
+# dump carries (private.restore_extras, migration 87) is rewritten from the catalogs, so the
+# backup knows the policies, triggers and privileges of this very night.
+ap_dump() {
+  local dir="$1" kept f
+  kept=$(ap_q "select 'APQ:' || coalesce(private.restore_extras_refresh() ->> 'kept', 'none') as v") || kept=failed
+  case "$kept" in
+    false) echo "restore notes rewritten (private.restore_extras)" ;;
+    true) echo "::warning::The restore notes were not rewritten: private.restore_repair() has work left on this project (select private.restore_check()). The backup carries the notes it had." ;;
+    *) echo "::warning::The restore notes could not be rewritten (private.restore_extras_refresh, migration 87); the backup carries the notes of the last nightly run." ;;
+  esac
+  supabase db dump --linked --role-only -f "$dir/roles.sql" > /dev/null 2>&1 || { echo "::error::the roles dump failed"; return 1; }
+  supabase db dump --linked -f "$dir/schema.sql" > /dev/null 2>&1 || { echo "::error::the schema dump failed"; return 1; }
+  supabase db dump --linked --data-only --use-copy -f "$dir/data.sql" > /dev/null 2>&1 || { echo "::error::the data dump failed"; return 1; }
+  for f in roles schema data; do
+    test -s "$dir/$f.sql" || { echo "::error::$f dump is empty"; return 1; }
+  done
+  # What a restore depends on: without this row in the data the repair has nothing to work from.
+  grep -q '^COPY "private"."restore_extras" ' "$dir/data.sql" \
+    || { echo "::error::data.sql does not hold private.restore_extras (migration 87)"; return 1; }
+  # Which schemas' rows the data file holds (names and numbers of tables only).
+  echo "Dumps written: $(du -sh "$dir" | cut -f1); data.sql holds rows of $(grep -o '^COPY "[a-z_0-9]*"' "$dir/data.sql" | sort | uniq -c | awk '{printf "%s%s %s tables", sep, $3, $1; sep = ", "}' | tr -d '"')"
+}
+
+# ap_dump_internal <file>: the schema of auth, storage and realtime as the linked project has it.
+# Not part of the backup (the platform owns those schemas); the restore check reads from it the
+# triggers and policies this repository put there, to compare them with the repaired copy.
+ap_dump_internal() {
+  supabase db dump --linked --schema auth,storage,realtime -f "$1" > /dev/null 2>&1 && test -s "$1" \
+    || { echo "::error::the dump of the auth, storage and realtime schemas failed"; return 1; }
+}
+
+# ap_copy_buckets <dir>: every bucket's files as <dir>/<bucket>/<object name>. Storage files are
+# not in a database dump. The number of files must be the number of objects the database lists
+# (counted before and after, since people keep uploading), and one known object must be where the
+# restore guide's upload command expects it. An empty bucket is not an error.
+ap_copy_buckets() {
+  local dir="$1" b before after got first lo hi
+  mkdir -p "$dir"
+  for b in $AP_BUCKETS; do
+    before=$(ap_q "select 'APQ:' || count(*) as v from storage.objects where bucket_id = '$b' and exists (select 1 from storage.buckets where id = '$b')") || before=
+    [ -n "$before" ] || { echo "::error::could not count the objects of bucket $b"; return 1; }
+    mkdir -p "$dir/$b"
+    if [ "$before" = 0 ]; then echo "bucket $b: empty"; continue; fi
+    first=$(ap_q "select 'APQ:' || encode(convert_to(min(name), 'utf8'), 'hex') as v from storage.objects where bucket_id = '$b'") || first=
+    # The destination is the parent, which exists: the CLI then writes <dir>/<bucket>/<object name>.
+    supabase --experimental storage cp -r "ss:///$b" "$dir" --linked > /dev/null 2>&1 \
+      || { echo "::error::could not copy bucket $b"; return 1; }
+    after=$(ap_q "select 'APQ:' || count(*) as v from storage.objects where bucket_id = '$b'") || after=$before
+    got=$(find "$dir/$b" -type f | wc -l)
+    lo=$(( before < after ? before : after )); hi=$(( before > after ? before : after ))
+    if [ "$got" -lt "$lo" ] || [ "$got" -gt "$hi" ]; then
+      echo "::error::bucket $b: $got files copied, the database lists $before (then $after) objects"; return 1
+    fi
+    if [ -n "$first" ] && [ ! -f "$dir/$b/$(_ap_unhex "$first")" ]; then
+      # Still there after the copy? Then the files are not laid out as <bucket>/<object name>.
+      if [ "$(ap_q "select 'APQ:' || count(*) as v from storage.objects where bucket_id = '$b' and encode(convert_to(name, 'utf8'), 'hex') = '$first'")" = 1 ]; then
+        echo "::error::bucket $b was copied in another layout than <bucket>/<object name>"; return 1
+      fi
+    fi
+    echo "bucket $b: $got files"
+  done
+}
+
+# One value from the local copy.
+_ap_local() { psql "$AP_LOCAL_URL" --no-psqlrc -At -c "$1" 2> /dev/null; }
+
+# ap_restore_check <backup dir> <internal schema dump of the source>: restores the dump into an
+# empty local Supabase stack (like a new project: the platform's own auth, storage and realtime
+# schemas, none of ours) with the command of docs/ops/backup-restore.md, the repair inside the
+# same transaction, then proves the copy: private.restore_check(), the schema of the copy dumped
+# again and compared line by line with the source's, the triggers and policies in the platform's
+# schemas, the address change, and the files uploaded with the guide's command and read back.
+ap_restore_check() (
+  dir="$1"; internal="$2"; ok=1
+  repo="$PWD"
+  work="$RUNNER_TEMP/ap-restore"; out="$RUNNER_TEMP/ap-restore.out"; log="$RUNNER_TEMP/ap-restore.log"
+  AP_LOCAL_URL="postgresql://postgres:postgres@127.0.0.1:54322/postgres"
+  fail() { echo "::error::$1"; ok=0; }
+  major=$(grep -m1 -E '^major_version *= *[0-9]+' "$repo/supabase/config.toml" | grep -o '[0-9]*' || true)
+  rm -rf "$work"; mkdir -p "$work"; cd "$work" || exit 1
+  supabase init > /dev/null 2>&1 || { echo "::error::RESTORE FAIL (supabase init)"; exit 1; }
+  [ -z "$major" ] || sed -i -E "s/^major_version *=.*/major_version = $major/" supabase/config.toml
+  # Postgres, Auth, Storage, Realtime (it makes realtime.messages) and the gateway (the upload).
+  supabase start -x imgproxy,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor --ignore-health-check > /dev/null 2>&1 \
+    || { echo "::error::RESTORE FAIL (the empty local stack did not start)"; supabase stop --no-backup > /dev/null 2>&1; exit 1; }
+  # Realtime creates its table a little after it starts; a new project has it from the start.
+  for _ in $(seq 1 60); do
+    [ "$(_ap_local "select to_regclass('realtime.messages') is not null")" = t ] && break
+    sleep 2
+  done
+  [ "$(_ap_local "select to_regclass('realtime.messages') is not null")" = t ] \
+    || echo "::warning::the local stack has no realtime.messages: its policy is not part of this check"
+
+  # The restore, as the guide runs it: one transaction that ends with the repair.
+  if psql "$AP_LOCAL_URL" --no-psqlrc --single-transaction --variable ON_ERROR_STOP=1 --quiet -At \
+       --file "$dir/roles.sql" --file "$dir/schema.sql" \
+       --command 'SET session_replication_role = replica' --file "$dir/data.sql" \
+       --file "$repo/.github/scripts/restore-proof.sql" > "$out" 2> "$log"; then
+    echo "RESTORE PASS"
+  else
+    # The file, the line and the text all come from one line, the first ERROR or FATAL, so a
+    # NOTICE from an earlier file can never label a data.sql error as schema.sql (whose text is
+    # printed). For data.sql only the position is printed: its errors hold rows.
+    errline=$(grep -m1 -E '^psql:[^:]*/(roles|schema|data|restore-proof)\.sql:[0-9]+: (ERROR|FATAL):' "$log" || true)
+    where=$(printf '%s' "$errline" | grep -o '\(roles\|schema\|data\|restore-proof\)\.sql:[0-9]*' | head -1 || true)
+    case "$where" in
+      roles.sql:*|schema.sql:*|restore-proof.sql:*) msg=$(printf '%s' "$errline" | sed 's/^.*\(ERROR\|FATAL\): *//' | cut -c1-200) ;;
+      *) msg="(error text hidden: it can contain row data)" ;;
+    esac
+    echo "::error::RESTORE FAIL at ${where:-unknown}: $msg"
+    rm -f "$out" "$log"; supabase stop --no-backup > /dev/null 2>&1
+    exit 1
+  fi
+  line() { grep -m1 "^APQ:$1:" "$out" | cut -d: -f3-; }
+  before=$(line before); repair=$(line repair); after=$(line after)
+  rm -f "$out" "$log"
+  echo "as restored, before the repair: $(printf '%s' "$before" | jq -r '"\(.anon_functions) of \(.functions) functions in public open to anonymous callers (\(.anon_definer) run with their owner'"'"'s rights), \(.user_functions) to signed-in users; \(.anon_write) of \(.tables) tables writable by anonymous callers at table level, \(.user_write) by signed-in users; the check names \(.problems) problems"')"
+  echo "the repair: $(printf '%s' "$repair" | jq -c '.')"
+  echo "after the repair: $(printf '%s' "$after" | jq -r '"\(.anon_functions) of \(.functions) functions open to anonymous callers (\(.anon_definer) with their owner'"'"'s rights), \(.user_functions) to signed-in users; \(.anon_write) tables writable by anonymous callers at table level, \(.user_write) by signed-in users"')"
+  [ "$(printf '%s' "$repair" | jq -r '(.not_made | length) + (.secrets_failed | length) + (if .history_error == null then 0 else 1 end)')" = 0 ] \
+    || fail "REPAIR FAIL: something could not be made (see the line above)"
+
+  # 1. The copy's own account of itself.
+  check=$(_ap_local "select private.restore_check()")
+  if [ "$(printf '%s' "$check" | jq -r '.ok')" = true ]; then
+    echo "RESTORE CHECK PASS; left for a person: $(printf '%s' "$check" | jq -c '.notes')"
+  else
+    fail "RESTORE CHECK FAIL: $(printf '%s' "$check" | jq -c '.problems' | cut -c1-1500)"
+  fi
+
+  # 2. The schema of the copy, dumped the same way, against the source's: every table, column,
+  #    default, constraint, index, function, policy, trigger, comment and privilege of our own
+  #    schemas. Compared as sorted lines, since a repaired list of privileges can come out in
+  #    another order.
+  if supabase db dump --local -f "$work/schema-copy.sql" > /dev/null 2>&1 && test -s "$work/schema-copy.sql"; then
+    d=$(diff <(LC_ALL=C sort "$dir/schema.sql") <(LC_ALL=C sort "$work/schema-copy.sql") | grep -E '^[<>]' || true)
+    if [ -z "$d" ]; then
+      echo "SCHEMA SAME ($(wc -l < "$dir/schema.sql") lines)"
+    else
+      fail "SCHEMA DIFFERENT: $(printf '%s\n' "$d" | grep -c .) lines (< the source, > the copy)"
+      printf '%s\n' "$d" | head -20 | cut -c1-220
+    fi
+  else
+    fail "SCHEMA not compared: the copy could not be dumped"
+  fi
+
+  # 3. What this repository put into the platform's schemas: its triggers there and the policies.
+  ours() { grep -E '^CREATE (OR REPLACE )?(POLICY ".*|TRIGGER ".* EXECUTE FUNCTION "(public|private)"\.)' "$1" | LC_ALL=C sort || true; }
+  if [ ! -s "$internal" ]; then
+    fail "TRIGGERS AND POLICIES not compared: the source's platform schemas were not dumped"
+  elif supabase db dump --local --schema auth,storage,realtime -f "$work/internal-copy.sql" > /dev/null 2>&1 && test -s "$work/internal-copy.sql"; then
+    d=$(diff <(ours "$internal") <(ours "$work/internal-copy.sql") | grep -E '^[<>]' || true)
+    n=$(ours "$internal" | grep -c . || true)
+    if [ -z "$d" ] && [ "$n" -gt 0 ]; then
+      echo "TRIGGERS AND POLICIES IN auth, storage, realtime SAME ($n)"
+    else
+      fail "TRIGGERS AND POLICIES IN auth, storage, realtime DIFFERENT ($n in the source; < the source, > the copy)"
+      printf '%s\n' "$d" | head -20 | cut -c1-220
+    fi
+  else
+    fail "TRIGGERS AND POLICIES not compared: the copy's platform schemas could not be dumped"
+  fi
+
+  # 4. The copy's own address: stored image links move with it, none is left behind.
+  #    (Links in the three columns the database guards must all move or be cleared; a hub, chapter
+  #    or coach photo link stays only when its image was refused.)
+  old=$(_ap_local "select public.project_url()")
+  guarded="select count(*) from (select avatar_url as u from public.profiles union all select cover_url from public.events union all select cover_url from public.event_series) l where l.u like"
+  others="select count(*) from (select cover_url as u from public.hubs union all select cover_url from public.hub_chapters union all select url from public.coach_photos) l where l.u like"
+  was=$(( $(_ap_local "$guarded '$old/%'") + $(_ap_local "$others '$old/%'") ))
+  moved=$(_ap_local "select public.set_project_url('http://127.0.0.1:54321')")
+  left=$(_ap_local "$guarded '$old/%'"); kept=$(_ap_local "$others '$old/%'")
+  now=$(( $(_ap_local "$guarded 'http://127.0.0.1:54321/%'") + $(_ap_local "$others 'http://127.0.0.1:54321/%'") ))
+  if [ -n "$moved" ] && [ "$left" = 0 ] && [ "$(printf '%s' "$moved" | jq -r '.moved')" = "$now" ]; then
+    echo "ADDRESS CHANGE PASS: $was links under the old address, $now moved, $kept kept (refused images), cleared $(printf '%s' "$moved" | jq -c 'del(.moved)')"
+  else
+    fail "ADDRESS CHANGE FAIL: $was links before, $left left in guarded columns, $now under the new address, result $(printf '%s' "$moved" | cut -c1-200)"
+  fi
+
+  # 5. The files, with the guide's upload command. The copy's storage.objects rows came with the
+  #    data; the upload must fill exactly those (no new object names), and a file read back
+  #    through the public address must be the file that was backed up.
+  for _ in $(seq 1 30); do
+    [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:54321/storage/v1/status || true)" = 200 ] && break
+    sleep 2
+  done
+  for b in $AP_BUCKETS; do
+    files=$(find "$dir/storage/$b" -type f 2> /dev/null | wc -l)
+    rows=$(_ap_local "select count(*) from storage.objects where bucket_id = '$b'")
+    if [ "$files" = 0 ]; then echo "FILES $b: none to place ($rows objects in the copy)"; continue; fi
+    t0=$(_ap_local "select now()")
+    if ! supabase --experimental storage cp -r "$dir/storage/$b" ss:/// --local > /dev/null 2>&1; then
+      fail "FILES $b: the upload failed"; continue
+    fi
+    rows2=$(_ap_local "select count(*) from storage.objects where bucket_id = '$b'")
+    fresh=$(_ap_local "select count(*) from storage.objects where bucket_id = '$b' and updated_at >= '$t0'")
+    if [ "$rows2" = "$rows" ] && [ "$fresh" = "$files" ]; then
+      echo "FILES $b: $files placed on the $rows objects of the copy"
+    else
+      fail "FILES $b: $files files, $fresh objects written, $rows objects before and $rows2 after"
+    fi
+  done
+  pre="http://127.0.0.1:54321/storage/v1/object/public/avatars/"
+  one=$(_ap_local "select encode(convert_to(o.name, 'utf8'), 'hex') from public.profiles p join storage.objects o on o.bucket_id = 'avatars' and '$pre' || o.name = p.avatar_url order by 1 limit 1")
+  if [ -n "$one" ]; then
+    name=$(_ap_unhex "$one")
+    if [ -f "$dir/storage/avatars/$name" ] \
+       && curl -sf --max-time 30 -o "$work/one" "$pre$name" 2> /dev/null \
+       && cmp -s "$work/one" "$dir/storage/avatars/$name"; then
+      echo "FILES: a moved profile photo link serves the backed-up file"
+    else
+      fail "FILES: a moved profile photo link does not serve the backed-up file"
+    fi
+  else
+    echo "FILES: no profile photo link to read back"
+  fi
+
+  supabase stop --no-backup > /dev/null 2>&1 || true
+  rm -rf "$work"
+  [ "$ok" = 1 ] && echo "RESTORE CHECK: ALL PASS"
+  [ "$ok" = 1 ]
+)

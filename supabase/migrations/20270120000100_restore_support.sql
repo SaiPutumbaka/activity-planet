@@ -1,0 +1,931 @@
+-- ============================================================================
+-- Migration 87: what a restore needs and a dump does not hold
+-- (schema_version 2.83).
+--
+-- docs/ops/backup-restore.md restores three files written by `supabase db dump`.
+-- Read on Dec 23, 2026 in the CLI the workflows pin (2.122.0,
+-- apps/cli/src/command-internal/pg-dump.env.ts), that tool leaves out whole
+-- schemas because the platform owns them. The schema file has nothing from auth,
+-- storage, realtime, cron, net, vault, extensions or supabase_migrations; the
+-- data file has nothing from vault, realtime or supabase_migrations. This
+-- repository's migrations put four things there:
+--
+--   - two triggers on auth.users (handle_new_user makes the profile of every
+--     sign-up; handle_user_email_change);
+--   - the policies on storage.objects (avatars, chat images, evidence, legal
+--     hold) and on realtime.messages (chat topics);
+--   - the vault secrets the database shares with its Edge Functions and jobs;
+--   - the migration history (supabase_migrations.schema_migrations). Without it
+--     the next push would run every migration again, on live data.
+--
+-- So a database restored by the guide came up without them: no profile for a
+-- new sign-up, no upload, every server-to-server call refused. No user data was
+-- missing, and the guide said the vault secrets were inside the dump.
+--
+-- The worst of it is not in those schemas. A new project gives the client roles
+-- (anon, authenticated, service_role) every privilege on whatever the migration
+-- owner creates in public: its default privileges say so. This repository's
+-- migrations take most of that away again, object by object, and migration 2
+-- took anon and authenticated out of the defaults. A dump writes the grants an
+-- object has and no REVOKE for a role that has none, because it assumes the
+-- object is created with nobody but its owner on it. Restored into a new
+-- project, every function and table of public is created under the new
+-- project's defaults and keeps them: read on staging on Dec 23, 2026, 438 of the
+-- 463 functions in public (397 of them security definer) would have been open to
+-- anonymous callers, and all 112 tables open at table level to anon and
+-- authenticated, with only row level security left and the column grants void.
+--
+-- Two more things went wrong after the restore itself: pg_cron did not see the
+-- restored jobs, and public.set_project_url (run for the new project by the
+-- guide and by migrate.yml) cleared every stored image link, because each one
+-- still started with the address of the project the copy came from.
+--
+--   1. private.restore_extras: one row that holds, as text, how to make each of
+--      those triggers and policies, who holds which privilege on every table,
+--      view, sequence, column and function of public and private (and what the
+--      migration owner's new objects get by default), the list of applied
+--      migrations, and a few counts of what the database had (tables,
+--      functions, scheduled jobs, buckets, extensions). It is ordinary data in
+--      the private schema, so every dump carries it.
+--      private.restore_extras_refresh() rewrites it from the catalogs: nightly
+--      (pg_cron), before each backup (backup.yml) and at the end of this file.
+--      It leaves the row alone on a restored copy that has not been repaired
+--      yet, where the catalogs are the wrong side.
+--   2. private.restore_repair(): run right after a restore, in the same
+--      transaction, by the migration owner. It sets every privilege back to
+--      what the row holds, makes the triggers and policies this database lacks,
+--      creates the generated vault secrets that are missing (or cannot be
+--      read), records the migrations as applied and makes pg_cron read its jobs
+--      again. It makes nothing that is already there and deletes nothing but a
+--      generated secret that cannot be read, so on a healthy database it
+--      changes nothing.
+--   3. private.restore_check(): says whether this database has everything the
+--      row describes, and names what it lacks. The restore check of backup.yml
+--      and the guide both end with it.
+--   4. public.set_project_url (rebuilt from migration 22): image links under
+--      the address this database had before move to the new address, and only
+--      what is still foreign after that is cleared.
+--   5. meta.schema_version 2.83.
+--
+-- Not brought back, by choice: the values of the old secrets. The generated
+-- ones are made anew (both sides read them from the vault, so nothing else
+-- changes; unsubscribe links in emails sent before the restore stop working),
+-- and three are a person's to give again: the GitHub token of runbook section
+-- 10, each organizer's Eventbrite connection, and import_feed_url (written by
+-- migrate.yml on the next push). Copying decrypted secrets or the project's
+-- vault key into the backup would bring them back, and is not done: the backup
+-- would then hold credentials that act, not only data.
+--
+-- Idempotent. Nothing here is reachable by a client role. Verified by
+-- supabase/tests/restore_support.sql, which does inside its transaction what a
+-- restore does (the objects gone, the default grants back), runs the repair and
+-- compares the catalogs with what they held before; a later migration that
+-- adds a policy, a trigger, a grant or a vault secret, or an image column, is
+-- covered or caught there. backup.yml proves the same on a real restore of each
+-- backup it checks.
+-- ============================================================================
+
+-- ---------------------------------------------------------------------------
+-- 1. The row every dump carries
+-- ---------------------------------------------------------------------------
+create table if not exists private.restore_extras (
+  id         smallint primary key default 1,
+  made_at    timestamptz not null default now(),
+  objects    jsonb not null default '[]'::jsonb,
+  acls       jsonb not null default '[]'::jsonb,
+  migrations jsonb not null default '[]'::jsonb,
+  expect     jsonb not null default '{}'::jsonb,
+  pending    jsonb not null default '[]'::jsonb,
+  constraint restore_extras_one_row check (id = 1),
+  constraint restore_extras_objects check (jsonb_typeof(objects) = 'array'),
+  constraint restore_extras_acls check (jsonb_typeof(acls) = 'array'),
+  constraint restore_extras_migrations check (jsonb_typeof(migrations) = 'array'),
+  constraint restore_extras_expect check (jsonb_typeof(expect) = 'object'),
+  constraint restore_extras_pending check (jsonb_typeof(pending) = 'array')
+);
+comment on table private.restore_extras is
+  'Migration 87: one row. objects: the triggers and policies this repository''s migrations made in the auth, storage and realtime schemas, each with the statement that makes it (a schema dump leaves those schemas out). acls: who holds which privilege on each table, view, sequence, column and function of public and private, on the two schemas, and what new objects of the migration owner get by default (a dump holds no REVOKE for what a new project grants by default). migrations: the applied migration versions (a dump leaves supabase_migrations out). expect: counts of what the database held (private.restore_counts), for private.restore_check(). pending: what the last private.restore_repair() could not make or set; while it is not empty the row is not rewritten. Written by private.restore_extras_refresh(), read by private.restore_repair() after a restore. No client role reaches it.';
+alter table private.restore_extras enable row level security;
+revoke all on private.restore_extras from public, anon, authenticated, service_role;
+
+-- What is in the catalogs now. search_path is empty so that every name in the statements comes
+-- out with its schema (public.handle_new_user(), auth.uid(), storage.foldername(name)): they must
+-- mean the same in whatever session runs them after a restore.
+--   policies: every policy on a table of the three schemas (the platform ships none of its own).
+--   triggers: those whose function is ours (public or private); the platform's own triggers on
+--             its tables call functions of its own schemas and come with the platform.
+create or replace function private.restore_extras_scan()
+returns jsonb language sql stable set search_path = '' as $$
+  select coalesce(jsonb_agg(o.obj order by o.ord), '[]'::jsonb)
+    from (
+      select format('1 %s.%s %s', n.nspname, c.relname, p.polname) as ord,
+             jsonb_build_object(
+               'kind', 'policy', 'schema', n.nspname, 'table', c.relname, 'name', p.polname,
+               'sql', format('create policy %I on %I.%I as %s for %s to %s%s%s',
+                        p.polname, n.nspname, c.relname,
+                        case when p.polpermissive then 'permissive' else 'restrictive' end,
+                        case p.polcmd when 'r' then 'select' when 'a' then 'insert' when 'w' then 'update'
+                                      when 'd' then 'delete' else 'all' end,
+                        case when p.polroles = '{0}'::oid[] then 'public'
+                             else (select string_agg(quote_ident(r.rolname), ', ' order by r.rolname)
+                                     from pg_catalog.pg_roles r where r.oid = any (p.polroles)) end,
+                        case when p.polqual is not null
+                             then ' using (' || pg_catalog.pg_get_expr(p.polqual, p.polrelid) || ')' else '' end,
+                        case when p.polwithcheck is not null
+                             then ' with check (' || pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) || ')' else '' end)) as obj
+        from pg_catalog.pg_policy p
+        join pg_catalog.pg_class c on c.oid = p.polrelid
+        join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+       where n.nspname in ('auth', 'storage', 'realtime')
+      union all
+      select format('2 %s.%s %s', n.nspname, c.relname, t.tgname),
+             jsonb_build_object(
+               'kind', 'trigger', 'schema', n.nspname, 'table', c.relname, 'name', t.tgname,
+               'sql', pg_catalog.pg_get_triggerdef(t.oid), 'enabled', t.tgenabled::text)
+        from pg_catalog.pg_trigger t
+        join pg_catalog.pg_class c on c.oid = t.tgrelid
+        join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+        join pg_catalog.pg_proc f on f.oid = t.tgfoid
+        join pg_catalog.pg_namespace fn on fn.oid = f.pronamespace
+       where not t.tgisinternal and t.tgparentid = 0
+         and n.nspname in ('auth', 'storage', 'realtime')
+         and fn.nspname in ('public', 'private')
+    ) o;
+$$;
+comment on function private.restore_extras_scan() is
+  'Migration 87, migration owner only: the policies on tables of the auth, storage and realtime schemas and the triggers there that call a function of ours, each as {kind, schema, table, name, sql} (triggers also enabled) with every name schema-qualified. Reads the catalogs only.';
+
+-- One list of privileges as {grantee: 'PRIVILEGE+PRIVILEGE*'} (a * marks one held with grant
+-- option; PUBLIC is everyone), without the owner's own entry: an owner holds everything and no
+-- restore changes that.
+create or replace function private.restore_acl(p_acl aclitem[], p_owner oid)
+returns jsonb language sql stable set search_path = '' as $$
+  select coalesce(jsonb_object_agg(g.who, g.privs), '{}'::jsonb)
+    from (select x.who, string_agg(x.priv || case when x.grantable then '*' else '' end, '+' order by x.priv) as privs
+            from (select case when a.grantee = 0 then 'PUBLIC' else pg_catalog.pg_get_userbyid(a.grantee)::text end as who,
+                         a.privilege_type as priv, bool_or(a.is_grantable) as grantable
+                    from pg_catalog.aclexplode(p_acl) a
+                   where a.grantee <> p_owner
+                   group by 1, 2) x
+           group by x.who) g;
+$$;
+comment on function private.restore_acl(aclitem[], oid) is
+  'Migration 87, migration owner only: one list of privileges as {grantee: privileges joined by +, a * after one held with grant option}, without the owner''s own entry.';
+
+-- The privileges something has now, in that form, or null when it is not in this database.
+--   p_k  n schema            p_o its name
+--        r table or view     p_o schema.name
+--        S sequence          p_o schema.name
+--        c column            p_o schema.table, p_c the column
+--        f function          p_o schema.name(argument types)
+--        d what a new object of the migration owner (the owner of private.restore_extras,
+--          whoever calls) gets by default: p_o the schema ('' for everywhere), p_c the kind
+--          (r tables, S sequences, f functions, T types)
+create or replace function private.restore_acl_now(p_k text, p_o text, p_c text)
+returns jsonb language plpgsql stable set search_path = '' as $$
+declare
+  v     jsonb;
+  v_rel regclass;
+  v_fn  regprocedure;
+  v_me  oid;
+begin
+  if p_k = 'n' then
+    select private.restore_acl(coalesce(n.nspacl, pg_catalog.acldefault('n', n.nspowner)), n.nspowner) into v
+      from pg_catalog.pg_namespace n where n.nspname = p_o;
+  elsif p_k in ('r', 'S') then
+    v_rel := to_regclass(p_o);
+    select private.restore_acl(coalesce(c.relacl, pg_catalog.acldefault(case when c.relkind = 'S' then 's' else 'r' end::"char",
+                                                                        c.relowner)), c.relowner)
+      into v from pg_catalog.pg_class c where c.oid = v_rel;
+  elsif p_k = 'c' then
+    v_rel := to_regclass(p_o);
+    select private.restore_acl(a.attacl, c.relowner) into v
+      from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid
+     where a.attrelid = v_rel and a.attname = p_c and a.attnum > 0 and not a.attisdropped;
+  elsif p_k = 'f' then
+    v_fn := to_regprocedure(p_o);
+    select private.restore_acl(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner)), p.proowner) into v
+      from pg_catalog.pg_proc p where p.oid = v_fn;
+  elsif p_k = 'd' and p_c in ('r', 'S', 'f', 'T') then
+    select c.relowner into v_me from pg_catalog.pg_class c where c.oid = 'private.restore_extras'::regclass;
+    select private.restore_acl(d.defaclacl, d.defaclrole) into v
+      from pg_catalog.pg_default_acl d left join pg_catalog.pg_namespace n on n.oid = d.defaclnamespace
+     where d.defaclrole = v_me and d.defaclobjtype::text = p_c and coalesce(n.nspname, '') = p_o;
+    if not found then
+      if p_o = '' then
+        -- nothing set for everywhere: PostgreSQL's own default applies
+        v := private.restore_acl(pg_catalog.acldefault(case p_c when 'S' then 's' else p_c end::"char", v_me), v_me);
+      elsif exists (select 1 from pg_catalog.pg_namespace n where n.nspname = p_o) then
+        v := '{}'::jsonb;   -- nothing is added in this schema
+      end if;
+    end if;
+  end if;
+  return v;
+end $$;
+comment on function private.restore_acl_now(text, text, text) is
+  'Migration 87, migration owner only: the privileges on a schema (n), table or view (r), sequence (S), column (c), function (f), or the migration owner''s default privileges (d), as private.restore_acl gives them, or null when the object is not here.';
+
+-- The privileges of everything of ours, as [{k, o, c, a}] (k, o, c as restore_acl_now takes
+-- them, a the privileges). Objects that belong to an extension are left out. The migration
+-- owner's default privileges are saved for every kind and place, set or not: a new project sets
+-- some of its own.
+create or replace function private.restore_acl_scan()
+returns jsonb language sql stable set search_path = '' as $$
+  select coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('k', o.k, 'o', o.o, 'c', o.c, 'a', o.a))
+                            order by o.k, o.o, o.c), '[]'::jsonb)
+    from (
+      select 'n' as k, n.nspname::text as o, null::text as c,
+             private.restore_acl(coalesce(n.nspacl, pg_catalog.acldefault('n', n.nspowner)), n.nspowner) as a
+        from pg_catalog.pg_namespace n
+       where n.nspname in ('public', 'private')
+      union all
+      select case when c.relkind = 'S' then 'S' else 'r' end, format('%I.%I', n.nspname, c.relname), null,
+             private.restore_acl(coalesce(c.relacl, pg_catalog.acldefault(case when c.relkind = 'S' then 's' else 'r' end::"char",
+                                                                          c.relowner)), c.relowner)
+        from pg_catalog.pg_class c
+        join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+       where n.nspname in ('public', 'private') and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')
+         and not exists (select 1 from pg_catalog.pg_depend d
+                          where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e')
+      union all
+      select 'c', format('%I.%I', n.nspname, c.relname), a.attname::text, private.restore_acl(a.attacl, c.relowner)
+        from pg_catalog.pg_attribute a
+        join pg_catalog.pg_class c on c.oid = a.attrelid
+        join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+       where n.nspname in ('public', 'private') and c.relkind in ('r', 'p', 'v', 'm', 'f')
+         and a.attacl is not null and a.attnum > 0 and not a.attisdropped
+         and not exists (select 1 from pg_catalog.pg_depend d
+                          where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e')
+      union all
+      select 'f', p.oid::regprocedure::text, null,
+             private.restore_acl(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner)), p.proowner)
+        from pg_catalog.pg_proc p
+        join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+       where n.nspname in ('public', 'private')
+         and not exists (select 1 from pg_catalog.pg_depend d
+                          where d.classid = 'pg_catalog.pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+      union all
+      select 'd', w.o, t.c, private.restore_acl_now('d', w.o, t.c)
+        from (values (''), ('public'), ('private')) w(o)
+       cross join (values ('r'), ('S'), ('f'), ('T')) t(c)
+    ) o;
+$$;
+comment on function private.restore_acl_scan() is
+  'Migration 87, migration owner only: the privileges on the public and private schemas and on every table, view, sequence, column (with privileges of its own) and function in them that belongs to no extension, and the migration owner''s default privileges there and everywhere, as [{k, o, c, a}]. Reads the catalogs only.';
+
+-- The statements that take something from the privileges it has now (p_now) to the saved ones
+-- (p_saved): one revoke and one grant for each grantee at most, and the same for a grant option.
+create or replace function private.restore_acl_statements(p_k text, p_o text, p_c text, p_now jsonb, p_saved jsonb)
+returns setof text language plpgsql stable set search_path = '' as $$
+declare
+  v_pre   text := '';
+  v_on    text;
+  v_col   text := '';
+  v_who   text;
+  v_to    text;
+  v_p     text;
+  v_base  text;
+  v_now   text[];
+  v_saved text[];
+  v_rev   text[];
+  v_opt   text[];
+  v_gr    text[];
+  v_gro   text[];
+begin
+  if p_k = 'n' then
+    v_on := format(' on schema %I', p_o);
+  elsif p_k = 'r' then
+    v_on := ' on table ' || to_regclass(p_o)::text;
+  elsif p_k = 'S' then
+    v_on := ' on sequence ' || to_regclass(p_o)::text;
+  elsif p_k = 'c' then
+    v_on := ' on table ' || to_regclass(p_o)::text;
+    v_col := format(' (%I)', p_c);
+  elsif p_k = 'f' then
+    v_on := ' on routine ' || to_regprocedure(p_o)::text;
+  elsif p_k = 'd' then
+    v_pre := format('alter default privileges for role %I%s ',
+                    (select pg_catalog.pg_get_userbyid(c.relowner) from pg_catalog.pg_class c
+                      where c.oid = 'private.restore_extras'::regclass),
+                    case when p_o <> '' then format(' in schema %I', p_o) else '' end);
+    v_on := ' on ' || case p_c when 'r' then 'tables' when 'S' then 'sequences' when 'f' then 'functions' when 'T' then 'types' end;
+  end if;
+  if v_on is null then
+    return;
+  end if;
+  for v_who in select u.k from (select jsonb_object_keys(p_now) as k union select jsonb_object_keys(p_saved)) u order by 1 loop
+    v_to := case when v_who = 'PUBLIC' then 'public' else format('%I', v_who) end;
+    v_now := coalesce(string_to_array(p_now ->> v_who, '+'), '{}');
+    v_saved := coalesce(string_to_array(p_saved ->> v_who, '+'), '{}');
+    v_rev := '{}'; v_opt := '{}'; v_gr := '{}'; v_gro := '{}';
+    foreach v_p in array v_now loop
+      v_base := rtrim(v_p, '*');
+      if v_p = any (v_saved) or (v_base || '*') = any (v_saved) then
+        null;                                     -- saved as it is, or saved with a grant option (given below)
+      elsif v_base = any (v_saved) then
+        v_opt := v_opt || (v_base || v_col);      -- only the grant option goes
+      else
+        v_rev := v_rev || (v_base || v_col);
+      end if;
+    end loop;
+    foreach v_p in array v_saved loop
+      v_base := rtrim(v_p, '*');
+      if v_p = any (v_now) or (v_p = v_base and (v_base || '*') = any (v_now)) then
+        null;
+      elsif v_p = v_base then
+        v_gr := v_gr || (v_base || v_col);
+      else
+        v_gro := v_gro || (v_base || v_col);
+      end if;
+    end loop;
+    if cardinality(v_rev) > 0 then
+      return next v_pre || 'revoke ' || array_to_string(v_rev, ', ') || v_on || ' from ' || v_to;
+    end if;
+    if cardinality(v_opt) > 0 then
+      return next v_pre || 'revoke grant option for ' || array_to_string(v_opt, ', ') || v_on || ' from ' || v_to;
+    end if;
+    if cardinality(v_gr) > 0 then
+      return next v_pre || 'grant ' || array_to_string(v_gr, ', ') || v_on || ' to ' || v_to;
+    end if;
+    if cardinality(v_gro) > 0 then
+      return next v_pre || 'grant ' || array_to_string(v_gro, ', ') || v_on || ' to ' || v_to || ' with grant option';
+    end if;
+  end loop;
+end $$;
+comment on function private.restore_acl_statements(text, text, text, jsonb, jsonb) is
+  'Migration 87, migration owner only: the revoke and grant statements that take an object (k, o, c as private.restore_acl_now takes them) from the privileges p_now to p_saved. Runs nothing.';
+
+-- A few counts a restored database must show again: what the schema file and the data file bring
+-- back (tables, functions, policies and triggers of ours, the tables sent to Realtime, scheduled
+-- jobs, buckets) and the extensions. Counts and extension names only, never a row. Objects that
+-- belong to an extension are left out: their number goes with the extension's version.
+create or replace function private.restore_counts()
+returns jsonb language plpgsql stable set search_path = '' as $$
+declare
+  v jsonb;
+  n bigint;
+begin
+  v := jsonb_build_object(
+    'tables', (select count(*) from pg_catalog.pg_class c join pg_catalog.pg_namespace s on s.oid = c.relnamespace
+                where s.nspname in ('public', 'private') and c.relkind in ('r', 'p')
+                  and not exists (select 1 from pg_catalog.pg_depend d
+                                   where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e')),
+    'functions', (select count(*) from pg_catalog.pg_proc p join pg_catalog.pg_namespace s on s.oid = p.pronamespace
+                   where s.nspname in ('public', 'private')
+                     and not exists (select 1 from pg_catalog.pg_depend d
+                                      where d.classid = 'pg_catalog.pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')),
+    'policies', (select count(*) from pg_catalog.pg_policy p join pg_catalog.pg_class c on c.oid = p.polrelid
+                   join pg_catalog.pg_namespace s on s.oid = c.relnamespace
+                  where s.nspname in ('public', 'private')),
+    'triggers', (select count(*) from pg_catalog.pg_trigger t join pg_catalog.pg_class c on c.oid = t.tgrelid
+                   join pg_catalog.pg_namespace s on s.oid = c.relnamespace
+                  where s.nspname in ('public', 'private') and not t.tgisinternal),
+    'realtime_tables', (select count(*) from pg_catalog.pg_publication_tables t where t.pubname = 'supabase_realtime'),
+    'extensions', (select coalesce(jsonb_agg(e.extname order by e.extname), '[]'::jsonb) from pg_catalog.pg_extension e));
+  if to_regclass('cron.job') is not null then
+    select count(*) into n from cron.job;
+    v := v || jsonb_build_object('cron_jobs', n);
+  end if;
+  if to_regclass('storage.buckets') is not null then
+    select count(*) into n from storage.buckets;
+    v := v || jsonb_build_object('buckets', n);
+  end if;
+  return v;
+end $$;
+comment on function private.restore_counts() is
+  'Migration 87, migration owner only: counts of tables, functions, policies and triggers in the public and private schemas (extension members left out), tables in the supabase_realtime publication, pg_cron jobs and storage buckets, and the extension names. Saved by restore_extras_refresh, compared by restore_check.';
+
+-- The generated secrets: 32 random bytes each, made by a migration and read from the vault by
+-- both sides every time (the database sends them in a header, the Edge Function checks them
+-- through a *_verify_secret function), so a new value needs no other change. One exception a
+-- person notices: unsubscribe links in emails sent before a restore were signed with the old
+-- notify_unsubscribe_secret and stop working.
+create or replace function private.restore_generated_secrets()
+returns table (name text, note text) language sql immutable set search_path = '' as $$
+  values ('import_feed_secret',        'Shared secret between pg_cron and the import-feed Edge Function (D-037)'),
+         ('collector_secret',          'Shared secret between the collector jobs and the collector Edge Function (D-040, D-041)'),
+         ('image_guard_secret',        'Shared secret between the database and the image-guard Edge Function (migration 52)'),
+         ('notify_unsubscribe_secret', 'Signs the unsubscribe links in notification emails (migration 55)'),
+         ('notify_worker_secret',      'Shared secret between the database and the send-notifications Edge Function (migration 55)'),
+         ('stripe_dispatch_secret',    'Shared secret between the database and the stripe-checkout Edge Function (migration 60)'),
+         ('recs_embed_secret',         'Shared secret between the database and the recs-embed Edge Function (migration 67)'),
+         ('scorecard_secret',          'Shared secret between the database and the weekly-scorecard Edge Function (migration 67)'),
+         ('account_deletion_secret',   'Shared secret between the database and the delete-account sweep (migration 77)');
+$$;
+comment on function private.restore_generated_secrets() is
+  'Migration 87, migration owner only: the vault secrets the migrations generate (name and description). private.restore_repair() makes the missing ones; the test checks the list against the functions that read the vault.';
+
+-- A restored copy that restore_repair() has not seen: the row is here (it came with the data)
+-- and the vault holds none of the generated secrets (a dump has no vault rows), or there is no
+-- vault at all. Every database built by the migrations has all of them, so this is never true
+-- on a healthy one. There the catalogs lack the very things the row describes, so nothing may
+-- overwrite it.
+create or replace function private.restore_is_unrepaired()
+returns boolean language plpgsql stable set search_path = '' as $$
+begin
+  if not exists (select 1 from private.restore_extras e where e.id = 1) then
+    return false;
+  end if;
+  if to_regclass('vault.secrets') is null then
+    return true;
+  end if;
+  return not exists (select 1 from vault.secrets s
+                      where s.name in (select g.name from private.restore_generated_secrets() g));
+end $$;
+comment on function private.restore_is_unrepaired() is
+  'Migration 87, migration owner only: true on a restored copy that private.restore_repair() has not been run on (private.restore_extras has its row and the vault holds none of the generated secrets, or there is no vault).';
+
+create or replace function private.restore_extras_refresh()
+returns jsonb language plpgsql set search_path = '' as $$
+declare
+  v_objects jsonb;
+  v_acls    jsonb;
+  v_migs    jsonb := '[]'::jsonb;
+begin
+  if private.restore_is_unrepaired() then
+    return jsonb_build_object('kept', true, 'why', 'not_repaired');
+  end if;
+  if exists (select 1 from private.restore_extras e where e.id = 1 and jsonb_array_length(e.pending) > 0) then
+    return jsonb_build_object('kept', true, 'why', 'pending');
+  end if;
+  v_objects := private.restore_extras_scan();
+  v_acls := private.restore_acl_scan();
+  if to_regclass('supabase_migrations.schema_migrations') is not null then
+    -- to_jsonb: the name column is the CLI's and may be missing on an old history table.
+    execute $q$select coalesce(jsonb_agg(jsonb_build_object('version', h.version, 'name', to_jsonb(h) ->> 'name')
+                                         order by h.version), '[]'::jsonb)
+                 from supabase_migrations.schema_migrations h$q$ into v_migs;
+  end if;
+  insert into private.restore_extras (id, made_at, objects, acls, migrations, expect)
+  values (1, now(), v_objects, v_acls, v_migs, private.restore_counts())
+    on conflict (id) do update
+       set made_at = excluded.made_at, objects = excluded.objects, acls = excluded.acls,
+           migrations = excluded.migrations, expect = excluded.expect;
+  return jsonb_build_object('kept', false, 'objects', jsonb_array_length(v_objects),
+                            'privileges', jsonb_array_length(v_acls), 'migrations', jsonb_array_length(v_migs));
+end $$;
+comment on function private.restore_extras_refresh() is
+  'Migration 87, migration owner only (pg_cron nightly, backup.yml before it dumps): rewrites private.restore_extras from the catalogs, the migration history and private.restore_counts(). Returns {kept: false, objects, privileges, migrations}, or {kept: true, why} with nothing written: not_repaired on a restored copy before private.restore_repair(), pending while the last repair left something unmade (run it again; to give one up, set pending to ''[]'').';
+
+-- ---------------------------------------------------------------------------
+-- 2. The repair, run once after a restore
+-- ---------------------------------------------------------------------------
+create or replace function private.restore_repair()
+returns jsonb language plpgsql set search_path = '' as $$
+declare
+  v_row      private.restore_extras%rowtype;
+  v_restored boolean := private.restore_is_unrepaired();
+  v_o        jsonb;
+  v_rel      regclass;
+  v_s        record;
+  v_ok       boolean;
+  v_pol      integer := 0;
+  v_trg      integer := 0;
+  v_wait     integer := 0;
+  v_sec      integer := 0;
+  v_mig      integer := 0;
+  v_cron     integer;
+  v_reload   boolean := false;
+  v_bad      jsonb := '[]'::jsonb;
+  v_sec_bad  text[] := '{}';
+  v_hist_err text;
+  v_col      text;
+  v_a        jsonb;
+  v_now      jsonb;
+  v_stmt     text;
+  v_acl      integer := 0;
+  v_acl_gone integer := 0;
+begin
+  select * into v_row from private.restore_extras e where e.id = 1;
+  if not found then
+    raise exception 'private.restore_extras is empty: this database was not restored from a backup made after migration 87'
+      using errcode = 'no_data_found';
+  end if;
+
+  -- 0. Privileges, first: until this is done a restored copy is open (see the header). Each
+  --    object whose privileges differ from the saved ones is taken back to them, all of its
+  --    statements or none; one that stays different is kept in pending with the error's code.
+  --    An object the row knows and this database does not have is counted and left. Columns
+  --    come last: taking a privilege from a table takes the same one from each of its columns,
+  --    so a column's own grants are only safe to compare once its table is done.
+  for v_a in select x.value from jsonb_array_elements(v_row.acls) with ordinality x(value, n)
+              order by (x.value ->> 'k' = 'c'), x.n loop
+    v_now := private.restore_acl_now(v_a ->> 'k', v_a ->> 'o', v_a ->> 'c');
+    if v_now is null then
+      v_acl_gone := v_acl_gone + 1;
+    elsif v_now <> v_a -> 'a' then
+      begin
+        for v_stmt in select t from private.restore_acl_statements(v_a ->> 'k', v_a ->> 'o', v_a ->> 'c', v_now, v_a -> 'a') t loop
+          execute v_stmt;
+        end loop;
+        if private.restore_acl_now(v_a ->> 'k', v_a ->> 'o', v_a ->> 'c') is distinct from v_a -> 'a' then
+          raise exception 'unchanged' using errcode = 'insufficient_privilege';
+        end if;
+        v_acl := v_acl + 1;
+      exception when others then
+        v_bad := v_bad || jsonb_build_array(jsonb_build_object(
+          'kind', 'privileges', 'name', concat_ws(' ', v_a ->> 'k', v_a ->> 'o', v_a ->> 'c'), 'error', sqlstate));
+      end;
+    end if;
+  end loop;
+
+  -- 1. Triggers and policies: only the missing ones, each by the statement saved for it. An
+  --    object whose table is not in this database is counted and left (a local stack started
+  --    without Realtime has no realtime.messages); on a hosted project that count must be 0. One
+  --    that cannot be made is kept in pending with the error's code, and the rest go on.
+  for v_o in select x.value from jsonb_array_elements(v_row.objects) x loop
+    v_rel := to_regclass(format('%I.%I', v_o ->> 'schema', v_o ->> 'table'));
+    if v_rel is null then
+      v_wait := v_wait + 1;
+    elsif v_o ->> 'kind' = 'policy' and (v_o ->> 'sql') ~ '^create policy ' then
+      if not exists (select 1 from pg_catalog.pg_policy p
+                      where p.polrelid = v_rel and p.polname = v_o ->> 'name') then
+        begin
+          execute v_o ->> 'sql';
+          v_pol := v_pol + 1;
+        exception when others then
+          v_bad := v_bad || jsonb_build_array(v_o || jsonb_build_object('error', sqlstate));
+        end;
+      end if;
+    elsif v_o ->> 'kind' = 'trigger' and (v_o ->> 'sql') ~ '^CREATE (CONSTRAINT )?TRIGGER ' then
+      if not exists (select 1 from pg_catalog.pg_trigger t
+                      where t.tgrelid = v_rel and t.tgname = v_o ->> 'name' and not t.tgisinternal) then
+        begin
+          execute v_o ->> 'sql';
+          if v_o ->> 'enabled' in ('D', 'A', 'R') then
+            execute format('alter table %s %s trigger %I', v_rel,
+                           case v_o ->> 'enabled' when 'D' then 'disable' when 'A' then 'enable always'
+                                                  else 'enable replica' end,
+                           v_o ->> 'name');
+          end if;
+          v_trg := v_trg + 1;
+        exception when others then
+          v_bad := v_bad || jsonb_build_array(v_o || jsonb_build_object('error', sqlstate));
+        end;
+      end if;
+    else
+      v_bad := v_bad || jsonb_build_array(v_o || jsonb_build_object('error', 'not a policy or a trigger'));
+    end if;
+  end loop;
+
+  -- 2. The generated secrets: made when missing. One that is there but cannot be read (a copy
+  --    made by other means, with rows encrypted under another project's key) is made anew: it
+  --    is of no use, and both sides read the new value from here. One that cannot be made is
+  --    named with the error's code, and restore_check() names it too.
+  if to_regclass('vault.secrets') is not null then
+    for v_s in select g.name, g.note from private.restore_generated_secrets() g loop
+      begin
+        select d.decrypted_secret is not null into v_ok from vault.decrypted_secrets d where d.name = v_s.name;
+        v_ok := coalesce(v_ok, false);
+      exception when others then
+        v_ok := false;
+      end;
+      if not v_ok then
+        begin
+          delete from vault.secrets x where x.name = v_s.name;
+          perform vault.create_secret(encode(extensions.gen_random_bytes(32), 'hex'), v_s.name, v_s.note);
+          v_sec := v_sec + 1;
+        exception when others then
+          v_sec_bad := v_sec_bad || format('%s: %s', v_s.name, sqlstate);
+        end;
+      end if;
+    end loop;
+  end if;
+
+  -- 3. The migration history, in the shape the Supabase CLI makes it (version, statements, name).
+  --    Only versions it lacks are added. Migrations applied after the row was last written are
+  --    not in it and run again on the next push; every migration here can be run twice.
+  if jsonb_array_length(v_row.migrations) > 0 then
+    begin
+      if to_regclass('supabase_migrations.schema_migrations') is null then
+        if not exists (select 1 from pg_catalog.pg_namespace n where n.nspname = 'supabase_migrations') then
+          execute 'create schema supabase_migrations';
+        end if;
+        execute 'create table supabase_migrations.schema_migrations (version text not null primary key)';
+      end if;
+      foreach v_col in array array['statements text[]', 'name text'] loop
+        if not exists (select 1 from pg_catalog.pg_attribute a
+                        where a.attrelid = 'supabase_migrations.schema_migrations'::regclass
+                          and a.attname = split_part(v_col, ' ', 1) and not a.attisdropped) then
+          execute 'alter table supabase_migrations.schema_migrations add column ' || v_col;
+        end if;
+      end loop;
+      execute $q$insert into supabase_migrations.schema_migrations (version, name)
+                 select m ->> 'version', m ->> 'name' from jsonb_array_elements($1) m
+                  where m ->> 'version' ~ '^[0-9]{1,20}$'
+                 on conflict (version) do nothing$q$ using v_row.migrations;
+      get diagnostics v_mig = row_count;
+    exception when others then
+      v_mig := 0;
+      v_hist_err := sqlstate;
+    end;
+  end if;
+
+  -- 4. pg_cron keeps its jobs in memory and reads cron.job again only when told. A data restore
+  --    loads that table with triggers off, so nothing told it: without this no job would run
+  --    until the project is restarted. cron.alter_job tells it, whatever it is asked to set; it
+  --    only takes a job of the caller's own, so cron_reloaded is false when there is none.
+  if to_regclass('cron.job') is not null then
+    select count(*) into v_cron from cron.job;
+    begin
+      perform cron.alter_job(j.jobid, active := j.active)
+         from (select c.jobid, c.active from cron.job c where c.username = current_user order by c.jobid limit 1) j;
+      v_reload := found;
+    exception when others then
+      v_reload := false;
+    end;
+  end if;
+
+  update private.restore_extras e set pending = v_bad where e.id = 1 and e.pending is distinct from v_bad;
+
+  return jsonb_build_object(
+    'restored_copy', v_restored, 'saved_at', v_row.made_at,
+    'privileges_set', v_acl, 'privileges_not_here', v_acl_gone,
+    'policies_made', v_pol, 'triggers_made', v_trg, 'tables_missing', v_wait,
+    'not_made', (select coalesce(jsonb_agg(case when b ->> 'kind' = 'privileges'
+                                                then format('privileges of %s: %s', b ->> 'name', b ->> 'error')
+                                                else format('%s %s on %s.%s: %s', b ->> 'kind', b ->> 'name', b ->> 'schema',
+                                                            b ->> 'table', b ->> 'error') end), '[]'::jsonb)
+                   from jsonb_array_elements(v_bad) b),
+    'secrets_made', v_sec, 'secrets_failed', to_jsonb(v_sec_bad),
+    'migrations_recorded', v_mig, 'history_error', v_hist_err,
+    'cron_jobs', v_cron, 'cron_reloaded', v_reload);
+end $$;
+comment on function private.restore_repair() is
+  'Migration 87, migration owner only, run right after a restore, in the same transaction (docs/ops/backup-restore.md): sets the privileges on everything in public and private back to the saved ones, makes the triggers and policies of private.restore_extras that are missing, the generated vault secrets that are missing or unreadable, records the saved migration versions as applied and makes pg_cron reload. Makes nothing that exists. Returns counts and names, never a secret: {restored_copy, saved_at, privileges_set, privileges_not_here, policies_made, triggers_made, tables_missing, not_made, secrets_made, secrets_failed, migrations_recorded, history_error, cron_jobs, cron_reloaded}. What it could not make or set is named in not_made with the error''s code and kept in pending for the next run; a secret or the history that could not be written is named in secrets_failed or history_error and the rest still goes on. Then run private.restore_check().';
+
+-- Does this database have everything the saved row describes? problems names what it lacks:
+-- privileges that differ, objects, secrets (by name), unrecorded migrations (a number) and
+-- counts that are lower than saved. notes says what a person still has to give again. Never a
+-- value.
+create or replace function private.restore_check()
+returns jsonb language plpgsql stable set search_path = '' as $$
+declare
+  v_row  private.restore_extras%rowtype;
+  v_now  jsonb := private.restore_counts();
+  v_o    jsonb;
+  v_rel  regclass;
+  v_s    record;
+  v_k    record;
+  v_ok   boolean;
+  v_n    integer;
+  v_bad  text[] := '{}';
+  v_note text[] := '{}';
+  v_a    jsonb;
+  v_acl  jsonb;
+  v_diff integer := 0;
+  v_gone integer := 0;
+  v_some text[] := '{}';
+begin
+  select * into v_row from private.restore_extras e where e.id = 1;
+  if not found then
+    return jsonb_build_object('ok', false, 'problems', jsonb_build_array('private.restore_extras is empty'),
+                              'notes', '[]'::jsonb);
+  end if;
+  -- Privileges: every object the row knows has exactly the saved ones.
+  for v_a in select x.value from jsonb_array_elements(v_row.acls) x loop
+    v_acl := private.restore_acl_now(v_a ->> 'k', v_a ->> 'o', v_a ->> 'c');
+    if v_acl is null then
+      v_gone := v_gone + 1;
+    elsif v_acl <> v_a -> 'a' then
+      v_diff := v_diff + 1;
+      if v_diff <= 5 then
+        v_some := v_some || concat_ws(' ', v_a ->> 'k', v_a ->> 'o', v_a ->> 'c');
+      end if;
+    end if;
+  end loop;
+  if v_diff > 0 then
+    v_bad := v_bad || format('privileges differ from the saved ones on %s objects (%s%s)', v_diff,
+                             array_to_string(v_some, ', '), case when v_diff > 5 then ', ...' else '' end);
+  end if;
+  if v_gone > 0 then
+    v_note := v_note || format('%s objects the row holds privileges for are not here', v_gone);
+  end if;
+  for v_o in select x.value from jsonb_array_elements(v_row.objects) x loop
+    v_rel := to_regclass(format('%I.%I', v_o ->> 'schema', v_o ->> 'table'));
+    if v_rel is null then
+      v_note := v_note || format('no table %s.%s here, so %s %s was not made', v_o ->> 'schema', v_o ->> 'table',
+                                 v_o ->> 'kind', v_o ->> 'name');
+    elsif v_o ->> 'kind' = 'policy' then
+      if not exists (select 1 from pg_catalog.pg_policy p where p.polrelid = v_rel and p.polname = v_o ->> 'name') then
+        v_bad := v_bad || format('missing policy %s on %s.%s', v_o ->> 'name', v_o ->> 'schema', v_o ->> 'table');
+      end if;
+    elsif not exists (select 1 from pg_catalog.pg_trigger t
+                       where t.tgrelid = v_rel and t.tgname = v_o ->> 'name' and not t.tgisinternal) then
+      v_bad := v_bad || format('missing trigger %s on %s.%s', v_o ->> 'name', v_o ->> 'schema', v_o ->> 'table');
+    end if;
+  end loop;
+
+  if to_regclass('vault.secrets') is null then
+    v_bad := v_bad || 'no vault here'::text;
+  else
+    for v_s in select g.name from private.restore_generated_secrets() g loop
+      begin
+        select d.decrypted_secret is not null into v_ok from vault.decrypted_secrets d where d.name = v_s.name;
+        v_ok := coalesce(v_ok, false);
+      exception when others then
+        v_ok := false;
+      end;
+      if not v_ok then
+        v_bad := v_bad || ('missing or unreadable vault secret ' || v_s.name);
+      end if;
+    end loop;
+    -- What a person gives again (never made here).
+    if not exists (select 1 from vault.secrets s where s.name = 'import_feed_url') then
+      v_note := v_note || 'import_feed_url is not set: public.import_set_function_url (migrate.yml writes it on a push)'::text;
+    end if;
+    if not exists (select 1 from vault.secrets s where s.name = 'github_actions_token') then
+      v_note := v_note || 'no github_actions_token: production''s job starts need it (docs/ops/runbooks.md section 10)'::text;
+    end if;
+    if to_regclass('public.feed_sources') is not null then
+      select count(*) into v_n from public.feed_sources f
+       where f.origin = 'organizer' and f.kind = 'eventbrite' and f.organizer_id is not null
+         and f.organizer_stopped_at is null
+         and not exists (select 1 from vault.secrets s where s.name = 'eventbrite:' || f.organizer_id::text);
+      if v_n > 0 then
+        v_note := v_note || format('%s connected Eventbrite sources have no token here: their organizers connect again', v_n);
+      end if;
+    end if;
+  end if;
+
+  if jsonb_array_length(v_row.migrations) > 0 then
+    if to_regclass('supabase_migrations.schema_migrations') is null then
+      v_bad := v_bad || format('no migration history here (%s versions saved)', jsonb_array_length(v_row.migrations));
+    else
+      execute $q$select count(*) from jsonb_array_elements($1) m
+                  where not exists (select 1 from supabase_migrations.schema_migrations h
+                                     where h.version = m ->> 'version')$q$ into v_n using v_row.migrations;
+      if v_n > 0 then
+        v_bad := v_bad || format('%s saved migration versions are not recorded here', v_n);
+      end if;
+    end if;
+  end if;
+
+  -- Fewer than the row saved: something did not come back. More: this database has gained
+  -- something since (a platform default, a job scheduled after the copy), which is only said.
+  for v_k in select e.key, e.value from jsonb_each(v_row.expect) e
+              where e.key <> 'extensions' and jsonb_typeof(e.value) = 'number' loop
+    if not (v_now ? v_k.key) then
+      v_bad := v_bad || format('%s: none here, %s saved', v_k.key, v_k.value);
+    elsif (v_now ->> v_k.key)::numeric < (v_k.value #>> '{}')::numeric then
+      v_bad := v_bad || format('%s: %s here, %s saved', v_k.key, v_now -> v_k.key, v_k.value);
+    elsif (v_now ->> v_k.key)::numeric > (v_k.value #>> '{}')::numeric then
+      v_note := v_note || format('%s: %s here, %s saved', v_k.key, v_now -> v_k.key, v_k.value);
+    end if;
+  end loop;
+  for v_k in select x.value #>> '{}' as ext
+               from jsonb_array_elements(coalesce(v_row.expect -> 'extensions', '[]'::jsonb)) x loop
+    if not (v_now -> 'extensions') ? v_k.ext then
+      v_bad := v_bad || ('missing extension ' || v_k.ext);
+    end if;
+  end loop;
+
+  v_note := v_note || format('this database calls itself %s (public.set_project_url)',
+                             coalesce((select m.value from public.meta m where m.key = 'project_url'), 'nothing'));
+  return jsonb_build_object('ok', cardinality(v_bad) = 0, 'problems', to_jsonb(v_bad), 'notes', to_jsonb(v_note),
+                            'saved_at', v_row.made_at, 'unrepaired', private.restore_is_unrepaired(),
+                            'pending', jsonb_array_length(v_row.pending));
+end $$;
+comment on function private.restore_check() is
+  'Migration 87, migration owner only: compares this database with private.restore_extras. Returns {ok, problems, notes, saved_at, unrepaired, pending}: problems names the number of objects whose privileges differ from the saved ones (and the first five), each missing trigger, policy, generated vault secret or extension, the number of unrecorded migrations and each count that is lower than saved; notes lists each count that is higher, what could not be made because its table is not in this database, what a person gives again (import_feed_url, the GitHub token, Eventbrite connections) and the address in meta.project_url. Names and counts only.';
+
+-- ---------------------------------------------------------------------------
+-- 3. Image links move with the project address
+-- ---------------------------------------------------------------------------
+-- p_url moved from under p_from to under p_to (meta.project_url must already be the new
+-- address), or null when it does not move: it is not under p_from, the image guard has refused
+-- its object, or (p_strict, for a column with a guard) the result is not a public object URL
+-- of this project's Storage as public.is_own_storage_url knows them.
+create or replace function private.moved_image_url(p_url text, p_from text, p_to text, p_strict boolean)
+returns text language plpgsql stable set search_path = '' as $$
+declare
+  v_new    text;
+  v_bucket text;
+  v_path   text;
+begin
+  if p_url is null or p_from is null or p_to is null or left(p_url, char_length(p_from)) <> p_from then
+    return null;
+  end if;
+  v_new := p_to || substr(p_url, char_length(p_from) + 1);
+  select o.bucket, o.path into v_bucket, v_path from public.storage_object_from_url(v_new) o;
+  if v_bucket is null then
+    return case when p_strict then null else v_new end;
+  end if;
+  if exists (select 1 from public.image_hashes h
+              where h.bucket = v_bucket and h.path = v_path and h.status in ('blocked', 'unreadable')) then
+    return null;
+  end if;
+  return v_new;
+end $$;
+comment on function private.moved_image_url(text, text, text, boolean) is
+  'Migration 87, migration owner only (public.set_project_url): p_url with the prefix p_from replaced by p_to, or null when it does not move: not under p_from, its object blocked or unreadable (image_hashes), or, with p_strict, not a public object URL of this project''s Storage.';
+
+-- Rebuilt from migration 22. Written by migrate.yml for each project after the push (it knows the
+-- project ref); also accepts a local stack URL. Only the migration owner can call it.
+create or replace function public.set_project_url(p_url text)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare
+  v_url   text := rtrim(btrim(coalesce(p_url, '')), '/');
+  -- Migration 87
+  v_old   text;
+  v_from  text;
+  v_to    text;
+  v_n     bigint;
+  v_moved bigint := 0;
+begin
+  if v_url !~ '^https://[a-z0-9]{20}\.supabase\.co$' and v_url !~ '^http://(127\.0\.0\.1|localhost):[0-9]{2,5}$' then
+    raise exception 'invalid_project_url' using errcode = 'check_violation';
+  end if;
+  -- Migration 87: the address this database had until now.
+  select nullif(m.value, '') into v_old from public.meta m where m.key = 'project_url';
+  insert into public.meta (key, value) values ('project_url', v_url)
+    on conflict (key) do update set value = excluded.value, updated_at = now();
+  -- Migration 87: a copy restored into another project still holds the address of the project it
+  -- came from, and every stored image link starts with it. The files are copied to the same
+  -- bucket and path (docs/ops/backup-restore.md), so those links move to the new address; before
+  -- this they were all cleared as foreign. The six columns are the ones with the image guard's
+  -- trigger; the test fails when a seventh appears. Never moved: a link to an object the image
+  -- guard has refused. In the three columns that also have a guard of their own (profile photo,
+  -- event and series cover) a link moves only when that guard and the column's check accept the
+  -- result, so no statement here can be refused; what stays behind there is foreign and is
+  -- cleared below, as before. The other three (hub, chapter, coach photo) take any link under
+  -- the old address.
+  if v_old is not null and v_old <> v_url then
+    v_from := v_old || '/storage/v1/object/public/';
+    v_to := v_url || '/storage/v1/object/public/';
+    with m as (select p.id, private.moved_image_url(p.avatar_url, v_from, v_to, true) as u
+                 from public.profiles p where left(p.avatar_url, char_length(v_from)) = v_from)
+    update public.profiles p set avatar_url = m.u from m
+     where p.id = m.id and m.u is not null and public.is_own_storage_url(m.u, 'avatars', p.id);
+    get diagnostics v_n = row_count;
+    v_moved := v_moved + v_n;
+    with m as (select e.id, private.moved_image_url(e.cover_url, v_from, v_to, true) as u
+                 from public.events e where left(e.cover_url, char_length(v_from)) = v_from)
+    update public.events e set cover_url = m.u from m
+     where e.id = m.id and m.u is not null and m.u ~ '^https://' and char_length(m.u) <= 500;
+    get diagnostics v_n = row_count;
+    v_moved := v_moved + v_n;
+    with m as (select s.id, private.moved_image_url(s.cover_url, v_from, v_to, true) as u
+                 from public.event_series s where left(s.cover_url, char_length(v_from)) = v_from)
+    update public.event_series s set cover_url = m.u from m
+     where s.id = m.id and m.u is not null and m.u ~ '^https://' and char_length(m.u) <= 500;
+    get diagnostics v_n = row_count;
+    v_moved := v_moved + v_n;
+    with m as (select h.id, private.moved_image_url(h.cover_url, v_from, v_to, false) as u
+                 from public.hubs h where left(h.cover_url, char_length(v_from)) = v_from)
+    update public.hubs h set cover_url = m.u from m where h.id = m.id and m.u is not null;
+    get diagnostics v_n = row_count;
+    v_moved := v_moved + v_n;
+    with m as (select c.id, private.moved_image_url(c.cover_url, v_from, v_to, false) as u
+                 from public.hub_chapters c where left(c.cover_url, char_length(v_from)) = v_from)
+    update public.hub_chapters c set cover_url = m.u from m where c.id = m.id and m.u is not null;
+    get diagnostics v_n = row_count;
+    v_moved := v_moved + v_n;
+    with m as (select c.id, private.moved_image_url(c.url, v_from, v_to, false) as u
+                 from public.coach_photos c where left(c.url, char_length(v_from)) = v_from)
+    update public.coach_photos c set url = m.u from m where c.id = m.id and m.u is not null;
+    get diagnostics v_n = row_count;
+    v_moved := v_moved + v_n;
+  end if;
+  return public.clear_foreign_image_urls() || jsonb_build_object('moved', v_moved);
+end $$;
+
+comment on function public.set_project_url(text) is
+  'Migration owner only (migrate.yml). Stores this project''s base URL in meta.project_url, the root of the only image URLs accepted. Migration 87: image links under the address stored before (a copy restored into another project) move to the new one; then stored image URLs outside it are cleared. Returns the cleared row counts per table and moved, the number of links moved.';
+
+-- ---------------------------------------------------------------------------
+-- 4. Schedule, first write, privileges and version stamp
+-- ---------------------------------------------------------------------------
+-- Nightly, before the backup's nominal 03:41 UTC; backup.yml asks again right before it dumps.
+do $$
+begin
+  if to_regclass('cron.job') is null then
+    raise notice 'pg_cron is not installed; restore-extras-refresh not scheduled';
+  else
+    if exists (select 1 from cron.job where jobname = 'restore-extras-refresh') then
+      perform cron.unschedule('restore-extras-refresh');
+    end if;
+    perform cron.schedule('restore-extras-refresh', '33 3 * * *', 'select private.restore_extras_refresh()');
+  end if;
+end $$;
+
+revoke all on function private.restore_extras_scan() from public, anon, authenticated, service_role;
+revoke all on function private.restore_acl(aclitem[], oid) from public, anon, authenticated, service_role;
+revoke all on function private.restore_acl_now(text, text, text) from public, anon, authenticated, service_role;
+revoke all on function private.restore_acl_scan() from public, anon, authenticated, service_role;
+revoke all on function private.restore_acl_statements(text, text, text, jsonb, jsonb) from public, anon, authenticated, service_role;
+revoke all on function private.restore_counts() from public, anon, authenticated, service_role;
+revoke all on function private.restore_generated_secrets() from public, anon, authenticated, service_role;
+revoke all on function private.restore_is_unrepaired() from public, anon, authenticated, service_role;
+revoke all on function private.restore_extras_refresh() from public, anon, authenticated, service_role;
+revoke all on function private.restore_repair() from public, anon, authenticated, service_role;
+revoke all on function private.restore_check() from public, anon, authenticated, service_role;
+revoke all on function private.moved_image_url(text, text, text, boolean) from public, anon, authenticated, service_role;
+revoke all on function public.set_project_url(text) from public, anon, authenticated, service_role;
+
+-- The first row. After the schedule above, so the count of jobs it saves has this one.
+select private.restore_extras_refresh();
+
+insert into public.meta (key, value) values ('schema_version', '2.83')
+  on conflict (key) do update set value = excluded.value, updated_at = now()
+  where string_to_array(public.meta.value, '.')::int[] < array[2, 83];

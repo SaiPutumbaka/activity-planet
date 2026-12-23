@@ -92,3 +92,4 @@ organizer_signups.sql
 organizer_signup_alerts.sql
 alert_rules.sql
 job_starts.sql
+restore_support.sql
