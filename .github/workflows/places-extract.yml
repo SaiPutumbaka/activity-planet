@@ -21,10 +21,13 @@ name: Places extract
 #     at its time (migration 86: GitHub starts schedules hours late). It decides exactly as the
 #     schedule, variable included, and ignores the other inputs.
 #   One budget a night: the schedule above still fires, hours after the database's start. Before
-#   a scheduled run of either kind reads the queue it asks the database whether tonight's start
-#   already ran well (private.ops_job_ran_on_time) and, if so, stands down: nothing is built or
-#   downloaded and no run is recorded. If the question cannot be answered the run goes ahead, and
-#   so does GitHub's own run when the database's start was refused or its run failed.
+#   that run of GitHub's own reads the queue it asks the database whether a run the database
+#   started since this run's scheduled time (the cron line below) ended well
+#   (private.ops_job_ran_since) and, if so, stands down: nothing is built or downloaded and no run
+#   is recorded. Anything else goes ahead: no such run, one that failed or never recorded, or a
+#   question that cannot be answered. The run the database starts never asks. Keep the database's
+#   time (job-start-places-extract, migration 86) at or after the cron time below: a run it
+#   started earlier than that is not counted, and both runs would spend a budget every night.
 #
 # Per-run budget (D-042 slice 2, design 5.1 and 7; dispatch inputs, the schedule uses the
 # defaults): at most 12 tiles, 6 Geofabrik files and 6 GB of downloads (every extract counts,
@@ -213,6 +216,7 @@ jobs:
             echo "target=$target"; echo "project_ref=$ref"; echo "region=$region"
             echo "post=$post"; echo "force=$force"; echo "allow_drop=$allow_drop"
             echo "kinds=$kinds"; echo "want=$want"; echo "starter=$starter"
+            echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "max_tiles=$max_tiles"; echo "max_downloads=$max_downloads"
             echo "max_download_gb=$max_download_gb"; echo "max_extract_gb=$max_extract_gb"
             echo "week=$(date -u +%G-W%V)"
@@ -271,9 +275,11 @@ jobs:
 
       # One budget a night (migration 86). GitHub's own schedule fires hours after the database
       # started tonight's run, and each run has a full budget (12 tiles, 6 Geofabrik files, 6 GB).
-      # So a scheduled run of either kind first asks the database whether tonight's start already
-      # ran well; if it did, this run takes an empty queue, every later step is skipped, and no
-      # run is recorded (the record is the first run's). Anything but a clear yes goes ahead.
+      # So GitHub's own scheduled run first asks the database whether a run the database started
+      # since this run's scheduled time ended well. If one did, this run takes an empty queue, so
+      # Resolve tiles finds no tiles and every step after it is skipped, and no run is recorded
+      # (the record is the first run's). Anything but a clear yes goes ahead, and the run the
+      # database starts never asks: it is the night's run.
       - name: Tiles queue
         id: queue
         if: steps.mode.outputs.post == 'true'
@@ -282,12 +288,26 @@ jobs:
           PROJECT_REF: ${{ steps.mode.outputs.project_ref }}
           KINDS: ${{ steps.mode.outputs.kinds }}
           STARTER: ${{ steps.mode.outputs.starter }}
+          SCHEDULE: ${{ github.event.schedule }}
         run: |
           mkdir -p work
-          if [ -n "$STARTER" ]; then
-            out=$(supabase db query --linked "select 'ONTIME:' || coalesce(private.ops_job_ran_on_time('places_extract'), false)::text as v" 2>/dev/null || true)
-            ran=$(printf '%s' "$out" | grep -oE 'ONTIME:(true|false)' | head -1 | cut -d: -f2 || true)
-            echo "scheduled run started by $STARTER; tonight's start already ran well: ${ran:-unknown}"
+          if [ "$STARTER" = "github" ]; then
+            # This run's scheduled time: the latest HH:MM UTC of the cron line that fired it
+            # (minute, hour and three stars), in seconds since 1970.
+            since=""; at=unknown
+            if [[ "$SCHEDULE" =~ ^([0-9]{1,2})\ ([0-9]{1,2})\ \*\ \*\ \*$ ]]; then
+              cron_m=${BASH_REMATCH[1]}; cron_h=${BASH_REMATCH[2]}
+              now=$(date -u +%s)
+              since=$(( now - now % 86400 + 10#$cron_h * 3600 + 10#$cron_m * 60 ))
+              if [ "$since" -gt "$now" ]; then since=$(( since - 86400 )); fi
+              at=$(printf '%02d:%02d UTC' "$(( 10#$cron_h ))" "$(( 10#$cron_m ))")
+            fi
+            ran=""
+            if [ -n "$since" ]; then
+              out=$(supabase db query --linked "select 'ONTIME:' || coalesce(private.ops_job_ran_since('places_extract', to_timestamp($since)), false)::text as v" 2>/dev/null || true)
+              ran=$(printf '%s' "$out" | grep -oE 'ONTIME:(true|false)' | head -1 | cut -d: -f2 || true)
+            fi
+            echo "GitHub's own scheduled run (its time: $at); a run the database started since then ended well: ${ran:-unknown}"
             if [ "$ran" = "true" ]; then
               echo "Standing down: one budget a night. Nothing is built and no run is recorded."
               echo '{"tiles": []}' > work/queue.json
@@ -565,8 +585,12 @@ jobs:
           PROJECT_REF: ${{ steps.mode.outputs.project_ref }}
           RUN_ID: ${{ steps.mode.outputs.run_id }}
           OUTCOME: ${{ job.status == 'success' && 'ok' || 'failed' }}
+          STARTED: ${{ steps.mode.outputs.started }}
+          STARTER: ${{ steps.mode.outputs.starter }}
         run: |
-          body=$(python3 -I -c 'import json,sys;print(json.dumps({"job": sys.argv[1], "run_id": sys.argv[2], "outcome": sys.argv[3]}))' places_extract "$RUN_ID" "$OUTCOME")
+          # When the run began and, for a scheduled run, who started it (github or database) go
+          # with the record: the stand-down in "Tiles queue" goes by them (ops_job_ran_since).
+          body=$(python3 -I -c 'import json,sys;a=sys.argv;r={"job":a[1],"run_id":a[2],"outcome":a[3]};r.update({"started_at":a[4]} if a[4] else {});r.update({"stats":{"starter":a[5]}} if a[5] else {});print(json.dumps(r))' places_extract "$RUN_ID" "$OUTCOME" "$STARTED" "$STARTER")
           curl -sS -o /dev/null -w 'runs record: HTTP %{http_code}\n' -X POST -H "Content-Type: application/json" \
             -H "x-collector-secret: $COLLECTOR_SECRET" -d "$body" \
             "https://$PROJECT_REF.supabase.co/functions/v1/collector/runs/record" || true

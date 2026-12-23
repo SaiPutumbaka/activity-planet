@@ -31,10 +31,10 @@
 --      run, discovery 10): a region is still collected once a UTC day, and
 --      the API and probe budgets are counted by the day in the database. Two
 --      jobs needed more. Places extract has a budget per run (12 tiles, 6
---      Geofabrik files, 6 GB) that is meant for the night, so its scheduled
---      runs first ask private.ops_job_ran_on_time('places_extract') and stand
---      down when the database's start of the last 23 hours already ran well
---      (places-extract.yml).
+--      Geofabrik files, 6 GB) that is meant for the night, so GitHub's own
+--      scheduled run first asks private.ops_job_ran_since('places_extract',
+--      its own scheduled time) and stands down when a run the database
+--      started since then ended well (places-extract.yml).
 --      And discovery is not started while its last run of the past 24 hours
 --      failed: a probe code that fails the gate then costs one gate run a day
 --      (GitHub's own late run) as before, not two. Backups, the monthly
@@ -385,29 +385,36 @@ comment on function private.ops_job_start(text) is
 -- GitHub's own schedule still fires, hours late, after the database started a job at its time.
 -- For most jobs the second run finds the work done or takes what the first left (see the
 -- header). Places extract spends a budget per run (12 tiles, 6 Geofabrik files, 6 GB) that is
--- meant for the night, so both of its scheduled runs ask this before they read the queue and
--- stand down on true (places-extract.yml, "Tiles queue"). True: the latest start the database
--- asked for in the last 23 hours has a good run of the job recorded since. The latest start,
--- not any: tonight's own run finds tonight's start with no run after it and goes ahead, whatever
--- last night's did. 23 hours and not 24, so that last night's start is out of sight before
--- tonight's time comes round: a run that asks a moment before tonight's start is recorded goes
--- ahead too. A start GitHub refused, or one whose run failed or never recorded, leaves it
--- false, so GitHub's own late run is then the retry.
-create or replace function private.ops_job_ran_on_time(p_job text)
-returns boolean language sql stable security definer set search_path = '' as $$
+-- meant for the night, so GitHub's own scheduled run asks this before it reads the queue and
+-- stands down on true (places-extract.yml, "Tiles queue"). It passes its own scheduled time
+-- (the latest 03:17 UTC), and the answer is true when the latest run of the job that the
+-- database started at or after that time ended ok or partial. A run says in its record who
+-- started it and when it began (stats.starter and started_at, posted by the workflow's last
+-- step); "the database" there is every run started with the input scheduled, which is how
+-- private.ops_job_start starts one. So only the fallback run can stand down, and only for a run
+-- that began after the fallback's own time and read the queue as it would have. A run by hand
+-- for a named region, last night's run, a failed run and a run that never recorded all leave it
+-- false, and the fallback is then the retry. The run the database starts never asks.
+-- The first form of this file (staging only) had private.ops_job_ran_on_time(text), which went
+-- by the database's record of its start and by any good run after it: a run by hand that ended
+-- after the start made both scheduled runs stand down. Dropped.
+drop function if exists private.ops_job_ran_on_time(text);
+create or replace function private.ops_job_ran_since(p_job text, p_since timestamptz)
+returns boolean language sql stable set search_path = '' as $$
   select coalesce((
-    select exists (select 1 from public.collector_job_runs j
-                    where j.job = (private.ops_job_plan(p_job) ->> 'runs_as')
-                      and j.outcome in ('ok', 'partial')
-                      and j.finished_at >= t.requested_at)
-      from private.ops_requests t
-     where t.kind = 'job_start' and t.target = p_job
-       and t.requested_at > now() - interval '23 hours'
-     order by t.requested_at desc, t.id desc
+    select j.outcome in ('ok', 'partial')
+      from public.collector_job_runs j
+     where j.job = p_job
+       and j.stats ->> 'starter' = 'database'
+       and j.started_at >= p_since
+       -- A daily time is never further back than a day (an hour more for the clocks); an
+       -- older one is a mistake of the asker and gets no for an answer.
+       and p_since > now() - interval '25 hours'
+     order by j.started_at desc, j.id desc
      limit 1), false);
 $$;
-comment on function private.ops_job_ran_on_time(text) is
-  'Migration 86, internal (places-extract.yml asks it through the linked database before a scheduled run reads the tiles queue): true when the latest start of this job the database asked for in the last 23 hours has a run recorded ok or partial since. The other scheduled run of that night (GitHub''s own late one, or the database''s when GitHub''s came first) then stands down, so a night spends one budget. False when nothing was asked, when GitHub refused the start, when its run failed or never recorded, and for an unknown job. Meant for a job whose runs are recorded under a name of its own (not ingest, whose hourly runs share the name). Reads only.';
+comment on function private.ops_job_ran_since(text, timestamptz) is
+  'Migration 86, internal (places-extract.yml: GitHub''s own scheduled run asks it through the linked database, with its own scheduled time, before it reads the tiles queue): true when the latest run of this job that the database started (stats.starter = database: a run started with the input scheduled) at or after p_since ended ok or partial. The asking run then stands down, so a night spends one budget. False when no such run began since then, when the latest one failed, for a time that is null or over 25 hours back, and for any other name. Needs runs that record started_at and stats.starter (places_extract does, from its last step). Reads only.';
 
 -- collector_first_night_dispatch (migration 82 body, 20270114000100_any_city_day_one.sql).
 -- Migration 86: the token, repository and request moved into ops_github_dispatch, which also
@@ -729,7 +736,7 @@ begin
   return v_n;
 end $$;
 comment on function public.ops_health_alerts() is
-  'Migration 77, 85, 86, pg_cron ops-health-alerts hourly at minute 17. Each alert is one ops_alert per active moderator and dedupe key. http_errors: at least 3 pg_net calls of the last 6 hours failed (timeout, error or HTTP 400 and over) and they are at least half of the calls, or at least 10 failed whatever the total; the calls tracked in private.ops_requests (job starts, uptime probes) are left out; payload {count, total, top}; keyed by the UTC day (private.ops_http_alert_day). cron_failures: failed pg_cron runs per UTC day (today and yesterday), {day, count, jobs, names}, keyed by the day and a hash of the commands of the jobs that failed on it, so a further job failing that day is told and a job that was scheduled again under a new id is not. job_start_failed: job starts GitHub refused or that never reached it, per UTC day (today and yesterday), when one answered 4xx (not 429) or 3 failed; {day, count, top, names}; keyed by the day. calls_unanswered: 4 or more tracked calls of the last 3 hours got no answer (the pg_net worker is stuck); {count}; keyed by the day of the oldest. scorecard_missed: from Monday 14:00 UTC, last week''s scorecard_runs row is missing or not sent; {week, status}; keyed by the week. no_upcoming_events: nothing published is coming up; keyed by the day. Also settles private.ops_requests and removes its rows older than 7 days. Returns the notices added.';
+  'Migration 77, 85, 86, pg_cron ops-health-alerts hourly at minute 17. Each alert is one ops_alert per active moderator and dedupe key. http_errors: at least 3 pg_net calls of the last 6 hours failed (timeout, error or HTTP 400 and over) and they are at least half of the calls, or at least 10 failed whatever the total; the calls tracked in private.ops_requests (job starts, uptime probes) are left out; payload {count, total, top}; keyed by the UTC day (private.ops_http_alert_day). cron_failures: failed pg_cron runs per UTC day (today and yesterday), {day, count, jobs, names}, keyed by the day and a hash of the commands of the jobs that failed on it, so a further job failing that day is told and a job that was scheduled again under a new id is not. job_start_failed: job starts GitHub refused or that never reached it, per UTC day (today and yesterday), when one answered 4xx (not 429) or 3 failed; {day, count, top, names}; keyed by the day. calls_unanswered: 4 or more tracked calls of the last 3 hours got no answer (the pg_net worker is stuck); {count}; keyed by the UTC day of the newest (an outage is told once for each day on which a call is lost). scorecard_missed: from Monday 14:00 UTC, last week''s scorecard_runs row is missing or not sent; {week, status}; keyed by the week. no_upcoming_events: nothing published is coming up; keyed by the day. Also settles private.ops_requests and removes its rows older than 7 days. Returns the notices added.';
 
 -- ---------------------------------------------------------------------------
 -- 5. mod_collector_health (migration 63 body, 20261227000100_collector_health_geocode.sql)
@@ -750,9 +757,16 @@ begin
   -- Whether a token is saved, when, and whether it can be used (ops_token_clean, the check the
   -- sender makes). The value is read for that check only and is never returned.
   if to_regclass('vault.decrypted_secrets') is not null then
-    select true, ds.updated_at, private.ops_token_clean(ds.decrypted_secret) is not null
-      into v_has, v_saved, v_good
-      from vault.decrypted_secrets ds where ds.name = 'github_actions_token' limit 1;
+    begin
+      select true, ds.updated_at, private.ops_token_clean(ds.decrypted_secret) is not null
+        into v_has, v_saved, v_good
+        from vault.decrypted_secrets ds where ds.name = 'github_actions_token' limit 1;
+    exception when others then
+      -- A secret that cannot be read (a copy of the database under another key, for one) is a
+      -- token that cannot be used. The rest of the health page must still load, and the error
+      -- text goes nowhere.
+      v_has := true; v_good := false; v_saved := null;
+    end;
   end if;
   -- The latest uptime round: each target by its latest answer.
   select max(t.round_at) into v_round from private.ops_requests t where t.kind = 'uptime';
@@ -785,7 +799,7 @@ begin
       'stuck', v_prod and private.ops_sender_stuck()));
 end $$;
 comment on function private.ops_starts_status() is
-  'Migration 86, internal (mod_collector_health): {state: on | no_token | bad_token | refused | stuck | off | not_production (whether the database starts the jobs: a token is saved, it can be used (bad_token: what is saved is not a token the sender can use, so nothing is sent), GitHub has not refused it, pg_net is answering, meta.ops_job_starts is not off), last: {job, at, outcome, status} of the latest start or null, uptime: {state: on | off | not_production, at: the latest round or null, ok, failed, waiting, lost: its targets by their latest answer (lost: none came), stuck: none of the tracked calls of the last half hour got an answer (ops_sender_stuck), whatever state says}}. Reads the token''s name and date only, never its value.';
+  'Migration 86, internal (mod_collector_health): {state: on | no_token | bad_token | refused | stuck | off | not_production (whether the database starts the jobs: a token is saved, it can be used (bad_token: what is saved is not a token the sender can use, so nothing is sent), GitHub has not refused it, pg_net is answering, meta.ops_job_starts is not off), last: {job, at, outcome, status} of the latest start or null, uptime: {state: on | off | not_production, at: the latest round or null, ok, failed, waiting, lost: its targets by their latest answer (lost: none came), stuck: none of the tracked calls of the last half hour got an answer (ops_sender_stuck), whatever state says}}. Reads the token''s value only to check that it can be used (ops_token_clean) and never returns it; a secret that cannot be read counts as bad_token.';
 
 create or replace function public.mod_collector_health()
 returns jsonb language plpgsql stable security definer set search_path = '' as $$
@@ -807,7 +821,9 @@ comment on function public.mod_collector_health() is
 -- ---------------------------------------------------------------------------
 -- The times are the workflows' own schedule times (.github/workflows), which stay as the
 -- fallback. Every function decides by itself whether it sends anything: nothing off production,
--- nothing without the token.
+-- nothing without the token. job-start-places-extract must not come before the cron time in
+-- places-extract.yml: GitHub's own run stands down only for a run the database started at or
+-- after that time (private.ops_job_ran_since).
 do $$
 declare
   v_j record;
@@ -846,7 +862,7 @@ revoke all on function private.ops_token_clean(text) from public, anon, authenti
 revoke all on function private.ops_github_dispatch(text, text, jsonb) from public, anon, authenticated, service_role;
 revoke all on function private.ops_job_plan(text) from public, anon, authenticated, service_role;
 revoke all on function private.ops_job_start(text) from public, anon, authenticated, service_role;
-revoke all on function private.ops_job_ran_on_time(text) from public, anon, authenticated, service_role;
+revoke all on function private.ops_job_ran_since(text, timestamptz) from public, anon, authenticated, service_role;
 revoke all on function private.ops_uptime_targets() from public, anon, authenticated, service_role;
 revoke all on function private.ops_uptime_check() from public, anon, authenticated, service_role;
 revoke all on function private.ops_starts_status() from public, anon, authenticated, service_role;

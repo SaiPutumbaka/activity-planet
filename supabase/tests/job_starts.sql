@@ -180,13 +180,17 @@ begin
     'private.ops_github_dispatch(text, text, jsonb)', 'private.ops_job_plan(text)', 'private.ops_job_start(text)',
     'private.ops_token_clean(text)',
     'private.ops_uptime_targets()', 'private.ops_uptime_check()', 'private.ops_starts_status()',
-    'private.ops_scorecard_due(timestamptz)', 'private.ops_sender_stuck()', 'private.ops_job_ran_on_time(text)'] loop
+    'private.ops_scorecard_due(timestamptz)', 'private.ops_sender_stuck()', 'private.ops_job_ran_since(text, timestamptz)'] loop
     foreach v_role in array array['anon', 'authenticated', 'service_role'] loop
       if has_function_privilege(v_role, v_fn, 'execute') then
         raise exception 'FAIL 1 % may run %', v_role, v_fn;
       end if;
     end loop;
   end loop;
+  -- The first form of this migration had private.ops_job_ran_on_time(text); it is dropped.
+  if to_regprocedure('private.ops_job_ran_on_time(text)') is not null then
+    raise exception 'FAIL 1 the stand-down function of the first form is still here';
+  end if;
   if has_function_privilege('anon', 'public.collector_first_night_dispatch()', 'execute')
      or has_function_privilege('authenticated', 'public.collector_first_night_dispatch()', 'execute')
      or has_function_privilege('service_role', 'public.collector_first_night_dispatch()', 'execute')
@@ -791,6 +795,7 @@ declare
   v_n    integer;
   v_got  text[];
   v_s    jsonb;
+  v_since timestamptz;
 begin
   -- Settling: what each answer becomes.
   insert into private.ops_requests (kind, target, request_id, round_at) values
@@ -1071,77 +1076,101 @@ begin
   delete from private.ops_requests;
   perform pg_temp.jobs_fresh(v_tag);
 
-  -- One budget a night for places extract: its scheduled runs ask whether the database's start
-  -- already ran well, and stand down when it did. Nothing asked: no.
-  update public.collector_job_runs set finished_at = now() - interval '30 hours';
-  if private.ops_job_ran_on_time('places_extract') or private.ops_job_ran_on_time('nope')
-     or private.ops_job_ran_on_time(null) then
-    raise exception 'FAIL 5 ran on time although the database asked for nothing';
+  -- One budget a night for places extract: GitHub's own scheduled run asks whether a run the
+  -- database started since its scheduled time ended well, and stands down when one did.
+  -- v_since stands for that time (the latest 03:17 UTC), 7 hours ago here. The run on record
+  -- says neither who started it nor when it began (a record from before this change): no.
+  v_since := now() - interval '7 hours';
+  update public.collector_job_runs set finished_at = v_since + interval '10 minutes';
+  if private.ops_job_ran_since('places_extract', v_since) then
+    raise exception 'FAIL 5 ran since although the run does not say who started it';
   end if;
-  -- Asked 7 hours ago, GitHub accepted, and the run recorded ok soon after: yes.
-  perform pg_temp.start_row('places_extract', 204, 'ok', null, interval '7 hours');
-  if private.ops_job_ran_on_time('places_extract') then
-    raise exception 'FAIL 5 ran on time although no run was recorded since the start';
+  -- A run by hand for a named region that began after that time and ended ok is not the night's
+  -- run (no starter), and neither is GitHub's own scheduled run (the asker's kind).
+  update public.collector_job_runs set started_at = v_since + interval '20 seconds' where job = 'places_extract';
+  if private.ops_job_ran_since('places_extract', v_since) then
+    raise exception 'FAIL 5 a run by hand counts as the night''s run';
   end if;
-  update public.collector_job_runs set finished_at = now() - interval '6 hours 50 minutes' where job = 'places_extract';
-  if not private.ops_job_ran_on_time('places_extract') then
-    raise exception 'FAIL 5 a good run after the database''s start is not seen';
+  update public.collector_job_runs set stats = '{"starter": "github"}' where job = 'places_extract';
+  if private.ops_job_ran_since('places_extract', v_since) then
+    raise exception 'FAIL 5 GitHub''s own run counts as the database''s';
   end if;
-  -- Only that job: another job's start or run says nothing about it.
-  if private.ops_job_ran_on_time('places_files') or private.ops_job_ran_on_time('discovery') then
-    raise exception 'FAIL 5 one job''s start counts for another';
+  -- The run the database started 20 seconds after that time ended ok: yes.
+  update public.collector_job_runs set stats = '{"starter": "database", "tiles": 3}' where job = 'places_extract';
+  if not private.ops_job_ran_since('places_extract', v_since) then
+    raise exception 'FAIL 5 a good run the database started since the scheduled time is not seen';
   end if;
-  update public.collector_job_runs set finished_at = now() - interval '30 hours' where job = 'places_extract';
-  update public.collector_job_runs set finished_at = now() - interval '6 hours' where job = 'places_files';
-  if private.ops_job_ran_on_time('places_extract') then
+  -- Only that job, and only with a time.
+  if private.ops_job_ran_since('places_files', v_since) or private.ops_job_ran_since('nope', v_since)
+     or private.ops_job_ran_since(null, v_since) or private.ops_job_ran_since('places_extract', null) then
+    raise exception 'FAIL 5 ran since for another job, or without a time';
+  end if;
+  update public.collector_job_runs set stats = '{}', started_at = null where job = 'places_extract';
+  update public.collector_job_runs set stats = '{"starter": "database"}', started_at = v_since + interval '20 seconds'
+   where job = 'places_files';
+  if private.ops_job_ran_since('places_extract', v_since) then
     raise exception 'FAIL 5 another job''s run counts for places extract';
   end if;
-  if private.ops_job_ran_on_time('places_files') then
-    raise exception 'FAIL 5 a job nobody asked the database to start ran on time by another job''s start';
+  if not private.ops_job_ran_since('places_files', v_since) then
+    raise exception 'FAIL 5 the question does not go by the job it is asked about';
   end if;
-  update public.collector_job_runs set finished_at = now() - interval '30 hours' where job = 'places_files';
+  update public.collector_job_runs set stats = '{}', started_at = null where job = 'places_files';
   -- A partial run counts; a failed one does not (GitHub's own run is then the retry).
-  update public.collector_job_runs set finished_at = now() - interval '6 hours 50 minutes', outcome = 'partial' where job = 'places_extract';
-  if not private.ops_job_ran_on_time('places_extract') then
-    raise exception 'FAIL 5 a partial run after the start is not seen';
+  update public.collector_job_runs
+     set stats = '{"starter": "database"}', started_at = v_since + interval '20 seconds', outcome = 'partial'
+   where job = 'places_extract';
+  if not private.ops_job_ran_since('places_extract', v_since) then
+    raise exception 'FAIL 5 a partial run since the scheduled time is not seen';
   end if;
   update public.collector_job_runs set outcome = 'failed' where job = 'places_extract';
-  if private.ops_job_ran_on_time('places_extract') then
+  if private.ops_job_ran_since('places_extract', v_since) then
     raise exception 'FAIL 5 a failed run counts as the night''s run';
   end if;
-  -- A run recorded before the start (last night's) is not tonight's.
-  update public.collector_job_runs set finished_at = now() - interval '7 hours 10 minutes', outcome = 'ok' where job = 'places_extract';
-  if private.ops_job_ran_on_time('places_extract') then
-    raise exception 'FAIL 5 a run recorded before the start counts';
+  update public.collector_job_runs set outcome = 'ok' where job = 'places_extract';
+  -- It goes by when the run began: at that very second counts, a second earlier does not, even
+  -- though the run ended after it (last night's long run, or one already going at that time).
+  update public.collector_job_runs set started_at = v_since where job = 'places_extract';
+  if not private.ops_job_ran_since('places_extract', v_since) then
+    raise exception 'FAIL 5 a run that began at the scheduled second is not seen';
   end if;
-  -- The start GitHub refused is still the night's start: with a good run after it (GitHub's own,
-  -- or one by hand) the night is done; without one it is not.
-  update private.ops_requests set status_code = 401, outcome = 'failed' where target = 'places_extract';
-  if private.ops_job_ran_on_time('places_extract') then
-    raise exception 'FAIL 5 a refused start with no run counts';
+  update public.collector_job_runs set started_at = v_since - interval '1 second' where job = 'places_extract';
+  if private.ops_job_ran_since('places_extract', v_since) then
+    raise exception 'FAIL 5 a run that began before the scheduled time counts';
   end if;
-  update public.collector_job_runs set finished_at = now() - interval '2 hours' where job = 'places_extract';
-  if not private.ops_job_ran_on_time('places_extract') then
-    raise exception 'FAIL 5 a good run after a refused start is not seen';
+  -- A record without a start time says nothing.
+  update public.collector_job_runs set started_at = null where job = 'places_extract';
+  if private.ops_job_ran_since('places_extract', v_since) then
+    raise exception 'FAIL 5 a run with no start time counts';
   end if;
-  -- The latest start decides: a run that finds a newer start with nothing after it goes ahead,
-  -- although the start before it (22 hours 59 minutes ago here) had its good run.
-  update private.ops_requests set status_code = 204, outcome = 'ok', requested_at = now() - interval '22 hours 59 minutes'
-   where target = 'places_extract';
-  update public.collector_job_runs set finished_at = now() - interval '22 hours 50 minutes' where job = 'places_extract';
-  if not private.ops_job_ran_on_time('places_extract') then
-    raise exception 'FAIL 5 a start of 22 hours 59 minutes ago with its good run is not seen';
+  -- The latest run the database started decides. Tonight's failed, then it was run again and
+  -- ended ok: yes. A good run, then a later one that failed: no.
+  update public.collector_job_runs set started_at = v_since + interval '20 seconds', outcome = 'failed'
+   where job = 'places_extract';
+  insert into public.collector_job_runs (job, run_id, started_at, finished_at, outcome, stats)
+  values ('places_extract', 'js-' || v_tag || '-again', v_since + interval '4 hours', v_since + interval '5 hours', 'ok',
+          '{"starter": "database"}');
+  if not private.ops_job_ran_since('places_extract', v_since) then
+    raise exception 'FAIL 5 a good second run after a failed one is not seen';
   end if;
-  perform pg_temp.start_row('places_extract', null, null, null, interval '20 seconds');
-  if private.ops_job_ran_on_time('places_extract') then
-    raise exception 'FAIL 5 a run would stand down for the start before its own';
+  update public.collector_job_runs set outcome = 'failed' where run_id = 'js-' || v_tag || '-again';
+  update public.collector_job_runs set outcome = 'ok' where run_id = 'js-' || v_tag || '-places_extract';
+  if private.ops_job_ran_since('places_extract', v_since) then
+    raise exception 'FAIL 5 an earlier good run counts although the latest one failed';
   end if;
-  delete from private.ops_requests where target = 'places_extract' and requested_at > now() - interval '1 hour';
-  -- Over 23 hours old it says nothing any more: last night's start is out of sight before
-  -- tonight's time comes round, so a run that asks just before tonight's start goes ahead.
-  update private.ops_requests set requested_at = now() - interval '23 hours 1 minute' where target = 'places_extract';
-  if private.ops_job_ran_on_time('places_extract') then
-    raise exception 'FAIL 5 a start over 23 hours old still counts';
+  -- A run by hand for a named region after it changes nothing: it is not one of the database's.
+  insert into public.collector_job_runs (job, run_id, started_at, finished_at, outcome)
+  values ('places_extract', 'js-' || v_tag || '-hand', v_since + interval '6 hours', v_since + interval '6 hours 30 minutes', 'ok');
+  if private.ops_job_ran_since('places_extract', v_since) then
+    raise exception 'FAIL 5 a run by hand after a failed night counts as the night''s run';
+  end if;
+  delete from public.collector_job_runs where run_id in ('js-' || v_tag || '-again', 'js-' || v_tag || '-hand');
+  -- A time over 25 hours back is not a scheduled time of today or yesterday: no, whatever ran.
+  update public.collector_job_runs set started_at = now() - interval '24 hours 50 minutes' where job = 'places_extract';
+  if not private.ops_job_ran_since('places_extract', now() - interval '24 hours 59 minutes') then
+    raise exception 'FAIL 5 a scheduled time of 24 hours 59 minutes ago is refused';
+  end if;
+  if private.ops_job_ran_since('places_extract', now() - interval '25 hours 1 minute') then
+    raise exception 'FAIL 5 a time over 25 hours back is answered';
   end if;
   delete from private.ops_requests;
   perform pg_temp.jobs_fresh(v_tag);
