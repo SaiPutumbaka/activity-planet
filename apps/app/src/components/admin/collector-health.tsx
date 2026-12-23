@@ -17,8 +17,9 @@ import {
 /**
  * The Events section of /admin/health (collector Slice 2; mod_collector_health, migration 63):
  * sources by lane and state, stale and failing sources, each job's last run with the overdue
- * flag (26 hours; organizer checks 2), regions behind, the discovery gate's age, a week of
- * discovery outcomes, geocoding coverage, today's API budgets and open removals and claims.
+ * flag and its limit (migration 85: 36 hours; organizer checks 24), regions behind, the
+ * discovery gate's age, a week of discovery outcomes, geocoding coverage, today's API budgets
+ * and open removals and claims.
  * Counts and source names only, never an error text or a member.
  */
 export function CollectorHealthSection() {
@@ -88,7 +89,7 @@ function Body({ h }: { h: CollectorHealth }) {
               warn={j.overdue || j.outcome === "failed"}
               value={
                 j.lastRun
-                  ? `${formatWhen(j.lastRun)}${j.outcome && j.outcome !== "ok" ? ` · ${j.outcome}` : ""}${j.overdue ? " · overdue" : ""}`
+                  ? `${formatWhen(j.lastRun)}${j.outcome && j.outcome !== "ok" ? ` · ${j.outcome}` : ""}${j.overdue ? ` · overdue${j.overdueAfterHours ? ` (over ${j.overdueAfterHours} h)` : ""}` : ""}`
                   : "never"
               }
             />
@@ -116,7 +117,9 @@ function Body({ h }: { h: CollectorHealth }) {
       <Card title={`Stale (${h.stale.length})`} alert={h.stale.length > 0}>
         {h.stale.length === 0 ? (
           <p className="text-[14px] text-text-2">
-            Every enabled source was read in the last 26 hours.
+            {h.staleAfterHours
+              ? `Every enabled source was read in the last ${h.staleAfterHours} hours.`
+              : "Every enabled source was read on time."}
           </p>
         ) : (
           <ul className="flex flex-col gap-1 text-[14px]">

@@ -9,12 +9,14 @@
 --   1 Static: RLS and grants; mod_collector_health refuses a member.
 --   2 collector_runs_record: a run is stored, a repeat updates it, text in
 --     stats is refused.
---   3 A source not seen for 30 hours is stale.
+--   3 A source not seen for 50 hours is stale (migration 85: the ingest job's
+--     limit plus 12 hours, 48 by default).
 --   4 Three runs that read nothing make a source failing; a good run clears it.
---   5 A job with no run for 27 hours is overdue.
---   6 Alerts: every moderator gets each alert once a UTC day (a second call
---     adds nothing), a member never; claim_pending_notifications sends no
---     email or push for them.
+--   5 A job with no run for 37 hours is overdue (migration 85: 36 hours,
+--     organizer checks 24).
+--   6 Alerts: every moderator gets each alert once (a second call adds
+--     nothing), a member never; claim_pending_notifications sends no email or
+--     push for them. The rules themselves are in alert_rules.sql.
 -- ============================================================================
 begin;
 
@@ -147,9 +149,9 @@ declare
   h jsonb;
   i integer;
 begin
-  update public.feed_sources set collector_seen_at = now() - interval '30 hours' where slug = v_slug;
+  update public.feed_sources set collector_seen_at = now() - interval '50 hours' where slug = v_slug;
   h := public.collector_health_snapshot();
-  if not exists (select 1 from jsonb_array_elements(h -> 'stale') x where x.value ->> 'slug' = v_slug and (x.value ->> 'hours')::int >= 29) then
+  if not exists (select 1 from jsonb_array_elements(h -> 'stale') x where x.value ->> 'slug' = v_slug and (x.value ->> 'hours')::int >= 49) then
     raise exception 'FAIL 3 the source is not stale';
   end if;
   insert into ch_lines (line) values ('3 stale: ok');
@@ -182,7 +184,7 @@ declare
 begin
   delete from public.collector_job_runs where job = 'places_files';
   insert into public.collector_job_runs (job, run_id, finished_at, outcome)
-  values ('places_files', 'ch-overdue-' || current_setting('t.tag'), now() - interval '27 hours', 'ok');
+  values ('places_files', 'ch-overdue-' || current_setting('t.tag'), now() - interval '37 hours', 'ok');
   h := public.collector_health_snapshot();
   if not (h #>> '{jobs,places_files,overdue}')::boolean or (h #>> '{jobs,ingest,overdue}')::boolean then
     raise exception 'FAIL 5 overdue flags';

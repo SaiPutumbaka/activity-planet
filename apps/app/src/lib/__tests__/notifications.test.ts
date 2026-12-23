@@ -418,6 +418,58 @@ describe("moderator alerts (migration 77)", () => {
     expect(notificationCopy(col, NOW).body).toContain("not read");
   });
 
+  // Migration 85.
+  it("says which jobs or sources a collector alert is about", () => {
+    const body = (payload: Record<string, unknown>) =>
+      notificationCopy(
+        item("collector_alert", { event_id: null, payload: parsePayload(payload) }),
+        NOW,
+      ).body;
+    expect(body({ alert: "jobs_overdue", count: 2, names: "ingest, verify" })).toBe(
+      "Not run on time: Nightly events read, Organizer checks.",
+    );
+    expect(body({ alert: "jobs_overdue", count: 1, names: "a_new_job" })).toBe(
+      "Not run on time: a_new_job.",
+    );
+    expect(body({ alert: "sources_stale", count: 1, names: "Piedmont Park" })).toBe(
+      "Not read on time: Piedmont Park.",
+    );
+    expect(
+      body({ alert: "sources_failing", count: 5, names: "Piedmont Park, Park Pride, BeltLine" }),
+    ).toBe("Failing night after night: Piedmont Park, Park Pride, BeltLine and 2 more.");
+    // A notice from before migration 85 has a count only.
+    expect(body({ alert: "sources_failing", count: 2 })).toBe("Some event sources keep failing.");
+    expect(body({ alert: "jobs_overdue", count: 3 })).toBe("A collector job has not run on time.");
+    expect(body({ alert: "gate_expired", count: 1 })).toContain("quality gate");
+  });
+
+  it("says how many server calls failed and how, and which scheduled jobs", () => {
+    const body = (payload: Record<string, unknown>) =>
+      notificationCopy(item("ops_alert", { event_id: null, payload: parsePayload(payload) }), NOW)
+        .body;
+    expect(body({ alert: "http_errors", count: 11, total: 22, top: "timeout" })).toBe(
+      "11 of 22 server calls failed in the last 6 hours (mostly timeouts).",
+    );
+    expect(body({ alert: "http_errors", count: 4, total: 5, top: "503" })).toBe(
+      "4 of 5 server calls failed in the last 6 hours (mostly HTTP 503).",
+    );
+    expect(body({ alert: "http_errors", count: 3, total: 3, top: "error" })).toBe(
+      "3 of 3 server calls failed in the last 6 hours (mostly connection errors).",
+    );
+    // Anything else in top is left out, never shown as it came.
+    expect(body({ alert: "http_errors", count: 3, total: 3, top: "<b>x</b>" })).toBe(
+      "3 of 3 server calls failed in the last 6 hours.",
+    );
+    expect(body({ alert: "cron_failures", count: 2, names: "recs-embed, import-feed-7" })).toBe(
+      "Scheduled jobs failed in the last day: recs-embed, import-feed-7.",
+    );
+    // Notices from before migration 85.
+    expect(body({ alert: "http_errors", count: 2 })).toBe("Server calls failed in the last day.");
+    expect(body({ alert: "cron_failures", count: 1 })).toBe(
+      "Scheduled jobs failed in the last day.",
+    );
+  });
+
   // Migration 84.
   it("names a new organizer sign-up and opens the Organizers list", () => {
     const one = item("organizer_signup_new", {

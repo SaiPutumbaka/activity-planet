@@ -181,10 +181,19 @@ export function jobLabel(job: string): string {
 
 export interface CollectorHealth {
   generatedAt: string;
+  /** Migration 85: the hours without a read after which a source is stale; null from an older database. */
+  staleAfterHours: number | null;
   sources: { lane: string; state: string; count: number }[];
   stale: { slug: string; name: string; lane: string; hours: number }[];
   failing: { slug: string; name: string; lane: string; streak: number; error: string }[];
-  jobs: { job: string; lastRun: string | null; outcome: string | null; overdue: boolean }[];
+  jobs: {
+    job: string;
+    lastRun: string | null;
+    outcome: string | null;
+    overdue: boolean;
+    /** Migration 85: the hours after which the job's last run is overdue; null when not sent. */
+    overdueAfterHours: number | null;
+  }[];
   regions: { total: number; behind: number };
   gate: { passed: boolean; at: string; ageDays: number; expired: boolean } | null;
   discovery7d: { outcome: string; count: number }[];
@@ -210,6 +219,8 @@ const num = (v: unknown): number =>
   typeof v === "number" && Number.isFinite(v) ? v : Number(v) || 0;
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const strOrNull = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+const hoursOrNull = (v: unknown): number | null =>
+  typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
 
 export function parseCollectorHealth(raw: unknown): CollectorHealth {
   const h = obj(raw);
@@ -219,6 +230,7 @@ export function parseCollectorHealth(raw: unknown): CollectorHealth {
   const claims = obj(h.claims);
   return {
     generatedAt: str(h.generated_at),
+    staleAfterHours: hoursOrNull(h.stale_after_hours),
     sources: arr(h.sources).map((s) => {
       const o = obj(s);
       return { lane: str(o.lane), state: str(o.state), count: num(o.count) };
@@ -244,6 +256,7 @@ export function parseCollectorHealth(raw: unknown): CollectorHealth {
         lastRun: strOrNull(o.last_run),
         outcome: strOrNull(o.outcome),
         overdue: o.overdue === true,
+        overdueAfterHours: hoursOrNull(o.overdue_after_hours),
       };
     }),
     regions: { total: num(obj(h.regions).total), behind: num(obj(h.regions).behind) },

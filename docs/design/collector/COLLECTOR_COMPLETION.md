@@ -138,6 +138,7 @@ The geocoder tries three free steps in order, and keeps the result only when it 
   - **stale**: enabled sources not seen for over 26 hours (slug, name, lane, hours);
   - **failing**: `collector_fail_streak >= 3` or `last_error` set (slug, streak, error class, never the error text with URLs);
   - each job's last run, and whether it is over 26 hours old (the 60-day schedule pause shows up here first);
+  - changed by migration 85 (`20270118000100_alert_rules.sql`, Dec 2026) after the first weeks on production: a job is overdue after 36 hours (organizer checks 24; `meta.collector_job_stale_hours_<job>` overrides), a source is stale after the ingest limit plus 12 hours, the streak is reset by any batch with items or listed ids (a sampled listing is never complete, so its streak could only grow), and the alerts name what they are about (`docs/ops/runbooks.md` section 6);
   - regions not collected in 48 hours;
   - the age of the discovery gate pass and whether it has expired (30 days);
   - candidate outcomes over the last 7 days;

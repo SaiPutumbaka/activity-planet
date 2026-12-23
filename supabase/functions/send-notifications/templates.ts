@@ -304,10 +304,7 @@ export function copyFor(
       return { title: "Moderation queue needs a look", body: parts.join(". ") || null };
     }
     case "ops_alert":
-      return {
-        title: "Activity Planet health alert",
-        body: OPS_ALERTS[str(p.alert) ?? ""] ?? null,
-      };
+      return { title: "Activity Planet health alert", body: opsAlertBody(p) };
     // Migration 84: a new organizer sign-up from the site (group, activity and city only).
     case "organizer_signup_new": {
       if (p.more === true)
@@ -333,6 +330,32 @@ export function copyFor(
     default:
       return { title: "You have an update on Activity Planet", body: null };
   }
+}
+
+/**
+ * Migration 85: http_errors says how many of how many calls failed and how; cron_failures names
+ * the jobs. A notice queued before it carries a count only and keeps the general sentence.
+ */
+function opsAlertBody(p: Record<string, unknown>): string | null {
+  const alert = str(p.alert) ?? "";
+  const count = num(p.count);
+  const total = num(p.total);
+  if (alert === "http_errors" && count !== undefined && total !== undefined) {
+    const t = str(p.top);
+    const top =
+      t === "timeout"
+        ? "timeouts"
+        : t === "error"
+          ? "connection errors"
+          : t && /^[1-5][0-9]{2}$/.test(t)
+            ? `HTTP ${t}`
+            : null;
+    return `${count} of ${total} server calls failed in the last 6 hours${top ? ` (mostly ${top})` : ""}. Check the function logs.`;
+  }
+  const names = str(p.names);
+  if (alert === "cron_failures" && names)
+    return `Scheduled jobs failed in the last day: ${oneLine(names, 200)}. Check cron.job_run_details.`;
+  return OPS_ALERTS[alert] ?? null;
 }
 
 const OPS_ALERTS: Record<string, string> = {

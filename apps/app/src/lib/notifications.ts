@@ -5,6 +5,7 @@ import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Database } from "@ap/core/types";
 
 import { attendanceWindowOpen } from "./attendance";
+import { jobLabel } from "./collector-admin";
 import { formatEventTime } from "./datetime";
 import { supabase } from "./supabase";
 
@@ -44,6 +45,15 @@ export const notificationKeys = {
 export interface NotificationPayload {
   /** collector_alert (migration 63) and ops_alert (migration 77): which alert; count is how many. */
   alert?: string;
+  /**
+   * Migration 85: what the alert is about, comma separated: the job ids (jobs_overdue), up to
+   * three source names (sources_stale, sources_failing) or pg_cron job names (cron_failures).
+   */
+  names?: string;
+  /** http_errors (migration 85): the calls in the 6-hour window; count of them failed. */
+  total?: number;
+  /** http_errors (migration 85): the most common failure: "timeout", "error" or an HTTP status. */
+  top?: string;
   /** Moderator alerts (migration 77). */
   queue?: string;
   priority?: number;
@@ -124,6 +134,9 @@ export function parsePayload(raw: unknown): NotificationPayload {
     fallback: str(r.fallback),
     refund_minor: num(r.refund_minor),
     alert: str(r.alert),
+    names: str(r.names),
+    total: num(r.total),
+    top: str(r.top),
     queue: str(r.queue),
     priority: num(r.priority),
     due_at: str(r.due_at),
@@ -482,7 +495,7 @@ export function notificationCopy(item: CopyInput, now: Date = new Date()): Notif
     case "collector_alert":
       return {
         title: "Event collector needs a look",
-        body: COLLECTOR_ALERTS[p.alert ?? ""] ?? null,
+        body: collectorAlertBody(p),
       };
     // Migration 77: moderators only. Counts and queue names, never who or what.
     case "report_new":
@@ -504,7 +517,7 @@ export function notificationCopy(item: CopyInput, now: Date = new Date()): Notif
     case "moderation_due":
       return { title: "Moderation queue needs a look", body: dueSummary(p) };
     case "ops_alert":
-      return { title: "Activity Planet health alert", body: OPS_ALERTS[p.alert ?? ""] ?? null };
+      return { title: "Activity Planet health alert", body: opsAlertBody(p) };
     // Migration 84: a new organizer sign-up from the site.
     case "organizer_signup_new": {
       if (p.more)
@@ -521,6 +534,33 @@ export function notificationCopy(item: CopyInput, now: Date = new Date()): Notif
     default:
       return { title: "Update", body: null };
   }
+}
+
+/** "A, B and 2 more": names holds at most three of the count. */
+function namedList(names: string, count: number | undefined): string {
+  const more = typeof count === "number" ? count - 3 : 0;
+  return more > 0 ? `${names} and ${more} more` : names;
+}
+
+/**
+ * Migration 85: an ops alert says how many of how many calls failed and how, or which jobs. A
+ * notice from before it carries a count only and keeps the general sentence.
+ */
+export function opsAlertBody(p: NotificationPayload): string | null {
+  if (p.alert === "http_errors" && typeof p.count === "number" && typeof p.total === "number") {
+    const top =
+      p.top === "timeout"
+        ? "timeouts"
+        : p.top === "error"
+          ? "connection errors"
+          : p.top && /^[1-5][0-9]{2}$/.test(p.top)
+            ? `HTTP ${p.top}`
+            : null;
+    return `${p.count} of ${p.total} server calls failed in the last 6 hours${top ? ` (mostly ${top})` : ""}.`;
+  }
+  if (p.alert === "cron_failures" && p.names)
+    return `Scheduled jobs failed in the last day: ${p.names}.`;
+  return OPS_ALERTS[p.alert ?? ""] ?? null;
 }
 
 const OPS_ALERTS: Record<string, string> = {
@@ -544,6 +584,26 @@ export function dueSummary(p: NotificationPayload): string | null {
   ];
   const out = parts.filter(([n]) => typeof n === "number" && n > 0).map(([n, l]) => `${n} ${l}`);
   return out.length ? out.join(". ") : null;
+}
+
+/**
+ * Migration 85: a collector alert names the jobs or sources it is about. A notice from before it
+ * carries a count only and keeps the general sentence.
+ */
+export function collectorAlertBody(p: NotificationPayload): string | null {
+  if (p.names) {
+    if (p.alert === "jobs_overdue") {
+      const jobs = p.names
+        .split(",")
+        .map((j) => jobLabel(j.trim()))
+        .filter(Boolean);
+      return `Not run on time: ${jobs.join(", ")}.`;
+    }
+    if (p.alert === "sources_stale") return `Not read on time: ${namedList(p.names, p.count)}.`;
+    if (p.alert === "sources_failing")
+      return `Failing night after night: ${namedList(p.names, p.count)}.`;
+  }
+  return COLLECTOR_ALERTS[p.alert ?? ""] ?? null;
 }
 
 const COLLECTOR_ALERTS: Record<string, string> = {

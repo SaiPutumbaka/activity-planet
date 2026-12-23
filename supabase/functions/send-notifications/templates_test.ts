@@ -290,6 +290,37 @@ Deno.test("moderator alerts name the queue and open it", () => {
   assertEquals(pathFor(ops), "/admin/health");
 });
 
+// Migration 85.
+Deno.test("a health alert says how many calls failed and how, and which jobs", () => {
+  const body = (payload: Record<string, unknown>) =>
+    copyFor(n({ kind: "ops_alert", event_id: null, payload })).body;
+  assertEquals(
+    body({ alert: "http_errors", count: 11, total: 22, top: "timeout" }),
+    "11 of 22 server calls failed in the last 6 hours (mostly timeouts). Check the function logs.",
+  );
+  assertEquals(
+    body({ alert: "http_errors", count: 4, total: 5, top: "503" }),
+    "4 of 5 server calls failed in the last 6 hours (mostly HTTP 503). Check the function logs.",
+  );
+  assertEquals(
+    body({ alert: "http_errors", count: 3, total: 3, top: "see https://example.org" }),
+    "3 of 3 server calls failed in the last 6 hours. Check the function logs.",
+  );
+  assertEquals(
+    body({ alert: "cron_failures", count: 2, names: "recs-embed,\nimport-feed-7" }),
+    "Scheduled jobs failed in the last day: recs-embed, import-feed-7. Check cron.job_run_details.",
+  );
+  // Queued before migration 85: a count only.
+  assertEquals(
+    body({ alert: "http_errors", count: 2 }),
+    "Server calls failed in the last day. Check the function logs.",
+  );
+  assertEquals(
+    body({ alert: "cron_failures", count: 1 }),
+    "Scheduled jobs failed in the last day. Check cron.job_run_details.",
+  );
+});
+
 // Migration 84.
 Deno.test("an organizer sign-up names the group and opens the Organizers list", () => {
   const one = n({

@@ -11,11 +11,17 @@ describe("parseCollectorHealth", () => {
   it("reads the RPC's shape and fills every job", () => {
     const h = parseCollectorHealth({
       generated_at: "2026-11-05T12:00:00Z",
+      stale_after_hours: 48,
       sources: [{ lane: "feed", state: "enabled", count: 4 }],
       stale: [{ slug: "a", name: "A", lane: "feed", hours: 30 }],
       failing: [{ slug: "b", name: "B", lane: "page", streak: 3, error: "read_failed" }],
       jobs: {
-        ingest: { last_run: "2026-11-04T03:00:00Z", outcome: "ok", overdue: false },
+        ingest: {
+          last_run: "2026-11-04T03:00:00Z",
+          outcome: "ok",
+          overdue: false,
+          overdue_after_hours: 36,
+        },
         verify: { last_run: null, overdue: false },
       },
       regions: { total: 5, behind: 1 },
@@ -36,8 +42,15 @@ describe("parseCollectorHealth", () => {
       "places_extract",
       "places_files",
     ]);
-    expect(h.jobs[0]).toMatchObject({ lastRun: "2026-11-04T03:00:00Z", outcome: "ok" });
+    expect(h.jobs[0]).toMatchObject({
+      lastRun: "2026-11-04T03:00:00Z",
+      outcome: "ok",
+      overdueAfterHours: 36,
+    });
     expect(h.jobs[2]!.lastRun).toBeNull();
+    // Migration 85: the limits come from the database; an older answer has none.
+    expect(h.staleAfterHours).toBe(48);
+    expect(h.jobs[2]!.overdueAfterHours).toBeNull();
     expect(h.discovery7d[0]).toEqual({ outcome: "no_events_in_region", count: 9 });
     expect(h.budgets).toEqual([
       { source: "geoapify_geocode", used: 300, cap: 300 },
@@ -49,6 +62,7 @@ describe("parseCollectorHealth", () => {
   it("survives an empty answer", () => {
     const h = parseCollectorHealth(null);
     expect(h.stale).toEqual([]);
+    expect(h.staleAfterHours).toBeNull();
     expect(h.gate).toBeNull();
     expect(centroidShare(h.geocoding)).toBe(0);
     expect(h.geocoding.nominatim).toBe("on");
