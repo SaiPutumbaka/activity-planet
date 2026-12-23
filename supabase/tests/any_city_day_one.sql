@@ -25,8 +25,8 @@ $$;
 -- ---------------------------------------------------------------------------
 do $$
 begin
-  if (select value from public.meta where key = 'schema_version') <> '2.78' then
-    raise exception 'FAIL schema_version is not 2.78';
+  if (select string_to_array(value, '.')::int[] from public.meta where key = 'schema_version') < array[2, 78] then
+    raise exception 'FAIL schema_version is older than 2.78';
   end if;
   if has_function_privilege('authenticated', 'public.places_fill_plan(integer)', 'execute')
      or has_function_privilege('anon', 'public.collector_regions_new(integer)', 'execute')
