@@ -16,6 +16,8 @@
 --   4 Claim: claim_pending_notifications hands the notice out for email as a
 --     staff alert (outside the plan cap, inside the account budget; the
 --     account caps are pinned here so staging's own month does not decide).
+--   5 Purge: the daily purge deletes a sign-up notice older than 365 days even
+--     when it was never read, and keeps newer ones and other kinds.
 -- ============================================================================
 begin;
 
@@ -199,6 +201,36 @@ begin
     raise exception 'FAIL 4 the email was not counted as a staff alert';
   end if;
   insert into osa_lines (line) values ('4 claim: ok');
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 5. Purge
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  v_tag   text := current_setting('t.tag');
+  um      uuid := current_setting('t.um')::uuid;
+  v_first uuid := current_setting('t.first')::uuid;
+  v_other uuid;
+  v_cnt   integer;
+begin
+  -- The first notice is a year old and was never read (purge_read_notifications keeps those),
+  -- and so is a notice of another kind.
+  v_other := public.enqueue_notification(um, 'ops_alert', 'osa-other-' || v_tag);
+  if v_other is null then raise exception 'FAIL 5 setup: the other notice was not queued'; end if;
+  update public.notifications set created_at = now() - interval '366 days', read_at = null
+   where id in (v_first, v_other);
+  perform public.purge_organizer_signup_contacts();
+  if exists (select 1 from public.notifications where id = v_first) then
+    raise exception 'FAIL 5 a year-old sign-up notice was kept';
+  end if;
+  -- 10 single notices and the roll-up were queued above; the other 10 are from today.
+  select count(*) into v_cnt from public.notifications where user_id = um and kind = 'organizer_signup_new';
+  if v_cnt <> 10 then raise exception 'FAIL 5 the purge left % newer sign-up notices, not 10', v_cnt; end if;
+  if not exists (select 1 from public.notifications where id = v_other) then
+    raise exception 'FAIL 5 the purge removed a notice of another kind';
+  end if;
+  insert into osa_lines (line) values ('5 purge: ok');
 end $$;
 select line as organizer_signup_alerts from (
   select 0 as n, 'organizer_signup_alerts: all assertions passed' as line
