@@ -59,6 +59,23 @@ describe("parseCollectorHealth", () => {
     expect(centroidShare(h.geocoding)).toBe(40);
     expect(h.gate?.ageDays).toBe(4);
   });
+  // Migration 85: a limit is shown only when it is a positive number; anything else reads as
+  // "no limit known" and the panel falls back to its general words.
+  it("takes a limit only when it is a positive number", () => {
+    const withLimit = (stale: unknown, overdue: unknown) =>
+      parseCollectorHealth({
+        stale_after_hours: stale,
+        jobs: { ingest: { last_run: null, overdue: false, overdue_after_hours: overdue } },
+      });
+    for (const bad of [0, -5, "48", null, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const h = withLimit(bad, bad);
+      expect(h.staleAfterHours).toBeNull();
+      expect(h.jobs[0]!.overdueAfterHours).toBeNull();
+    }
+    const h = withLimit(48, 24);
+    expect(h.staleAfterHours).toBe(48);
+    expect(h.jobs[0]!.overdueAfterHours).toBe(24);
+  });
   it("survives an empty answer", () => {
     const h = parseCollectorHealth(null);
     expect(h.stale).toEqual([]);

@@ -36,13 +36,13 @@ begin
   if to_regprocedure('private.feed_sources_enable_on_create()') is not null then
     raise exception 'FAIL 1 the migration 74 trigger function is still there';
   end if;
-  if has_function_privilege('anon', 'public.collector_ingest_events(jsonb,jsonb,boolean,boolean,text,jsonb)', 'execute')
-     or has_function_privilege('authenticated', 'public.collector_ingest_events(jsonb,jsonb,boolean,boolean,text,jsonb)', 'execute')
-     or not has_function_privilege('service_role', 'public.collector_ingest_events(jsonb,jsonb,boolean,boolean,text,jsonb)', 'execute') then
+  if has_function_privilege('anon', 'public.collector_ingest_events(jsonb,jsonb,boolean,boolean,text,jsonb,boolean)', 'execute')
+     or has_function_privilege('authenticated', 'public.collector_ingest_events(jsonb,jsonb,boolean,boolean,text,jsonb,boolean)', 'execute')
+     or not has_function_privilege('service_role', 'public.collector_ingest_events(jsonb,jsonb,boolean,boolean,text,jsonb,boolean)', 'execute') then
     raise exception 'FAIL 1 collector_ingest_events grants';
   end if;
   if (select p.proconfig from pg_proc p
-       where p.oid = 'public.collector_ingest_events(jsonb,jsonb,boolean,boolean,text,jsonb)'::regprocedure)
+       where p.oid = 'public.collector_ingest_events(jsonb,jsonb,boolean,boolean,text,jsonb,boolean)'::regprocedure)
      is distinct from array['search_path=""'] then
     raise exception 'FAIL 1 collector_ingest_events search_path';
   end if;

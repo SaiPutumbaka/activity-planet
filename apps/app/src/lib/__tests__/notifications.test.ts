@@ -418,7 +418,7 @@ describe("moderator alerts (migration 77)", () => {
     expect(notificationCopy(col, NOW).body).toContain("not read");
   });
 
-  // Migration 85.
+  // Migration 85. How many comes first: the inbox row shows two lines of the body.
   it("says which jobs or sources a collector alert is about", () => {
     const body = (payload: Record<string, unknown>) =>
       notificationCopy(
@@ -426,17 +426,34 @@ describe("moderator alerts (migration 77)", () => {
         NOW,
       ).body;
     expect(body({ alert: "jobs_overdue", count: 2, names: "ingest, verify" })).toBe(
-      "Not run on time: Nightly events read, Organizer checks.",
+      "Jobs not run on time (2): Nightly events read, Organizer checks.",
     );
     expect(body({ alert: "jobs_overdue", count: 1, names: "a_new_job" })).toBe(
-      "Not run on time: a_new_job.",
+      "Jobs not run on time (1): a_new_job.",
     );
     expect(body({ alert: "sources_stale", count: 1, names: "Piedmont Park" })).toBe(
-      "Not read on time: Piedmont Park.",
+      "Sources not read on time (1): Piedmont Park.",
     );
+    // names holds at most three: exactly three has no "more", four has one more.
+    expect(body({ alert: "sources_stale", count: 3, names: "A, B, C" })).toBe(
+      "Sources not read on time (3): A, B, C.",
+    );
+    expect(body({ alert: "sources_stale", count: 4, names: "A, B, C" })).toBe(
+      "Sources not read on time (4): A, B, C and 1 more.",
+    );
+    expect(body({ alert: "sources_stale", count: 40, names: "A, B, C" })).toBe(
+      "Sources not read on time (40): A, B, C and 37 more.",
+    );
+    // The alert is sent for a streak of 7 and for a single event that could not be saved, so
+    // the sentence claims neither on its own.
     expect(
       body({ alert: "sources_failing", count: 5, names: "Piedmont Park, Park Pride, BeltLine" }),
-    ).toBe("Failing night after night: Piedmont Park, Park Pride, BeltLine and 2 more.");
+    ).toBe(
+      "Failing sources (5): Piedmont Park, Park Pride, BeltLine and 2 more. Each read nothing 7 runs in a row or had an event that could not be saved.",
+    );
+    expect(body({ alert: "sources_failing", count: 1, names: "Piedmont Park" })).toBe(
+      "Failing sources (1): Piedmont Park. Each read nothing 7 runs in a row or had an event that could not be saved.",
+    );
     // A notice from before migration 85 has a count only.
     expect(body({ alert: "sources_failing", count: 2 })).toBe("Some event sources keep failing.");
     expect(body({ alert: "jobs_overdue", count: 3 })).toBe("A collector job has not run on time.");
@@ -460,10 +477,28 @@ describe("moderator alerts (migration 77)", () => {
     expect(body({ alert: "http_errors", count: 3, total: 3, top: "<b>x</b>" })).toBe(
       "3 of 3 server calls failed in the last 6 hours.",
     );
+    // The day the runs failed on, how many jobs, and up to three of their names. count is the
+    // failed runs and is not shown.
+    expect(
+      body({
+        alert: "cron_failures",
+        day: "2026-12-23",
+        count: 9,
+        jobs: 2,
+        names: "recs-embed, import-feed-7",
+      }),
+    ).toBe("Scheduled jobs failed on Dec 23 (2): recs-embed, import-feed-7.");
+    expect(
+      body({ alert: "cron_failures", day: "2026-12-23", count: 9, jobs: 5, names: "a, b, c" }),
+    ).toBe("Scheduled jobs failed on Dec 23 (5): a, b, c and 2 more.");
+    // A day that is not a date is left out, never shown as it came.
+    expect(body({ alert: "cron_failures", day: "<b>today</b>", jobs: 1, names: "a" })).toBe(
+      "Scheduled jobs failed in the last day (1): a.",
+    );
+    // Notices from before migration 85, or its first draft (names without day and jobs).
     expect(body({ alert: "cron_failures", count: 2, names: "recs-embed, import-feed-7" })).toBe(
       "Scheduled jobs failed in the last day: recs-embed, import-feed-7.",
     );
-    // Notices from before migration 85.
     expect(body({ alert: "http_errors", count: 2 })).toBe("Server calls failed in the last day.");
     expect(body({ alert: "cron_failures", count: 1 })).toBe(
       "Scheduled jobs failed in the last day.",

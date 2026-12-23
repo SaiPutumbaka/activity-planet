@@ -4,7 +4,7 @@
 //   GET  /collector/tiles?status=wanted,refresh&limit=20  -> place_tiles_queue()
 //   POST /collector/ingest/places {tile_id, run_id, source?, batch_no?, rows}
 //                                                         -> ingest_places() (<= 2,000 rows)
-//   POST /collector/ingest/events {run_id, source, items, complete, enable}
+//   POST /collector/ingest/events {run_id, source, items, complete, enable, gap?}
 //                                                         -> collector_ingest_events() (one event
 //                                                            source's complete item set, <= 2,000;
 //                                                            D-040 event collector, migration 37)

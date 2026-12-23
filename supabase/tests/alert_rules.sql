@@ -14,19 +14,28 @@
 --     overrides one and a bad value is ignored; the snapshot marks a job
 --     overdue after 37 hours, not after 30, and says its limit; a source is
 --     stale after 50 hours, not after 30.
---   3 Failing streak: three batches that read nothing give 3 and a retry of
---     the same run adds nothing; a batch with only listed ids, and an
---     incomplete batch with items, each reset it.
---   4 Alerts: sources_failing needs 7 in a row (6 sends nothing), names the
---     source and comes once per set and week; jobs_overdue names the job;
---     sources_stale stays quiet while the ingest job is overdue and names the
---     source once it is not; a member gets none.
+--   3 Failing streak. Without the collector's gap flag (an older caller): three
+--     incomplete batches with nothing in them give 3, a retry of the same run
+--     adds nothing, a batch with only listed ids and an incomplete batch with
+--     items each reset it. With the flag: a failed read that brought nothing
+--     adds one, a read that went through and found nothing resets and never
+--     climbs, a failed read that still brought items resets. An item error in
+--     the first chunk of a large post counts once and stays on the row through
+--     the run's later chunks and a retry; the next run clears it.
+--   4 Alerts: sources_failing needs 7 in a row (6 sends nothing) or an item
+--     error, names the source and comes once per set and week; jobs_overdue
+--     names the job, is not blocked by a notice the old rule wrote that day,
+--     comes again the same day when another job falls behind and not when
+--     one catches up or when the day's notices together already name every
+--     late job; sources_stale stays quiet while the ingest job is
+--     overdue and names the source once it is not; a member gets none.
 --   5 Outbound calls and scheduled jobs: 1 to 3 failures among 22 are no
---     alert, half of them are, and so are 10 whatever the total; with real
---     rows the http_errors notice says how
---     many of how many and the most common failure, cron_failures names the
---     job, each is keyed by the UTC day of its latest failure, and a second
---     run adds nothing.
+--     alert, half of them are, and so are 10 whatever the total; the key is
+--     today's day only when today's calls reach the bar on their own, else
+--     yesterday's; with real rows the http_errors notice says how many of how
+--     many and the most common failure; cron_failures comes per day and set of
+--     failed jobs with the day, how many jobs and their names, again when a
+--     second job fails that day, and a second run adds nothing.
 -- ============================================================================
 begin;
 
@@ -52,6 +61,17 @@ create function pg_temp.items(p_tag text) returns jsonb language sql as $$
     'external_id', 'a1', 'title', 'Alert rules item ' || p_tag,
     'starts_at', to_char(date_trunc('hour', now()) + interval '4 days', 'YYYY-MM-DD"T"HH24:00:00"Z"'),
     'url', 'https://aptest-' || p_tag || '-alerts.org/e/1', 'location', 'Test hall'));
+$$;
+
+-- An item the import cannot save (its start is not a time): an item error.
+create function pg_temp.bad_items(p_tag text) returns jsonb language sql as $$
+  select jsonb_build_array(jsonb_build_object(
+    'external_id', 'b1', 'title', 'Alert rules bad item ' || p_tag, 'starts_at', 'not-a-time',
+    'url', 'https://aptest-' || p_tag || '-alerts.org/e/b1', 'location', 'Test hall'));
+$$;
+
+create function pg_temp.last_error(p_tag text) returns text language sql as $$
+  select last_error from public.feed_sources where slug = 'aptest-' || p_tag || '-alerts';
 $$;
 
 -- Every job ran just now, except the ones a check ages on purpose.
@@ -112,9 +132,16 @@ begin
      or has_function_privilege('authenticated', 'public.collector_health_snapshot()', 'execute')
      or has_function_privilege('authenticated', 'public.collector_job_stale_after(text)', 'execute')
      or has_function_privilege('authenticated', 'private.ops_http_alert_due(integer, integer)', 'execute')
-     or has_function_privilege('authenticated', 'public.collector_ingest_events(jsonb, jsonb, boolean, boolean, text, jsonb)', 'execute')
-     or not has_function_privilege('service_role', 'public.collector_ingest_events(jsonb, jsonb, boolean, boolean, text, jsonb)', 'execute') then
+     or has_function_privilege('authenticated', 'private.ops_http_alert_day(integer, integer, integer, integer, date)', 'execute')
+     or has_function_privilege('anon', 'public.collector_ingest_events(jsonb, jsonb, boolean, boolean, text, jsonb, boolean)', 'execute')
+     or has_function_privilege('authenticated', 'public.collector_ingest_events(jsonb, jsonb, boolean, boolean, text, jsonb, boolean)', 'execute')
+     or not has_function_privilege('service_role', 'public.collector_ingest_events(jsonb, jsonb, boolean, boolean, text, jsonb, boolean)', 'execute') then
     raise exception 'FAIL 1 the rebuilt functions have the wrong grants';
+  end if;
+  -- Two functions of that name would make a call with six named arguments ambiguous.
+  if (select count(*) from pg_proc p join pg_namespace ns on ns.oid = p.pronamespace
+       where ns.nspname = 'public' and p.proname = 'collector_ingest_events') <> 1 then
+    raise exception 'FAIL 1 collector_ingest_events is not exactly one function';
   end if;
   if to_regclass('cron.job') is not null
      and not exists (select 1 from cron.job where jobname = 'ops-health-alerts' and schedule = '17 * * * *') then
@@ -192,39 +219,123 @@ end $$;
 do $$
 declare
   v_tag text := current_setting('t.tag');
+  v_run text := 'ar-' || current_setting('t.tag');
+  v_res jsonb;
   i     integer;
 begin
   if pg_temp.streak(v_tag) <> 0 then raise exception 'FAIL 3 the streak does not start at 0'; end if;
+
+  -- (a) A caller that does not send the gap flag: incomplete and empty is taken as a failed read.
   for i in 1..3 loop
-    perform public.collector_ingest_events(pg_temp.src(v_tag), '[]'::jsonb, false, true, 'ar-' || v_tag || '-e' || i);
+    perform public.collector_ingest_events(pg_temp.src(v_tag), '[]'::jsonb, false, true, v_run || '-e' || i);
   end loop;
   if pg_temp.streak(v_tag) <> 3 then
     raise exception 'FAIL 3 three batches that read nothing give %, not 3', pg_temp.streak(v_tag);
   end if;
   -- The third post again under the same run id (its answer was lost): one bad night is one.
-  perform public.collector_ingest_events(pg_temp.src(v_tag), '[]'::jsonb, false, true, 'ar-' || v_tag || '-e3');
+  perform public.collector_ingest_events(pg_temp.src(v_tag), '[]'::jsonb, false, true, v_run || '-e3');
   if pg_temp.streak(v_tag) <> 3 then
     raise exception 'FAIL 3 a retry of the same run made the streak %', pg_temp.streak(v_tag);
   end if;
   -- A sampled listing with nothing new in the window: no items, but the listed id was read.
-  perform public.collector_ingest_events(pg_temp.src(v_tag), '[]'::jsonb, false, true, 'ar-' || v_tag || '-s', '["a1"]'::jsonb);
+  perform public.collector_ingest_events(pg_temp.src(v_tag), '[]'::jsonb, false, true, v_run || '-s', '["a1"]'::jsonb);
   if pg_temp.streak(v_tag) <> 0 then
     raise exception 'FAIL 3 a batch with a listed id left the streak at %', pg_temp.streak(v_tag);
   end if;
   for i in 1..2 loop
-    perform public.collector_ingest_events(pg_temp.src(v_tag), '[]'::jsonb, false, true, 'ar-' || v_tag || '-f' || i);
+    perform public.collector_ingest_events(pg_temp.src(v_tag), '[]'::jsonb, false, true, v_run || '-f' || i);
   end loop;
   if pg_temp.streak(v_tag) <> 2 then raise exception 'FAIL 3 two empty batches give %, not 2', pg_temp.streak(v_tag); end if;
   -- A sampled listing is never complete: its items must reset the streak all the same.
-  perform public.collector_ingest_events(pg_temp.src(v_tag), pg_temp.items(v_tag), false, true, 'ar-' || v_tag || '-i');
+  perform public.collector_ingest_events(pg_temp.src(v_tag), pg_temp.items(v_tag), false, true, v_run || '-i');
   if pg_temp.streak(v_tag) <> 0 then
     raise exception 'FAIL 3 an incomplete batch with items left the streak at %', pg_temp.streak(v_tag);
   end if;
   -- A seen list that is not an array is nothing listed, not an error here.
-  perform public.collector_ingest_events(pg_temp.src(v_tag), '[]'::jsonb, false, true, 'ar-' || v_tag || '-n', null);
+  perform public.collector_ingest_events(pg_temp.src(v_tag), '[]'::jsonb, false, true, v_run || '-n', null);
   if pg_temp.streak(v_tag) <> 1 then raise exception 'FAIL 3 an empty batch without a seen list gives %, not 1', pg_temp.streak(v_tag); end if;
-  perform public.collector_ingest_events(pg_temp.src(v_tag), pg_temp.items(v_tag), true, true, 'ar-' || v_tag || '-c');
+  perform public.collector_ingest_events(pg_temp.src(v_tag), pg_temp.items(v_tag), true, true, v_run || '-c');
   if pg_temp.streak(v_tag) <> 0 then raise exception 'FAIL 3 a complete batch did not reset the streak'; end if;
+
+  -- (b) With the collector's gap flag. A failed read that brought nothing adds one each run.
+  for i in 1..2 loop
+    perform public.collector_ingest_events(p_source => pg_temp.src(v_tag), p_items => '[]'::jsonb, p_complete => false,
+                                           p_enable => true, p_run_id => v_run || '-g' || i, p_gap => true);
+  end loop;
+  if pg_temp.streak(v_tag) <> 2 then raise exception 'FAIL 3 two failed reads give %, not 2', pg_temp.streak(v_tag); end if;
+  perform public.collector_ingest_events(p_source => pg_temp.src(v_tag), p_items => '[]'::jsonb, p_complete => false,
+                                         p_enable => true, p_run_id => v_run || '-g2', p_gap => true);
+  if pg_temp.streak(v_tag) <> 2 then
+    raise exception 'FAIL 3 a retry of a failed read made the streak %', pg_temp.streak(v_tag);
+  end if;
+  -- The read went through and the listing has nothing coming up: a healthy source. This is the
+  -- case the old rule and the rule without the flag both count as a failure.
+  perform public.collector_ingest_events(p_source => pg_temp.src(v_tag), p_items => '[]'::jsonb, p_complete => false,
+                                         p_enable => true, p_run_id => v_run || '-h0', p_gap => false);
+  if pg_temp.streak(v_tag) <> 0 then
+    raise exception 'FAIL 3 a read that went through and found nothing left the streak at %', pg_temp.streak(v_tag);
+  end if;
+  for i in 1..8 loop
+    perform public.collector_ingest_events(p_source => pg_temp.src(v_tag), p_items => '[]'::jsonb, p_complete => false,
+                                           p_enable => true, p_run_id => v_run || '-h' || i, p_gap => false);
+  end loop;
+  if pg_temp.streak(v_tag) <> 0 then
+    raise exception 'FAIL 3 eight empty nights of a readable listing gave a streak of %', pg_temp.streak(v_tag);
+  end if;
+  -- A read with a gap that still brought items read something: reset.
+  perform public.collector_ingest_events(p_source => pg_temp.src(v_tag), p_items => '[]'::jsonb, p_complete => false,
+                                         p_enable => true, p_run_id => v_run || '-g3', p_gap => true);
+  perform public.collector_ingest_events(p_source => pg_temp.src(v_tag), p_items => pg_temp.items(v_tag), p_complete => false,
+                                         p_enable => true, p_run_id => v_run || '-g4', p_gap => true);
+  if pg_temp.streak(v_tag) <> 0 then
+    raise exception 'FAIL 3 a read with a gap that brought items left the streak at %', pg_temp.streak(v_tag);
+  end if;
+
+  -- (c) A post of over 200 items comes as chunks <run>-p1, <run>-p2, ... and the last under
+  -- <run>. An item error in the first chunk counts once and is still on the row at the end.
+  v_res := public.collector_ingest_events(p_source => pg_temp.src(v_tag), p_items => pg_temp.bad_items(v_tag), p_complete => false,
+                                          p_enable => true, p_run_id => v_run || '-R-p1', p_gap => false);
+  if v_res ->> 'first_error' is null then
+    raise exception 'FAIL 3 an item whose start is not a time gave no item error (the checks below need one)';
+  end if;
+  if pg_temp.streak(v_tag) <> 1 or pg_temp.last_error(v_tag) is null then
+    raise exception 'FAIL 3 an item error gave streak % and last_error %', pg_temp.streak(v_tag), pg_temp.last_error(v_tag) is not null;
+  end if;
+  perform public.collector_ingest_events(p_source => pg_temp.src(v_tag), p_items => pg_temp.items(v_tag), p_complete => false,
+                                         p_enable => true, p_run_id => v_run || '-R-p2', p_gap => false);
+  if pg_temp.streak(v_tag) <> 1 or pg_temp.last_error(v_tag) is null then
+    raise exception 'FAIL 3 a clean second chunk erased the first chunk''s item error (streak %, error kept %)',
+      pg_temp.streak(v_tag), pg_temp.last_error(v_tag) is not null;
+  end if;
+  -- A second item error later in the same run is the same bad night, not a second one.
+  perform public.collector_ingest_events(p_source => pg_temp.src(v_tag), p_items => pg_temp.bad_items(v_tag), p_complete => false,
+                                         p_enable => true, p_run_id => v_run || '-R-p3', p_gap => false);
+  if pg_temp.streak(v_tag) <> 1 then
+    raise exception 'FAIL 3 two item errors in one run gave a streak of %', pg_temp.streak(v_tag);
+  end if;
+  perform public.collector_ingest_events(p_source => pg_temp.src(v_tag), p_items => pg_temp.items(v_tag), p_complete => true,
+                                         p_enable => true, p_run_id => v_run || '-R', p_gap => false);
+  if pg_temp.streak(v_tag) <> 1 or pg_temp.last_error(v_tag) is null then
+    raise exception 'FAIL 3 the last chunk erased the run''s item error (streak %, error kept %)',
+      pg_temp.streak(v_tag), pg_temp.last_error(v_tag) is not null;
+  end if;
+  -- The last chunk again (its answer was lost).
+  perform public.collector_ingest_events(p_source => pg_temp.src(v_tag), p_items => pg_temp.items(v_tag), p_complete => true,
+                                         p_enable => true, p_run_id => v_run || '-R', p_gap => false);
+  if pg_temp.streak(v_tag) <> 1 or pg_temp.last_error(v_tag) is null then
+    raise exception 'FAIL 3 a retry of the last chunk erased the run''s item error';
+  end if;
+  -- The health panel calls it an item error.
+  if not exists (select 1 from jsonb_array_elements(public.collector_health_snapshot() -> 'failing') x
+                  where x.value ->> 'slug' = 'aptest-' || v_tag || '-alerts' and x.value ->> 'error' = 'item_error') then
+    raise exception 'FAIL 3 the source with an item error is not on the panel''s failing list';
+  end if;
+  -- The next run is clean: the error and the streak are gone.
+  perform public.collector_ingest_events(p_source => pg_temp.src(v_tag), p_items => pg_temp.items(v_tag), p_complete => true,
+                                         p_enable => true, p_run_id => v_run || '-S', p_gap => false);
+  if pg_temp.streak(v_tag) <> 0 or pg_temp.last_error(v_tag) is not null then
+    raise exception 'FAIL 3 a clean next run left streak % and the error %', pg_temp.streak(v_tag), pg_temp.last_error(v_tag) is not null;
+  end if;
   insert into ar_lines (line) values ('3 failing streak: ok');
 end $$;
 
@@ -238,6 +349,7 @@ declare
   v_name text := 'Alert rules source ' || v_tag;
   um     uuid := current_setting('t.um')::uuid;
   u1     uuid := current_setting('t.u1')::uuid;
+  v_day  text := to_char(now() at time zone 'UTC', 'YYYY-MM-DD');
   n      public.notifications%rowtype;
   v_cnt  integer;
 begin
@@ -279,24 +391,79 @@ begin
    where user_id = um and kind = 'collector_alert' and payload ->> 'alert' = 'sources_failing';
   if v_cnt <> 1 then raise exception 'FAIL 4 the same failing set was announced % times', v_cnt; end if;
   update public.feed_sources set collector_fail_streak = 0 where slug = v_slug;
+  -- One event that could not be saved is an alert at once, whatever the streak.
+  delete from public.notifications
+   where user_id = um and kind = 'collector_alert' and payload ->> 'alert' = 'sources_failing';
+  update public.feed_sources set collector_fail_streak = 1, last_error = 'b1: test' where slug = v_slug;
+  perform public.collector_health_alerts();
+  if not exists (select 1 from public.notifications
+                  where user_id = um and kind = 'collector_alert' and payload ->> 'alert' = 'sources_failing'
+                    and payload ->> 'names' = v_name) then
+    raise exception 'FAIL 4 an item error sent no sources_failing alert';
+  end if;
+  update public.feed_sources set collector_fail_streak = 0, last_error = null where slug = v_slug;
 
+  -- A notice the old rule wrote earlier today (its key is the day alone, it names nothing)
+  -- must not stop the new one.
+  perform public.enqueue_notification(um, 'collector_alert', 'collector_alert:jobs_overdue:' || v_day || ':' || um::text,
+                                      null, null, null, null, jsonb_build_object('alert', 'jobs_overdue', 'count', 1));
   -- The ingest job is overdue and the source went unread: jobs_overdue says so, sources_stale
   -- stays quiet.
   update public.collector_job_runs set finished_at = now() - interval '37 hours' where job = 'ingest';
   update public.feed_sources set collector_seen_at = now() - interval '50 hours' where slug = v_slug;
   perform public.collector_health_alerts();
   select * into n from public.notifications
-   where user_id = um and kind = 'collector_alert' and payload ->> 'alert' = 'jobs_overdue';
+   where user_id = um and kind = 'collector_alert' and payload ->> 'alert' = 'jobs_overdue' and payload ? 'names';
   if n.id is null or n.payload ->> 'names' is distinct from 'ingest' or (n.payload ->> 'count')::integer is distinct from 1 then
     raise exception 'FAIL 4 jobs_overdue does not name the ingest job';
+  end if;
+  if n.dedupe_key !~ ('^collector_alert:jobs_overdue:' || v_day || ':[0-9a-f]{8}:' || um::text || '$') then
+    raise exception 'FAIL 4 the jobs_overdue key is not the day and the set of jobs';
   end if;
   if exists (select 1 from public.notifications
               where user_id = um and kind = 'collector_alert' and payload ->> 'alert' = 'sources_stale') then
     raise exception 'FAIL 4 sources_stale was sent while the ingest job was overdue';
   end if;
-  -- The job ran, the source was still skipped: now it is the source's own problem.
+  -- The same hour again: nothing new.
+  perform public.collector_health_alerts();
+  -- A second job falls behind later the same day: told, with both names.
+  update public.collector_job_runs set finished_at = now() - interval '25 hours' where job = 'verify';
+  perform public.collector_health_alerts();
+  select count(*) into v_cnt from public.notifications
+   where user_id = um and kind = 'collector_alert' and payload ->> 'alert' = 'jobs_overdue' and payload ? 'names';
+  if v_cnt <> 2 or not exists (select 1 from public.notifications
+                                where user_id = um and kind = 'collector_alert' and payload ->> 'alert' = 'jobs_overdue'
+                                  and payload ->> 'names' = 'ingest, verify' and (payload ->> 'count')::integer = 2) then
+    raise exception 'FAIL 4 a second overdue job the same day was not told (% named notices)', v_cnt;
+  end if;
+  -- The ingest job catches up and only the other one is still late. That list was never told
+  -- on its own, but a shorter list is no news.
   update public.collector_job_runs set finished_at = now() where job = 'ingest';
   perform public.collector_health_alerts();
+  select count(*) into v_cnt from public.notifications
+   where user_id = um and kind = 'collector_alert' and payload ->> 'alert' = 'jobs_overdue' and payload ? 'names';
+  if v_cnt <> 2 then raise exception 'FAIL 4 a job catching up was announced (% named notices)', v_cnt; end if;
+  -- A third job falls behind: told.
+  update public.collector_job_runs set finished_at = now() - interval '37 hours' where job = 'places_files';
+  perform public.collector_health_alerts();
+  select count(*) into v_cnt from public.notifications
+   where user_id = um and kind = 'collector_alert' and payload ->> 'alert' = 'jobs_overdue' and payload ? 'names';
+  if v_cnt <> 3 or not exists (select 1 from public.notifications
+                                where user_id = um and kind = 'collector_alert' and payload ->> 'alert' = 'jobs_overdue'
+                                  and payload ->> 'names' = 'places_files, verify') then
+    raise exception 'FAIL 4 a third overdue job the same day was not told (% named notices)', v_cnt;
+  end if;
+  -- All three late at once. No single notice of today names all three, but together they do.
+  update public.collector_job_runs set finished_at = now() - interval '37 hours' where job = 'ingest';
+  perform public.collector_health_alerts();
+  select count(*) into v_cnt from public.notifications
+   where user_id = um and kind = 'collector_alert' and payload ->> 'alert' = 'jobs_overdue' and payload ? 'names';
+  if v_cnt <> 3 then
+    raise exception 'FAIL 4 jobs that today''s notices already named were announced again (% named notices)', v_cnt;
+  end if;
+
+  -- The ingest job ran and the source was still skipped: now it is the source's own problem
+  -- (the notice came with the run above in which only other jobs were late).
   select * into n from public.notifications
    where user_id = um and kind = 'collector_alert' and payload ->> 'alert' = 'sources_stale';
   if n.id is null or n.payload ->> 'names' is distinct from v_name or (n.payload ->> 'count')::integer is distinct from 1 then
@@ -315,13 +482,16 @@ do $$
 declare
   um       uuid := current_setting('t.um')::uuid;
   v_today  text := to_char(now() at time zone 'UTC', 'YYYY-MM-DD');
+  v_yday   text := to_char((now() at time zone 'UTC')::date - 1, 'YYYY-MM-DD');
   v_total  integer;
   v_failed integer;
   v_add    integer;
-  v_cron   integer;
-  v_more   integer;
-  v_job    bigint;
-  v_day    text;
+  v_most   integer;
+  v_most_y integer;
+  v_jobs   integer;
+  v_sig    text;
+  v_cnt    integer;
+  v_added  integer;
   n        public.notifications%rowtype;
 begin
   -- What December 2026 looked like: one to three failures in a window of about 22 calls.
@@ -342,6 +512,20 @@ begin
      or private.ops_http_alert_due(null, null) or private.ops_http_alert_due(10, null) then
     raise exception 'FAIL 5 fewer than three failures are an alert';
   end if;
+  -- The day in the key. An outage of 12 failed calls before midnight and one stray failure
+  -- after it (1 of today's 5 calls): still yesterday's notice, not a second one.
+  if private.ops_http_alert_day(22, 13, 5, 1, date '2026-12-24') is distinct from '2026-12-23' then
+    raise exception 'FAIL 5 one stray failure after midnight moved the key to the new day';
+  end if;
+  -- Today's calls are an alert on their own (an outage that goes on, or a new one): today.
+  if private.ops_http_alert_day(30, 14, 12, 10, date '2026-12-24') is distinct from '2026-12-24'
+     or private.ops_http_alert_day(6, 3, 6, 3, date '2026-12-24') is distinct from '2026-12-24' then
+    raise exception 'FAIL 5 failures of today alone are not keyed by today';
+  end if;
+  if private.ops_http_alert_day(22, 2, 5, 2, date '2026-12-24') is not null
+     or private.ops_http_alert_day(0, 0, 0, 0, date '2026-12-24') is not null then
+    raise exception 'FAIL 5 a window that is no alert has a key day';
+  end if;
   if to_regclass('net._http_response') is null or to_regclass('cron.job_run_details') is null then
     raise exception 'FAIL 5 pg_net or pg_cron is missing here, so the alert queries cannot be checked';
   end if;
@@ -355,21 +539,31 @@ begin
   insert into net._http_response (id, status_code, timed_out, created)
   select -1000000 - g, 599, false, now() from generate_series(1, v_add) g;
 
-  -- Failed runs of one job 23 hours ago, more of them than any other job has.
-  select j.jobid into v_job from cron.job j where j.jobname = 'ops-health-alerts';
-  if v_job is null then raise exception 'FAIL 5 the ops-health-alerts job is not scheduled'; end if;
-  select count(*) into v_cron from cron.job_run_details d
-   where d.start_time > now() - interval '1 day' and d.status = 'failed';
-  v_more := v_cron + 1;
+  -- Failed runs today of a job no schedule knows (shown as "job <id>"), more of them than any
+  -- real job has today, and the same for another such job yesterday at 22:00 UTC.
+  select coalesce(max(x.c), 0) into v_most
+    from (select count(*) as c from cron.job_run_details d
+           where d.status = 'failed' and d.start_time >= date_trunc('day', now(), 'UTC') group by d.jobid) x;
   insert into cron.job_run_details (jobid, runid, database, username, command, status, return_message, start_time, end_time)
-  select v_job, -1000000 - g, current_database(), current_user, 'select 1', 'failed', 'alert rules test',
-         now() - interval '23 hours', now() - interval '23 hours'
-    from generate_series(1, v_more) g;
-  select to_char(max(d.start_time) at time zone 'UTC', 'YYYY-MM-DD') into v_day
-    from cron.job_run_details d where d.start_time > now() - interval '1 day' and d.status = 'failed';
+  select -4242421, -1000000 - g, current_database(), current_user, 'select 1', 'failed', 'alert rules test', now(), now()
+    from generate_series(1, v_most + 1) g;
+  select coalesce(max(x.c), 0) into v_most_y
+    from (select count(*) as c from cron.job_run_details d
+           where d.status = 'failed' and d.start_time >= date_trunc('day', now(), 'UTC') - interval '1 day'
+             and d.start_time < date_trunc('day', now(), 'UTC') group by d.jobid) x;
+  insert into cron.job_run_details (jobid, runid, database, username, command, status, return_message, start_time, end_time)
+  select -4242423, -2000000 - g, current_database(), current_user, 'select 1', 'failed', 'alert rules test',
+         date_trunc('day', now(), 'UTC') - interval '2 hours', date_trunc('day', now(), 'UTC') - interval '2 hours'
+    from generate_series(1, v_most_y + 1) g;
+  -- What today's notice must hold: the jobs that failed today and the hash of their names.
+  select count(*)::integer, md5(string_agg(x.jobname, ',' order by x.jobname)) into v_jobs, v_sig
+    from (select distinct coalesce(j.jobname, 'job ' || d.jobid) as jobname
+            from cron.job_run_details d left join cron.job j on j.jobid = d.jobid
+           where d.status = 'failed' and d.start_time >= date_trunc('day', now(), 'UTC')) x;
 
-  if public.ops_health_alerts() < 2 then
-    raise exception 'FAIL 5 ops_health_alerts added fewer than two notices';
+  v_added := public.ops_health_alerts();
+  if v_added < 3 then
+    raise exception 'FAIL 5 ops_health_alerts added % notices, not the three expected or more', v_added;
   end if;
 
   select * into n from public.notifications
@@ -384,27 +578,44 @@ begin
     raise exception 'FAIL 5 the http_errors notice does not say how many of how many and the most common failure';
   end if;
   if n.dedupe_key is distinct from 'ops_alert:http_errors:' || v_today || ':' || um::text then
-    raise exception 'FAIL 5 the http_errors key is not the UTC day of the latest failure';
+    raise exception 'FAIL 5 the http_errors key is not today''s day for failures of today';
   end if;
 
   select * into n from public.notifications
-   where user_id = um and kind = 'ops_alert' and payload ->> 'alert' = 'cron_failures';
-  if n.id is null then raise exception 'FAIL 5 failed scheduled runs sent no cron_failures alert'; end if;
-  if (n.payload ->> 'count')::integer not between v_cron + v_more and v_cron + v_more + 2
-     or n.payload ->> 'names' is null or n.payload ->> 'names' not like 'ops-health-alerts%' or n.payload ? 'key' then
-    raise exception 'FAIL 5 the cron_failures notice does not name the job that failed most';
+   where user_id = um and kind = 'ops_alert' and payload ->> 'alert' = 'cron_failures' and payload ->> 'day' = v_today;
+  if n.id is null then raise exception 'FAIL 5 failed scheduled runs of today sent no cron_failures alert'; end if;
+  if (n.payload ->> 'jobs')::integer is distinct from v_jobs
+     or (n.payload ->> 'count')::integer < v_most + 1
+     or n.payload ->> 'names' is null or n.payload ->> 'names' not like 'job -4242421%' or n.payload ? 'key' then
+    raise exception 'FAIL 5 the cron_failures notice does not say how many jobs and name the one that failed most';
   end if;
-  -- Runs that failed 23 hours ago are keyed by their own day, so after midnight the hourly job
-  -- does not announce them a second time.
-  if n.dedupe_key is distinct from 'ops_alert:cron_failures:' || v_day || ':' || um::text then
-    raise exception 'FAIL 5 the cron_failures key is not the UTC day of the latest failed run';
+  if n.dedupe_key is distinct from 'ops_alert:cron_failures:' || v_today || ':' || left(v_sig, 8) || ':' || um::text then
+    raise exception 'FAIL 5 the cron_failures key is not the day and the set of failed jobs';
   end if;
-  if v_cron = 0 and v_day is distinct from to_char((now() - interval '23 hours') at time zone 'UTC', 'YYYY-MM-DD') then
-    raise exception 'FAIL 5 the latest failed run is not the one from 23 hours ago';
+  -- Yesterday's failed run has its own notice, keyed by its own day.
+  select * into n from public.notifications
+   where user_id = um and kind = 'ops_alert' and payload ->> 'alert' = 'cron_failures' and payload ->> 'day' = v_yday;
+  if n.id is null or n.payload ->> 'names' not like 'job -4242423%'
+     or n.dedupe_key !~ ('^ops_alert:cron_failures:' || v_yday || ':[0-9a-f]{8}:' || um::text || '$') then
+    raise exception 'FAIL 5 yesterday''s failed run has no notice of its own day';
   end if;
 
   if public.ops_health_alerts() <> 0 then
     raise exception 'FAIL 5 a second run the same hour added notices';
+  end if;
+  -- A second job fails later today: told (the set grew), once.
+  insert into cron.job_run_details (jobid, runid, database, username, command, status, return_message, start_time, end_time)
+  values (-4242422, -3000001, current_database(), current_user, 'select 1', 'failed', 'alert rules test', now(), now());
+  perform public.ops_health_alerts();
+  select count(*) into v_cnt from public.notifications
+   where user_id = um and kind = 'ops_alert' and payload ->> 'alert' = 'cron_failures' and payload ->> 'day' = v_today;
+  if v_cnt <> 2 or not exists (select 1 from public.notifications
+                                where user_id = um and kind = 'ops_alert' and payload ->> 'alert' = 'cron_failures'
+                                  and payload ->> 'day' = v_today and (payload ->> 'jobs')::integer = v_jobs + 1) then
+    raise exception 'FAIL 5 a second job failing the same day was not told (% notices for today)', v_cnt;
+  end if;
+  if public.ops_health_alerts() <> 0 then
+    raise exception 'FAIL 5 a run after the second job''s notice added more';
   end if;
   insert into ar_lines (line) values ('5 outbound calls and scheduled jobs: ok');
 end $$;

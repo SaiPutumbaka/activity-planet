@@ -306,6 +306,26 @@ Deno.test("a health alert says how many calls failed and how, and which jobs", (
     body({ alert: "http_errors", count: 3, total: 3, top: "see https://example.org" }),
     "3 of 3 server calls failed in the last 6 hours. Check the function logs.",
   );
+  // The day the runs failed on, how many jobs, and up to three of their names.
+  assertEquals(
+    body({
+      alert: "cron_failures",
+      day: "2026-12-23",
+      count: 9,
+      jobs: 2,
+      names: "recs-embed,\nimport-feed-7",
+    }),
+    "Scheduled jobs failed on Dec 23 (2): recs-embed, import-feed-7. Check cron.job_run_details.",
+  );
+  assertEquals(
+    body({ alert: "cron_failures", day: "2026-12-23", count: 9, jobs: 5, names: "a, b, c" }),
+    "Scheduled jobs failed on Dec 23 (5): a, b, c and 2 more. Check cron.job_run_details.",
+  );
+  assertEquals(
+    body({ alert: "cron_failures", day: "see https://example.org", jobs: 3, names: "a, b, c" }),
+    "Scheduled jobs failed in the last day (3): a, b, c. Check cron.job_run_details.",
+  );
+  // Names without a day and a job count (the first draft of migration 85).
   assertEquals(
     body({ alert: "cron_failures", count: 2, names: "recs-embed,\nimport-feed-7" }),
     "Scheduled jobs failed in the last day: recs-embed, import-feed-7. Check cron.job_run_details.",
@@ -319,6 +339,32 @@ Deno.test("a health alert says how many calls failed and how, and which jobs", (
     body({ alert: "cron_failures", count: 1 }),
     "Scheduled jobs failed in the last day. Check cron.job_run_details.",
   );
+});
+
+Deno.test("a health alert's new body reaches the email and the push as plain text", () => {
+  const r = render(
+    n({
+      kind: "ops_alert",
+      event_id: null,
+      payload: {
+        alert: "cron_failures",
+        day: "2026-12-23",
+        count: 4,
+        jobs: 2,
+        names: "send-notifications, <b>places-fill</b>",
+      },
+    }),
+    links,
+  );
+  const body =
+    "Scheduled jobs failed on Dec 23 (2): send-notifications, <b>places-fill</b>. Check cron.job_run_details.";
+  assertStringIncludes(r.text, body);
+  // In HTML the job name is text, not markup.
+  assert(!r.html.includes("<b>places-fill"));
+  assertStringIncludes(r.html, "&lt;b&gt;places-fill&lt;/b&gt;");
+  // The push line is the same sentence, cut to its limit.
+  assert(r.push.body.length <= 180);
+  assertStringIncludes(body, r.push.body.replace(/…$/, "").trimEnd());
 });
 
 // Migration 84.

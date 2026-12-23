@@ -328,6 +328,11 @@ export interface EventsArgs {
   p_run_id: string;
   /** External ids the source still lists that the job did not send (ids only). */
   p_seen: string[];
+  /**
+   * Part of the source could not be read (the collector's gap flag, migration 85). Left out
+   * when the caller did not say, so the database judges the batch by its old rule.
+   */
+  p_gap?: boolean;
 }
 
 /** collector_ingest_events' largest seen-id list (migration 38). */
@@ -338,7 +343,7 @@ const SLUG = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 /**
  * Body of POST /collector/ingest/events: {run_id, source: {slug, kind, url, name, attribution,
  * lane, enabled, hubs?, homepage_url?, images_licensed?, region?}, items: [...], seen?: [external
- * ids], complete, enable}. The shape is
+ * ids], complete, enable, gap?}. The shape is
  * checked here; collector_ingest_events validates every field again.
  */
 export function parseEventsBody(body: unknown): Parsed<EventsArgs> & { runId?: string } {
@@ -366,6 +371,7 @@ export function parseEventsBody(body: unknown): Parsed<EventsArgs> & { runId?: s
     seen.some((id) => typeof id !== "string" || id.length < 1 || id.length > 200)
   )
     return { ok: false, error: "invalid_seen" };
+  if (b.gap !== undefined && typeof b.gap !== "boolean") return { ok: false, error: "invalid_gap" };
   return {
     ok: true,
     runId: b.run_id,
@@ -376,6 +382,7 @@ export function parseEventsBody(body: unknown): Parsed<EventsArgs> & { runId?: s
       p_enable: b.enable === true,
       p_run_id: b.run_id,
       p_seen: seen as string[],
+      ...(typeof b.gap === "boolean" ? { p_gap: b.gap } : {}),
     },
   };
 }

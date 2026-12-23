@@ -31,7 +31,7 @@ create temp table cif_hits (n integer);
 -- ---------------------------------------------------------------------------
 do $$
 declare
-  v_sig text := 'public.collector_ingest_events(jsonb, jsonb, boolean, boolean, text, jsonb)';
+  v_sig text := 'public.collector_ingest_events(jsonb, jsonb, boolean, boolean, text, jsonb, boolean)';
 begin
   if (select string_to_array(value, '.')::int[] from public.meta where key = 'schema_version') < array[2, 35] then
     raise exception 'FAIL schema_version is older than 2.35';

@@ -6106,6 +6106,7 @@ export type Database = {
         Args: {
           p_complete?: boolean;
           p_enable?: boolean;
+          p_gap?: boolean;
           p_items: Json;
           p_run_id?: string;
           p_seen?: Json;

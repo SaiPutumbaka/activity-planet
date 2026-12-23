@@ -277,6 +277,18 @@ Deno.test("events body: POST /ingest/events, shape checked before the database s
       error: "invalid_seen",
     });
   }
+  // Migration 85: the collector's gap flag is passed on only when it was sent, so a caller
+  // that does not know it leaves the database to its old rule.
+  const base6 = { run_id: "r", source, items: [], complete: false };
+  const noGap = parseEventsBody(base6);
+  assertEquals(noGap.ok && "p_gap" in noGap.args, false);
+  const gapTrue = parseEventsBody({ ...base6, gap: true });
+  assertEquals(gapTrue.ok && gapTrue.args.p_gap, true);
+  const gapFalse = parseEventsBody({ ...base6, gap: false });
+  assertEquals(gapFalse.ok && gapFalse.args.p_gap, false);
+  for (const gap of [null, "true", 1]) {
+    assertEquals(parseEventsBody({ ...base6, gap }), { ok: false, error: "invalid_gap" });
+  }
   assertEquals(rpcError(JSON.stringify({ message: "source_not_collector" })), {
     error: "source_not_collector",
     status: 409,

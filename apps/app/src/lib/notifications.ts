@@ -54,6 +54,10 @@ export interface NotificationPayload {
   total?: number;
   /** http_errors (migration 85): the most common failure: "timeout", "error" or an HTTP status. */
   top?: string;
+  /** cron_failures (migration 85): the UTC day the runs failed on (YYYY-MM-DD). */
+  day?: string;
+  /** cron_failures (migration 85): how many jobs failed that day; names holds up to three. */
+  jobs?: number;
   /** Moderator alerts (migration 77). */
   queue?: string;
   priority?: number;
@@ -137,6 +141,8 @@ export function parsePayload(raw: unknown): NotificationPayload {
     names: str(r.names),
     total: num(r.total),
     top: str(r.top),
+    day: str(r.day),
+    jobs: num(r.jobs),
     queue: str(r.queue),
     priority: num(r.priority),
     due_at: str(r.due_at),
@@ -542,9 +548,22 @@ function namedList(names: string, count: number | undefined): string {
   return more > 0 ? `${names} and ${more} more` : names;
 }
 
+/** " (5)" after the subject, so the size of the problem is read before a long list is cut off. */
+function howMany(count: number | undefined): string {
+  return typeof count === "number" && count > 0 ? ` (${count})` : "";
+}
+
+/** "Dec 23" for a UTC day written YYYY-MM-DD; null for anything else. */
+function shortDay(day: string | undefined): string | null {
+  if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+  const d = new Date(`${day}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+}
+
 /**
- * Migration 85: an ops alert says how many of how many calls failed and how, or which jobs. A
- * notice from before it carries a count only and keeps the general sentence.
+ * Migration 85: an ops alert says how many of how many calls failed and how, or which jobs failed
+ * on which day. A notice from before it carries a count only and keeps the general sentence.
  */
 export function opsAlertBody(p: NotificationPayload): string | null {
   if (p.alert === "http_errors" && typeof p.count === "number" && typeof p.total === "number") {
@@ -558,8 +577,10 @@ export function opsAlertBody(p: NotificationPayload): string | null {
             : null;
     return `${p.count} of ${p.total} server calls failed in the last 6 hours${top ? ` (mostly ${top})` : ""}.`;
   }
-  if (p.alert === "cron_failures" && p.names)
-    return `Scheduled jobs failed in the last day: ${p.names}.`;
+  if (p.alert === "cron_failures" && p.names) {
+    const day = shortDay(p.day);
+    return `Scheduled jobs failed ${day ? `on ${day}` : "in the last day"}${howMany(p.jobs)}: ${namedList(p.names, p.jobs)}.`;
+  }
   return OPS_ALERTS[p.alert ?? ""] ?? null;
 }
 
@@ -587,8 +608,9 @@ export function dueSummary(p: NotificationPayload): string | null {
 }
 
 /**
- * Migration 85: a collector alert names the jobs or sources it is about. A notice from before it
- * carries a count only and keeps the general sentence.
+ * Migration 85: a collector alert names the jobs or sources it is about, with how many first
+ * (the inbox row shows two lines). A notice from before it carries a count only and keeps the
+ * general sentence.
  */
 export function collectorAlertBody(p: NotificationPayload): string | null {
   if (p.names) {
@@ -597,11 +619,14 @@ export function collectorAlertBody(p: NotificationPayload): string | null {
         .split(",")
         .map((j) => jobLabel(j.trim()))
         .filter(Boolean);
-      return `Not run on time: ${jobs.join(", ")}.`;
+      return `Jobs not run on time${howMany(jobs.length)}: ${jobs.join(", ")}.`;
     }
-    if (p.alert === "sources_stale") return `Not read on time: ${namedList(p.names, p.count)}.`;
+    if (p.alert === "sources_stale")
+      return `Sources not read on time${howMany(p.count)}: ${namedList(p.names, p.count)}.`;
+    // Says only what the database knows: the alert is sent for a streak of 7 and for one event
+    // that could not be saved, and the notice does not say which.
     if (p.alert === "sources_failing")
-      return `Failing night after night: ${namedList(p.names, p.count)}.`;
+      return `Failing sources${howMany(p.count)}: ${namedList(p.names, p.count)}. Each read nothing 7 runs in a row or had an event that could not be saved.`;
   }
   return COLLECTOR_ALERTS[p.alert ?? ""] ?? null;
 }

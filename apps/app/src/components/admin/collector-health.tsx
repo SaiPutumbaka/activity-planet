@@ -139,7 +139,7 @@ function Body({ h }: { h: CollectorHealth }) {
               <Row
                 key={s.slug}
                 label={s.name || s.slug}
-                value={`${s.streak} in a row · ${s.error === "item_error" ? "item error" : "read failed"}`}
+                value={`${s.streak} in a row · ${s.error === "item_error" ? "item error" : "nothing read"}`}
                 warn
               />
             ))}

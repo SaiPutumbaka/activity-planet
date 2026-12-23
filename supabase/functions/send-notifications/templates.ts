@@ -332,9 +332,18 @@ export function copyFor(
   }
 }
 
+/** "Dec 23" for a UTC day written YYYY-MM-DD; null for anything else. */
+function shortDay(day: string | undefined): string | null {
+  if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+  const d = new Date(`${day}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+}
+
 /**
- * Migration 85: http_errors says how many of how many calls failed and how; cron_failures names
- * the jobs. A notice queued before it carries a count only and keeps the general sentence.
+ * Migration 85: http_errors says how many of how many calls failed and how; cron_failures says
+ * the day, how many jobs and up to three of their names. A notice queued before it carries a
+ * count only and keeps the general sentence.
  */
 function opsAlertBody(p: Record<string, unknown>): string | null {
   const alert = str(p.alert) ?? "";
@@ -353,8 +362,12 @@ function opsAlertBody(p: Record<string, unknown>): string | null {
     return `${count} of ${total} server calls failed in the last 6 hours${top ? ` (mostly ${top})` : ""}. Check the function logs.`;
   }
   const names = str(p.names);
-  if (alert === "cron_failures" && names)
-    return `Scheduled jobs failed in the last day: ${oneLine(names, 200)}. Check cron.job_run_details.`;
+  if (alert === "cron_failures" && names) {
+    const day = shortDay(str(p.day));
+    const jobs = num(p.jobs);
+    const more = jobs !== undefined && jobs > 3 ? ` and ${jobs - 3} more` : "";
+    return `Scheduled jobs failed ${day ? `on ${day}` : "in the last day"}${jobs !== undefined && jobs > 0 ? ` (${jobs})` : ""}: ${oneLine(names, 200)}${more}. Check cron.job_run_details.`;
+  }
   return OPS_ALERTS[alert] ?? null;
 }
 

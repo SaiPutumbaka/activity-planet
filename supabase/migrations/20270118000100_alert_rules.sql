@@ -24,25 +24,41 @@
 --      the ingest job's limit plus 12 hours (48 by default); the snapshot says
 --      stale_after_hours, and each job its overdue_after_hours.
 --   3. collector_ingest_events (migration 76 body,
---      20270107000100_switch_on_review_fixes.sql): a batch that brought items
---      or listed ids resets the failing streak; only an item error, or an
---      incomplete batch with nothing in it, adds one, and a retried post of
---      the same run adds nothing. Streaks left over from the old rule are
---      cleared once for sources whose last batch read something.
+--      20270107000100_switch_on_review_fixes.sql), with a seventh argument
+--      p_gap (the six-argument function is dropped): the collector's own flag
+--      that part of the source could not be read. A batch that brought items
+--      or listed ids resets the failing streak, and so does a read that went
+--      through and found nothing (p_gap false: a listing with nothing coming
+--      up is healthy). Only an item error, or a failed read that brought
+--      nothing, adds one. Without the flag (an older caller) an incomplete
+--      batch with nothing in it is taken as a failed read. A retried post of
+--      the same run adds nothing; and once a run has an item error for a
+--      source, its later posts (the next chunks of a large batch, a retry)
+--      neither count again nor clear the error. Streaks left over from the old
+--      rule are cleared once for sources whose last batch read something.
 --   4. collector_health_alerts (migration 63 body): jobs_overdue names the
---      jobs; sources_stale names up to three sources and stays quiet while the
+--      jobs, once a UTC day and again the same day only when a job joins the
+--      list; sources_stale names up to three sources and stays quiet while the
 --      ingest job itself is overdue; sources_failing counts an item error or 7
---      empty runs in a row (the panel still lists from 3), names up to three
+--      failed runs in a row (the panel still lists from 3), names up to three
 --      sources and repeats once per set of sources and ISO week, not daily.
 --   5. ops_health_alerts (migration 77 body): http_errors needs at least 3
 --      failed calls that are at least half of the calls of the last 6 hours, or
 --      10 failed calls whatever the total (one function that always fails must
---      not hide behind a busy one that works), and says how many of how many
---      and the most common failure; cron_failures
---      names up to three jobs. The job now runs every hour at minute 17; a
---      notice is keyed by the UTC day of the latest failure, so the hourly run
---      does not announce yesterday's failure again after midnight.
---   6. Once: the unread notices of the four noisy kinds are marked read.
+--      not hide behind a busy one that works; the dispatchers retry every
+--      minute or two while work is waiting, so a real outage reaches 10 within
+--      the hour), and says how many of how many and the most common failure.
+--      Its key is the UTC day, and today's only when today's calls reach the
+--      bar on their own, so one stray failure after midnight does not announce
+--      yesterday's outage again. cron_failures is told per UTC day and set of
+--      failed jobs (the set of a day only grows, so a second job failing later
+--      that day is told too), with the day, how many jobs and up to three
+--      names. The job now runs every hour at minute 17. Not covered: a caller
+--      that posts fewer than 3 times in 6 hours and is not retried (the weekly
+--      scorecard, the first-night dispatch).
+--   6. Once: the unread notices of the four noisy kinds are marked read, and
+--      today's sources_stale and http_errors notices are removed so that their
+--      day keys are free if the new rules still find the problem.
 --   7. meta.schema_version 2.81 (never lowers a newer stamp).
 --
 -- Idempotent: safe to re-run. Checks: supabase/tests/alert_rules.sql and the
@@ -152,13 +168,19 @@ comment on function public.mod_collector_health() is
 -- ---------------------------------------------------------------------------
 -- 3. collector_ingest_events (migration 76 body, 20270107000100_switch_on_review_fixes.sql)
 -- ---------------------------------------------------------------------------
+-- Migration 85 adds p_gap. Postgres would keep the six-argument function beside the new one
+-- and then refuse a call with six named arguments as ambiguous, so the old one goes first.
+-- Both callers (the collector Edge Function and eventbrite-connect) name their arguments, so
+-- a call without p_gap resolves to the new function through its default.
+drop function if exists public.collector_ingest_events(jsonb, jsonb, boolean, boolean, text, jsonb);
 create or replace function public.collector_ingest_events(
   p_source   jsonb,
   p_items    jsonb,
   p_complete boolean default true,
   p_enable   boolean default false,
   p_run_id   text default null,
-  p_seen     jsonb default null
+  p_seen     jsonb default null,
+  p_gap      boolean default null   -- Migration 85: part of the source could not be read (collect.ts gap)
 ) returns jsonb
 language plpgsql
 security definer
@@ -189,7 +211,11 @@ declare
   v_repeat   boolean := false;
   v_enabled  boolean;
   v_items    jsonb;
-  v_listed   integer;   -- Migration 85
+  -- Migration 85
+  v_listed     integer;
+  v_prev_run   text;
+  v_prev_error text;
+  v_same_run   boolean := false;
 begin
   if p_source is null or jsonb_typeof(p_source) <> 'object' then
     raise exception 'source_invalid' using errcode = 'check_violation', hint = 'source';
@@ -311,6 +337,13 @@ begin
   else
     -- Migration 38: the same run posting the source again is a retry.
     v_repeat := p_run_id is not null and v_row.collector_last_run_id is not distinct from p_run_id;
+    -- Migration 85: what the previous post left, before this one overwrites it. A batch of over
+    -- 200 items comes as chunks under <run>-p1, <run>-p2, ... and the last under <run>
+    -- (ingest.ts), so two posts belong to one run when their ids match without that ending.
+    v_prev_run := v_row.collector_last_run_id;
+    v_prev_error := v_row.last_error;
+    v_same_run := p_run_id is not null and v_prev_run is not null
+                  and regexp_replace(v_prev_run, '-p[0-9]+$', '') = regexp_replace(p_run_id, '-p[0-9]+$', '');
     -- Migration 62: an organizer row keeps its URL, name, attribution, homepage and the owner's image
     -- licence; any claimed row keeps the owner's default hub.
     if v_row.origin = 'organizer' then
@@ -385,19 +418,31 @@ begin
   perform set_config('app.import_partial_run', 'off', true);
 
   -- Migration 63: failing streak. A batch that read nothing or hit an item error adds one.
-  -- Migration 85: "read nothing" is an incomplete batch with no items and no listed ids, and a
-  -- batch that brought items or listed ids resets the streak like a complete one. A sampled
-  -- listing is never complete (collect.ts), so under the old rule its streak could only grow:
-  -- Piedmont Park and Park Pride showed as failing in December 2026 while every run read them.
-  -- A retry of the same run's post (v_repeat: the first try committed and its answer was lost)
-  -- adds nothing, so one bad night is one, not two.
+  -- Migration 85: what counts.
+  --   * A batch that brought items or listed ids resets the streak like a complete one. A
+  --     sampled listing is never complete (collect.ts), so under the old rule its streak could
+  --     only grow: Piedmont Park and Park Pride showed as failing in December 2026 while every
+  --     run read them.
+  --   * "Read nothing" is a failed read with nothing in it. The collector says so itself with
+  --     p_gap (true: part of the source could not be read; false: the read went through, so an
+  --     empty listing is a healthy source and resets the streak). A caller that does not send
+  --     the flag is judged as before: incomplete and empty counts as a failed read.
+  --   * A retry of the same run's post (v_repeat: the first try committed and its answer was
+  --     lost) adds nothing, so one bad night is one, not two.
+  --   * Once a run has an item error for the source, its later posts (the next chunks, a retry)
+  --     neither count again nor reset, and the error stays on the row: import_upsert_batch
+  --     writes last_error on every call, so a clean second chunk used to erase what the first
+  --     one found.
   v_listed := jsonb_array_length(p_items)
               + case when jsonb_typeof(p_seen) = 'array' then jsonb_array_length(p_seen) else 0 end;
-  if (v_res ->> 'first_error') is not null or (not coalesce(p_complete, false) and v_listed = 0) then
+  if v_same_run and v_prev_error is not null then
+    update public.feed_sources set last_error = v_prev_error where id = v_row.id and last_error is null;
+  elsif (v_res ->> 'first_error') is not null
+        or (v_listed = 0 and coalesce(p_gap, not coalesce(p_complete, false))) then
     if not v_repeat then
       update public.feed_sources set collector_fail_streak = least(collector_fail_streak + 1, 1000) where id = v_row.id;
     end if;
-  elsif v_listed > 0 or (coalesce(p_complete, false) and not v_repeat) then
+  elsif v_listed > 0 or ((coalesce(p_complete, false) or p_gap is false) and not v_repeat) then
     update public.feed_sources set collector_fail_streak = 0 where id = v_row.id and collector_fail_streak <> 0;
   end if;
 
@@ -405,8 +450,13 @@ begin
                                      'repeat_run', v_repeat);
 end $$;
 
+-- The comment of migration 62 (the function it sat on was dropped above), with p_gap and the
+-- streak rule added.
+comment on function public.collector_ingest_events(jsonb, jsonb, boolean, boolean, text, jsonb, boolean) is
+  'Collector ingest (D-040), service_role only (the collector Edge Function, POST /collector/ingest/events). Creates or updates the source''s feed_sources row from the seed (collector = true, kind, url, name, attribution, lane, region, hub tags, images_licensed; the first active 18+ hub tag is default_hub_id), switches it on when p_enable (never a discovered source: a disc- slug or a row with a discovery_status, which only source_candidates_record switches, migration 46) and off when the seed is off (enabled is written only when it changes), then, when the row is enabled, runs import_upsert_batch on p_items (descriptions clipped to 300 characters, cover_url dropped unless images_licensed) plus p_seen ids as seen_only items; p_complete false marks a partial read, and a second post with the same p_run_id is partial too, so no missed runs are counted for it. A slug owned by a non-collector source is refused. Migration 62: kind eventbrite; an org- slug is never created here; an organizer row keeps its URL, name, attribution and the owner''s image licence, is switched on by its first good run (complete, not a repeat, at least one item) once its owner is verified, and stays off while stopped; any row keeps the owner''s default hub (organizer_hub_id); the Refresh now flag is cleared. Migration 85: p_gap is the collector''s flag that part of the source could not be read (null from a caller that does not know); it only feeds collector_fail_streak (see that column), and an item error found by one post of a run stays on the row through the run''s later posts. Errors: source_invalid (hint names the field), items_invalid, batch_too_large, run_id_invalid, source_not_collector. Returns import_upsert_batch''s counts plus enabled, created, complete and repeat_run.';
+
 comment on column public.feed_sources.collector_fail_streak is
-  'Migration 63, 85: collector runs in a row that read nothing (an incomplete batch with no items and no listed ids) or hit an item error; a retry of the same run adds nothing; a batch with items or listed ids, or a complete one, resets it. 3 or more is failing on the health panel; 7 or more, or an item error, sends the sources_failing alert.';
+  'Migration 63, 85: collector runs in a row that failed for this source: an item error, or a failed read that brought nothing (the collector''s gap flag with no items and no listed ids; without the flag, an incomplete batch with nothing in it). A retry of the same run adds nothing, and a run with an item error counts once however many posts it takes. A batch with items or listed ids, a read that went through and found nothing, or a complete batch resets it (for a source posted in several chunks, the first clean chunk of the next run does: its count restarts each run, and an item error is alerted whatever the count). 0 when the source is off. The health panel lists a source from 3; the sources_failing alert needs 7.';
 
 -- Once per database in effect (a second run finds nothing): streaks left by the old rule, for
 -- sources whose last batch read something and had no item error (on production Dec 23: Piedmont
@@ -449,8 +499,10 @@ begin
   select count(*)::integer, string_agg(j.key, ', ' order by j.key) into v_cnt, v_names
     from jsonb_each(h -> 'jobs') j where (j.value ->> 'overdue')::boolean;
   if v_cnt > 0 then
+    -- The key carries the set, so a job that falls behind later the same day is told too (the
+    -- loop below keeps quiet when the day's notice already names every job that is late now).
     v_alerts := v_alerts || jsonb_build_object('jobs_overdue',
-      jsonb_build_object('count', v_cnt, 'names', v_names, 'key', v_day));
+      jsonb_build_object('count', v_cnt, 'names', v_names, 'key', v_day || ':' || left(md5(v_names), 8)));
   end if;
 
   -- Migration 85: while the ingest job itself is overdue, jobs_overdue already says why nothing
@@ -465,8 +517,8 @@ begin
       jsonb_build_object('count', v_cnt, 'names', v_names, 'key', v_day));
   end if;
 
-  -- Migration 85: an item error, or 7 runs in a row that read nothing (the panel lists a source
-  -- from 3). One notice per set of sources and ISO week instead of one a day.
+  -- Migration 85: an item error, or 7 failed runs in a row (collector_fail_streak; the panel
+  -- lists a source from 3). One notice per set of sources and ISO week instead of one a day.
   select count(*)::integer,
          string_agg(x.name, ', ' order by x.o) filter (where x.o <= 3),
          md5(string_agg(x.slug, ',' order by x.slug))
@@ -496,6 +548,17 @@ begin
     for v_mod in select distinct r.user_id from public.user_roles r
                    join public.profiles p on p.id = r.user_id and p.status = 'active' and p.deleted_at is null
                   where r.role in ('moderator', 'admin') loop
+      -- Migration 85: jobs_overdue again the same day only for a job the day's notices have not
+      -- named yet (all of them together). A job that caught up shortens the list and is no news.
+      if v_kind = 'jobs_overdue'
+         and (select coalesce(array_agg(distinct x.name), '{}'::text[])
+                from public.notifications n
+               cross join lateral unnest(string_to_array(n.payload ->> 'names', ', ')) x(name)
+               where n.user_id = v_mod and n.kind = 'collector_alert'
+                 and n.dedupe_key like 'collector_alert:jobs_overdue:' || v_day || ':%')
+             @> string_to_array(v_a ->> 'names', ', ') then
+        continue;
+      end if;
       v_id := public.enqueue_notification(v_mod, 'collector_alert',
                                           'collector_alert:' || v_kind || ':' || (v_a ->> 'key') || ':' || v_mod::text,
                                           null, null, null, null,
@@ -509,7 +572,7 @@ begin
   return v_n;
 end $$;
 comment on function public.collector_health_alerts() is
-  'Migration 63, 85, pg_cron collector-health-alerts hourly at minute 23: from the health snapshot, the alerts jobs_overdue (names: the job ids), sources_stale (names: up to three sources; not while the ingest job is overdue), sources_failing (an item error or 7 empty runs in a row; names: up to three sources), gate_expired and budget_spent (a daily budget used up before 12:00 UTC), each sent to every active moderator as an in-app collector_alert, payload {alert, count, names}. Dedupe key collector_alert:<alert>:<period>:<moderator>, where the period is the UTC day, or for sources_failing the ISO week and a hash of the failing set. Unread alerts of people who are no longer moderators are deleted. Returns the notices added.';
+  'Migration 63, 85, pg_cron collector-health-alerts hourly at minute 23: from the health snapshot, the alerts jobs_overdue (names: the job ids), sources_stale (names: up to three sources; not while the ingest job is overdue), sources_failing (an item error or 7 failed runs in a row; names: up to three sources), gate_expired and budget_spent (a daily budget used up before 12:00 UTC), each sent to every active moderator as an in-app collector_alert, payload {alert, count, names}. Dedupe key collector_alert:<alert>:<period>:<moderator>, where the period is the UTC day; for jobs_overdue the UTC day and a hash of the late jobs (and no second notice that day unless a job joins them); for sources_failing the ISO week and a hash of the failing set. Unread alerts of people who are no longer moderators are deleted. Returns the notices added.';
 
 -- ---------------------------------------------------------------------------
 -- 5. ops_health_alerts (migration 77 body, 20270109000100_launch_audit_ops.sql)
@@ -522,34 +585,47 @@ returns boolean language sql immutable set search_path = '' as $$
          and (coalesce(p_failed, 0) * 2 >= coalesce(p_total, 0) or coalesce(p_failed, 0) >= 10);
 $$;
 comment on function private.ops_http_alert_due(integer, integer) is
-  'Migration 85, internal: whether failed outbound calls are worth an alert: at least 3 that are at least half of the calls in the window, or 10 whatever the total (pg_net does not keep which function a call was for, so one function that always fails could otherwise hide behind a busy one that works). One to three failures among twenty are retried by the next tick and say nothing.';
+  'Migration 85, internal: whether failed outbound calls are worth an alert: at least 3 that are at least half of the calls in the window, or 10 whatever the total (pg_net does not keep which function a call was for, so one function that always fails could otherwise hide behind a busy one that works). A dispatcher that has work waiting posts again every minute or two (send-notifications every 2), so an outage that holds work back reaches 10 within the hour. Not covered: a caller that posts fewer than 3 times in 6 hours and is not retried (the weekly scorecard, the first-night dispatch).';
+
+-- The UTC day an http_errors notice is keyed by, or null when the window is no alert. The job
+-- runs hourly and its 6-hour window reaches back across midnight until 06:00, so the day is
+-- today only when today's own calls reach the bar; otherwise the failures are yesterday's
+-- (already told then) and one stray failure after midnight must not announce them again.
+create or replace function private.ops_http_alert_day(
+  p_total integer, p_failed integer, p_total_today integer, p_failed_today integer, p_today date)
+returns text language sql stable set search_path = '' as $$
+  select case when not private.ops_http_alert_due(p_total, p_failed) then null
+              when private.ops_http_alert_due(p_total_today, p_failed_today) then to_char(p_today, 'YYYY-MM-DD')
+              else to_char(p_today - 1, 'YYYY-MM-DD') end;
+$$;
+comment on function private.ops_http_alert_day(integer, integer, integer, integer, date) is
+  'Migration 85, internal: the UTC day (YYYY-MM-DD) that keys an http_errors notice, from the calls and failed calls of the 6-hour window and of today alone: null when the window is no alert (ops_http_alert_due), today when today''s calls are an alert on their own, else yesterday.';
 
 create or replace function public.ops_health_alerts()
 returns integer language plpgsql security definer set search_path = '' as $$
 declare
   v_day    text := to_char((now() at time zone 'UTC')::date, 'YYYY-MM-DD');
   v_http   integer := 0;
-  v_cron   integer := 0;
-  v_alerts jsonb := '{}'::jsonb;
-  v_kind   text;
+  v_alerts jsonb := '[]'::jsonb;   -- Migration 85: a list of {alert, key?, ...payload}; was an object by alert
   v_n      integer := 0;
   -- Migration 85
   v_total  integer := 0;
   v_top    text;
-  v_jobs   text;
   v_a      jsonb;
-  v_http_day text;
-  v_cron_day text;
+  v_total_today integer := 0;
+  v_http_today  integer := 0;
+  v_http_day    text;
+  v_cron   jsonb;
 begin
   if to_regclass('net._http_response') is not null then
     -- Migration 85: pg_net keeps a response for about 6 hours, so that is the window (the old
-    -- "1 day" never saw more). total and the most common failure go into the notice. The UTC day
-    -- of the latest failure is the notice's key: the job now runs hourly, and failures from
-    -- before midnight must not be announced again after it.
+    -- "1 day" never saw more). total and the most common failure go into the notice. The calls
+    -- since 00:00 UTC are counted apart for the key (below).
     execute $q$select count(*)::integer,
                       (count(*) filter (where r.timed_out or r.error_msg is not null or r.status_code >= 400))::integer,
-                      to_char(max(r.created) filter (where r.timed_out or r.error_msg is not null or r.status_code >= 400)
-                                at time zone 'UTC', 'YYYY-MM-DD'),
+                      (count(*) filter (where r.created >= date_trunc('day', now(), 'UTC')))::integer,
+                      (count(*) filter (where r.created >= date_trunc('day', now(), 'UTC')
+                                          and (r.timed_out or r.error_msg is not null or r.status_code >= 400)))::integer,
                       (select x.what
                          from (select case when f.timed_out then 'timeout'
                                            when f.status_code >= 400 then f.status_code::text
@@ -559,47 +635,57 @@ begin
                                   and (f.timed_out or f.error_msg is not null or f.status_code >= 400)
                                 group by 1 order by 2 desc, 1 limit 1) x)
                  from net._http_response r
-                where r.created > now() - interval '6 hours'$q$ into v_total, v_http, v_http_day, v_top;
+                where r.created > now() - interval '6 hours'$q$
+      into v_total, v_http, v_total_today, v_http_today, v_top;
+  end if;
+  -- Migration 85: was "any failed call". One notice a UTC day (ops_http_alert_day says which).
+  v_http_day := private.ops_http_alert_day(v_total, v_http, v_total_today, v_http_today,
+                                           (now() at time zone 'UTC')::date);
+  if v_http_day is not null then
+    v_alerts := v_alerts || jsonb_build_object('alert', 'http_errors', 'count', v_http, 'total', v_total, 'top', v_top,
+                                               'key', v_http_day);
   end if;
   if to_regclass('cron.job_run_details') is not null then
-    -- Migration 85: and which jobs (their pg_cron names, up to three, most failures first), and
-    -- the UTC day of the latest failed run as the key (see above).
-    execute $q$select count(*)::integer,
-                      to_char(max(d.start_time) at time zone 'UTC', 'YYYY-MM-DD'),
-                      (select string_agg(x.jobname, ', ' order by x.n desc, x.jobname)
-                         from (select coalesce(j.jobname, 'job ' || d2.jobid) as jobname, count(*) as n
-                                 from cron.job_run_details d2 left join cron.job j on j.jobid = d2.jobid
-                                where d2.start_time > now() - interval '1 day' and d2.status = 'failed'
-                                group by 1 order by 2 desc, 1 limit 3) x)
-                 from cron.job_run_details d
-                where d.start_time > now() - interval '1 day' and d.status = 'failed'$q$ into v_cron, v_cron_day, v_jobs;
-  end if;
-  -- Migration 85: was "any failed call".
-  if private.ops_http_alert_due(v_total, v_http) then
-    v_alerts := v_alerts || jsonb_build_object('http_errors',
-      jsonb_build_object('count', v_http, 'total', v_total, 'top', v_top, 'key', v_http_day));
-  end if;
-  if v_cron > 0 then
-    v_alerts := v_alerts || jsonb_build_object('cron_failures',
-      jsonb_build_object('count', v_cron, 'names', left(v_jobs, 200), 'key', v_cron_day));
+    -- Migration 85: failed runs by the UTC day they started on, today's and yesterday's (was:
+    -- one count over the last day). Each day gives one alert {day, count: failed runs, jobs:
+    -- how many jobs, names: up to three, most failures first}, keyed by the day and a hash of
+    -- the jobs that failed on it. A day's set only grows, so a second job failing later is told
+    -- (new hash) and nothing is told twice (a set cut by a sliding window would shrink and
+    -- change its hash). Yesterday is read too for what failed after its last hourly run.
+    execute $q$select coalesce(jsonb_agg(jsonb_build_object(
+                        'alert', 'cron_failures', 'day', g.day, 'count', g.runs, 'jobs', g.jobs,
+                        'names', left(g.names, 200), 'key', g.day || ':' || left(g.sig, 8)) order by g.day), '[]'::jsonb)
+                 from (select x.day, sum(x.n)::integer as runs, count(*)::integer as jobs,
+                              string_agg(x.jobname, ', ' order by x.n desc, x.jobname) filter (where x.o <= 3) as names,
+                              md5(string_agg(x.jobname, ',' order by x.jobname)) as sig
+                         from (select y.day, y.jobname, y.n,
+                                      row_number() over (partition by y.day order by y.n desc, y.jobname) as o
+                                 from (select to_char(d.start_time at time zone 'UTC', 'YYYY-MM-DD') as day,
+                                              coalesce(j.jobname, 'job ' || d.jobid) as jobname, count(*) as n
+                                         from cron.job_run_details d left join cron.job j on j.jobid = d.jobid
+                                        where d.status = 'failed'
+                                          and d.start_time >= date_trunc('day', now(), 'UTC') - interval '1 day'
+                                        group by 1, 2) y) x
+                        group by x.day) g$q$ into v_cron;
+    v_alerts := v_alerts || coalesce(v_cron, '[]'::jsonb);
   end if;
   if not exists (select 1 from public.events e
                   where e.status = 'published' and e.starts_at > now() and e.moderation_state is null) then
-    v_alerts := v_alerts || jsonb_build_object('no_upcoming_events', jsonb_build_object('count', 1));
+    v_alerts := v_alerts || jsonb_build_object('alert', 'no_upcoming_events', 'count', 1);
   end if;
-  for v_kind, v_a in select a.key, a.value from jsonb_each(v_alerts) a loop
+  for v_a in select a.value from jsonb_array_elements(v_alerts) a loop
     -- key is not part of the notice.
-    v_n := v_n + private.notify_moderators('ops_alert', 'ops_alert:' || v_kind || ':' || coalesce(v_a ->> 'key', v_day),
-                                           jsonb_strip_nulls(jsonb_build_object('alert', v_kind) || (v_a - 'key')));
+    v_n := v_n + private.notify_moderators('ops_alert',
+                                           'ops_alert:' || (v_a ->> 'alert') || ':' || coalesce(v_a ->> 'key', v_day),
+                                           jsonb_strip_nulls(v_a - 'key'));
   end loop;
   return v_n;
 end $$;
 comment on function public.ops_health_alerts() is
-  'Migration 77, 85, pg_cron ops-health-alerts hourly at minute 17: http_errors when at least 3 pg_net calls of the last 6 hours failed (timeout, error or HTTP 400 and over) and they are at least half of the calls, or when 10 failed (payload count, total, top: timeout, error or the status code); cron_failures for failed pg_cron runs of the last day (payload count, names: up to three job names); no_upcoming_events when no published plan lies ahead. Each goes to every active moderator and admin at most once a UTC day: the day of the latest failure for the first two, so a failure before midnight is not announced again after it. Returns the notices added.';
+  'Migration 77, 85, pg_cron ops-health-alerts hourly at minute 17: http_errors when at least 3 pg_net calls of the last 6 hours failed (timeout, error or HTTP 400 and over) and they are at least half of the calls, or at least 10 failed whatever the total, payload {alert, count: failed, total, top: timeout | error | the HTTP status seen most}; cron_failures for each of today and yesterday (UTC) on which a pg_cron run failed, payload {alert, day, count: failed runs, jobs: how many jobs, names: up to three job names}; no_upcoming_events when no published plan lies ahead. Each goes to every active moderator as an ops_alert (in-app, email and push). Dedupe key ops_alert:<alert>:<period>:<moderator>: for http_errors the UTC day (today only when today''s calls reach the bar on their own, else yesterday); for cron_failures the day of the failures and a hash of the jobs that failed on it, so a further job failing that day is told; for no_upcoming_events the UTC day. Returns the notices added.';
 
 -- Every hour instead of once a day at 13:17 UTC, so an outage at any hour is inside the 6 hours
--- pg_net remembers. The dedupe key still allows one notice per alert and UTC day (the day of
--- the latest failure).
+-- pg_net remembers. The dedupe keys (above) decide how often a notice repeats, not the schedule.
 do $$
 begin
   if to_regclass('cron.job') is null then
@@ -615,13 +701,24 @@ end $$;
 -- ---------------------------------------------------------------------------
 -- 6. Once: the backlog the old rules left
 -- ---------------------------------------------------------------------------
--- Only on the first run (the stamp below is still older than 2.81): the unread notices of the
--- four kinds whose rules changed are marked read. Nothing is deleted; a problem that is still
--- there comes back under the new rules within the hour.
+-- Only on the first run (the stamp below is still older than 2.81).
+--   * The unread notices of the four kinds whose rules changed are marked read.
+--   * Today's sources_stale and http_errors notices are removed instead: their keys are still
+--     the UTC day, so a notice the old rule wrote this morning would otherwise block the new
+--     rule until tomorrow. A problem that is still there comes back within the hour, now with
+--     names and numbers. (jobs_overdue and sources_failing have new key formats and come back
+--     by themselves; cron_failures was not noisy and is left alone.)
 do $$
+declare
+  v_today text := to_char((now() at time zone 'UTC')::date, 'YYYY-MM-DD');
 begin
   if coalesce((select string_to_array(m.value, '.')::int[] from public.meta m where m.key = 'schema_version'),
               array[0, 0]) < array[2, 81] then
+    delete from public.notifications n
+     where (n.kind = 'collector_alert' and n.payload ->> 'alert' = 'sources_stale'
+            and n.dedupe_key like 'collector_alert:sources_stale:' || v_today || ':%')
+        or (n.kind = 'ops_alert' and n.payload ->> 'alert' = 'http_errors'
+            and n.dedupe_key like 'ops_alert:http_errors:' || v_today || ':%');
     update public.notifications n
        set read_at = now()
      where n.read_at is null
@@ -634,13 +731,14 @@ end $$;
 -- Privileges (explicit) and version stamp (last; never lowers a newer stamp)
 -- ---------------------------------------------------------------------------
 revoke all on function private.ops_http_alert_due(integer, integer) from public, anon, authenticated;
+revoke all on function private.ops_http_alert_day(integer, integer, integer, integer, date) from public, anon, authenticated;
 -- Rebuilt.
 revoke all on function public.collector_job_stale_after(text) from public, anon, authenticated;
 revoke all on function public.collector_health_snapshot() from public, anon, authenticated;
 revoke all on function public.collector_health_alerts() from public, anon, authenticated;
 grant execute on function public.collector_health_alerts() to service_role;
-revoke all on function public.collector_ingest_events(jsonb, jsonb, boolean, boolean, text, jsonb) from public, anon, authenticated;
-grant execute on function public.collector_ingest_events(jsonb, jsonb, boolean, boolean, text, jsonb) to service_role;
+revoke all on function public.collector_ingest_events(jsonb, jsonb, boolean, boolean, text, jsonb, boolean) from public, anon, authenticated;
+grant execute on function public.collector_ingest_events(jsonb, jsonb, boolean, boolean, text, jsonb, boolean) to service_role;
 revoke all on function public.ops_health_alerts() from public, anon, authenticated;
 grant execute on function public.ops_health_alerts() to service_role;
 
