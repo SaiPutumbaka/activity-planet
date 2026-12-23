@@ -187,9 +187,9 @@ begin
       end if;
     end loop;
   end loop;
-  -- The first form of this migration had private.ops_job_ran_on_time(text); it is dropped.
+  -- An earlier form of this migration had private.ops_job_ran_on_time(text); it is dropped.
   if to_regprocedure('private.ops_job_ran_on_time(text)') is not null then
-    raise exception 'FAIL 1 the stand-down function of the first form is still here';
+    raise exception 'FAIL 1 the stand-down function of an earlier form is still here';
   end if;
   if has_function_privilege('anon', 'public.collector_first_night_dispatch()', 'execute')
      or has_function_privilege('authenticated', 'public.collector_first_night_dispatch()', 'execute')

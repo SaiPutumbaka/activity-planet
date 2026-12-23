@@ -25,9 +25,12 @@ name: Places extract
 #   started since this run's scheduled time (the cron line below) ended well
 #   (private.ops_job_ran_since) and, if so, stands down: nothing is built or downloaded and no run
 #   is recorded. Anything else goes ahead: no such run, one that failed or never recorded, or a
-#   question that cannot be answered. The run the database starts never asks. Keep the database's
-#   time (job-start-places-extract, migration 86) at or after the cron time below: a run it
-#   started earlier than that is not counted, and both runs would spend a budget every night.
+#   question that cannot be answered. The run the database starts never asks, so the one order
+#   that spends two budgets in a night is GitHub's own run first and the database's start after
+#   it: a start that waited hours in a stalled sender and went out late (runbook section 10).
+#   Keep the database's time (job-start-places-extract, migration 86) at or after the cron time
+#   below: a run it started earlier than that is not counted, and both runs would spend a
+#   budget every night.
 #
 # Per-run budget (D-042 slice 2, design 5.1 and 7; dispatch inputs, the schedule uses the
 # defaults): at most 12 tiles, 6 Geofabrik files and 6 GB of downloads (every extract counts,

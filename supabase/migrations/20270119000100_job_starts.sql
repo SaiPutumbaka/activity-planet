@@ -395,7 +395,7 @@ comment on function private.ops_job_start(text) is
 -- that began after the fallback's own time and read the queue as it would have. A run by hand
 -- for a named region, last night's run, a failed run and a run that never recorded all leave it
 -- false, and the fallback is then the retry. The run the database starts never asks.
--- The first form of this file (staging only) had private.ops_job_ran_on_time(text), which went
+-- An earlier form of this file (staging only) had private.ops_job_ran_on_time(text), which went
 -- by the database's record of its start and by any good run after it: a run by hand that ended
 -- after the start made both scheduled runs stand down. Dropped.
 drop function if exists private.ops_job_ran_on_time(text);

@@ -446,7 +446,7 @@ export function startsHint(state: string): string | null {
   if (state === "no_token")
     return "Until the token is saved, GitHub's own schedules run every job, usually hours late.";
   if (state === "bad_token")
-    return "A token is saved, but it has a space or another character a token cannot have, so nothing is sent. Open the github_actions_token secret in the production vault and paste the token again, with nothing before or after it.";
+    return "A token is saved but cannot be used, so nothing is sent: it has a space or another character a token cannot have, or the saved secret cannot be read. Open the github_actions_token secret in the production vault and paste the token again, with nothing before or after it.";
   if (state === "refused")
     return "No start is sent for 6 hours after a refusal, or until a new token is saved. GitHub's own schedules still run every job.";
   if (state === "stuck")
