@@ -7,10 +7,18 @@
 
 AP_BUCKETS="avatars chat-images chat-evidence legal-hold"
 
-# The cache time the app gives the files of a bucket when it uploads them (apps/app/src/lib:
-# one year for the public profile and coach photos, the platform's hour for the rest). The
-# restore guide's upload command gives the same, and so does the check.
-ap_cache_age() { if [ "$1" = avatars ]; then echo 31536000; else echo 3600; fi; }
+# The cache setting the files of a bucket were stored with: one year for the public profile and
+# coach photos (apps/app/src/lib/avatar.ts), none for the evidence copies the image guard writes
+# (supabase/functions/image-guard sends no Cache-Control), the platform's hour for the rest. The
+# upload command of the restore guide repeats these three values (docs/ops/backup-restore.md,
+# step 6); the check uploads with them and says when a file was stored with another one.
+ap_cache_control() {
+  case "$1" in
+    avatars) echo "max-age=31536000" ;;
+    chat-evidence) echo "no-cache" ;;
+    *) echo "max-age=3600" ;;
+  esac
+}
 
 # ap_q <sql that returns one text value starting with APQ:>: prints what follows the marker, from
 # the linked project.
@@ -302,19 +310,20 @@ ap_restore_check() (
     rows=$(_ap_local "select count(*) from storage.objects where bucket_id = '$b'")
     if [ "$files" = 0 ]; then echo "FILES $b: none to place ($rows objects in the copy)"; continue; fi
     t0=$(_ap_local "select now()")
-    if ! supabase --experimental storage cp -r "$dir/storage/$b" ss:/// --cache-control "max-age=$(ap_cache_age "$b")" --local > /dev/null 2>&1; then
+    if ! supabase --experimental storage cp -r "$dir/storage/$b" ss:/// --cache-control "$(ap_cache_control "$b")" --local > /dev/null 2>&1; then
       fail "FILES $b: the upload failed"; continue
     fi
     rows2=$(_ap_local "select count(*) from storage.objects where bucket_id = '$b'")
     fresh=$(_ap_local "select count(*) from storage.objects where bucket_id = '$b' and updated_at >= '$t0'")
     # Of the objects the upload wrote: how many it found in the data file's records, and on how
-    # many of those the type, the size, the uploader or the cache time now reads differently.
+    # many of those the type, the size, the uploader or the cache setting now reads differently.
     same=$(_ap_local "select count(*) || ' ' || count(*) filter (where b.type is distinct from o.metadata ->> 'mimetype') || ' ' || count(*) filter (where b.size is distinct from o.metadata ->> 'size') || ' ' || count(*) filter (where b.owner is distinct from to_jsonb(o) ->> 'owner' or b.owner_id is distinct from to_jsonb(o) ->> 'owner_id') || ' ' || count(*) filter (where b.cache is distinct from o.metadata ->> 'cacheControl') from private.ap_objects_before b join storage.objects o on o.bucket_id = b.bucket_id and o.name = b.name where b.bucket_id = '$b' and o.updated_at >= '$t0'" || true)
     read -r known d_type d_size d_owner d_cache <<< "${same:-? ? ? ? ?}"
     if [ "$rows2" = "$rows" ] && [ "$fresh" = "$files" ] && [ "$known" = "$files" ] && [ "$d_type" = 0 ] && [ "$d_size" = 0 ] && [ "$d_owner" = 0 ]; then
-      echo "FILES $b: $files placed on the $rows objects of the copy; type, size and uploader of each as recorded; cache time differs on $d_cache"
+      echo "FILES $b: $files placed on the $rows objects of the copy; type, size and uploader of each as recorded"
+      [ "$d_cache" = 0 ] || echo "::warning::FILES $b: $d_cache files were stored with another cache setting than the upload gives ($(ap_cache_control "$b")); they are served with the upload's (ap_cache_control in restore-check.sh, and step 6 of the restore guide)."
     else
-      fail "FILES $b: $files files, $fresh objects written ($known of them in the data file's records), $rows objects before and $rows2 after; the upload changed the type of $d_type, the size of $d_size, the uploader of $d_owner, the cache time of $d_cache"
+      fail "FILES $b: $files files, $fresh objects written ($known of them in the data file's records), $rows objects before and $rows2 after; the upload changed the type of $d_type, the size of $d_size, the uploader of $d_owner, the cache setting of $d_cache"
     fi
   done
   pre="http://127.0.0.1:54321/storage/v1/object/public/avatars/"

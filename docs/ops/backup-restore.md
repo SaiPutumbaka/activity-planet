@@ -114,9 +114,9 @@ To read a backup or copy back a few rows, no new project is needed and productio
    ```sh
    for b in avatars chat-images chat-evidence legal-hold; do
      [ -z "$(ls -A "ap-backup/storage/$b" 2>/dev/null)" ] && continue
-     age=3600; [ "$b" = avatars ] && age=31536000
+     case "$b" in avatars) cc=max-age=31536000 ;; chat-evidence) cc=no-cache ;; *) cc=max-age=3600 ;; esac
      supabase --experimental storage cp -r "ap-backup/storage/$b" ss:/// \
-       --cache-control "max-age=$age" --project-ref <new ref>
+       --cache-control "$cc" --project-ref <new ref>
    done
    ```
 
