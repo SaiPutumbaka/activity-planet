@@ -860,14 +860,16 @@ begin
 
   -- A missing table alone holds the row and fails the check: nothing else is wrong here, the
   -- saved statement must outlive the nightly run, and the object is made once its table is.
+  -- (The table is in a schema of the test's own: on the hosted platform the migration owner may
+  -- not make a table in storage, and the repair asks only whether the named table is there.)
   update private.restore_extras
      set objects = objects || jsonb_build_array(
-           jsonb_build_object('kind', 'policy', 'schema', 'storage', 'table', 'rs_late_table', 'name', 'rs_late',
-                              'sql', 'create policy rs_late on storage.rs_late_table for select to public using (true)'))
+           jsonb_build_object('kind', 'policy', 'schema', 'rs_late', 'table', 't', 'name', 'rs_late',
+                              'sql', 'create policy rs_late on rs_late.t for select to public using (true)'))
    where id = 1;
   v_r := private.restore_repair();
   if pg_temp.n(v_r, 'policies_made') <> 0 or pg_temp.n(v_r, 'tables_missing') <> 1
-     or (v_r -> 'not_made') is distinct from '["policy rs_late on storage.rs_late_table: no table"]'::jsonb
+     or (v_r -> 'not_made') is distinct from '["policy rs_late on rs_late.t: no table"]'::jsonb
      or (select jsonb_array_length(pending) from private.restore_extras where id = 1) is distinct from 1 then
     raise exception 'FAIL 5 a missing table alone is not kept as pending: %', v_r - 'saved_at';
   end if;
@@ -879,7 +881,7 @@ begin
   end if;
   v_r := private.restore_check();
   if pg_temp.b(v_r, 'ok') is not false or jsonb_array_length(v_r -> 'problems') <> 1
-     or not pg_temp.has_problem(v_r, 'no table storage.rs_late_table here, so policy rs_late is not made (private.restore_repair() again once the table is there)') then
+     or not pg_temp.has_problem(v_r, 'no table rs_late.t here, so policy rs_late is not made (private.restore_repair() again once the table is there)') then
     raise exception 'FAIL 5 a missing table alone does not fail the check: %', v_r -> 'problems';
   end if;
   begin
@@ -889,17 +891,18 @@ begin
     if sqlerrm not like 'private.restore_check() is not ok here:%' then raise; end if;
   end;
   -- The table arrives (as the platform's service would make it): the next run makes the object.
-  create table storage.rs_late_table (id integer);
+  create schema rs_late;
+  create table rs_late.t (id integer);
   v_r := private.restore_repair();
   if pg_temp.n(v_r, 'policies_made') <> 1 or pg_temp.n(v_r, 'tables_missing') <> 0
      or jsonb_array_length(v_r -> 'not_made') <> 0
      or (select jsonb_array_length(pending) from private.restore_extras where id = 1) is distinct from 0
-     or not exists (select 1 from pg_catalog.pg_policy p where p.polrelid = 'storage.rs_late_table'::regclass and p.polname = 'rs_late')
+     or not exists (select 1 from pg_catalog.pg_policy p where p.polrelid = 'rs_late.t'::regclass and p.polname = 'rs_late')
      or (private.restore_check() ->> 'ok')::boolean is not true then
     raise exception 'FAIL 5 the object was not made once its table was there: %', v_r - 'saved_at';
   end if;
   -- The test's table goes again, and with it its policy: the row is rewritten from the catalogs.
-  drop table storage.rs_late_table;
+  drop schema rs_late cascade;
   v_r := private.restore_extras_refresh();
   if pg_temp.b(v_r, 'kept') is not false or (private.restore_check() ->> 'ok')::boolean is not true
      or exists (select 1 from private.restore_extras e, jsonb_array_elements(e.objects) o
