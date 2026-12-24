@@ -2,7 +2,7 @@
 
 ## The two lists (updated Dec 23, 2026)
 
-Where things stand: production is on schema 2.82 with every scheduled job green. The event finder has run on production since Dec 7: 25 sources it found by itself are switched on and feed 199 upcoming events (2,260 upcoming imported events in all). "Any city, day one" (D-046) and the organizer sign-up page went live on Dec 21. Still one account (yours), no organizer sign-ups yet, and nothing from the Dec 6 short list below has been done.
+Where things stand: production is on schema 2.83 with every scheduled job green. **Production still has no backup at all:** the nightly backup does nothing until List 2 item 2 is done (about ten minutes, and the only step in this file that protects members' data). What a backup is worth was settled on Dec 24: a restore is now rehearsed end to end on every change (`docs/ops/backup-restore.md`). Before that work a restored copy would have come back with every database function open to anonymous callers, no scheduled jobs and no sign-up triggers, and the old guide's first command would have failed. The event finder has run on production since Dec 7: 25 sources it found by itself are switched on and feed 199 upcoming events (2,260 upcoming imported events in all). "Any city, day one" (D-046) and the organizer sign-up page went live on Dec 21. Still one account (yours), no organizer sign-ups yet, and nothing from the Dec 6 short list below has been done.
 
 ### List 1: Claude does these alone (in this order)
 
@@ -28,6 +28,7 @@ How to use it: in the Claude that drives your browser, say "Open `https://github
    - Claude opens `https://github.com/SaiPutumbaka/activity-planet/settings/variables/actions`, New repository variable, name `BACKUP_AGE_RECIPIENT`.
    - You paste: the `age1...` value (it is public, not a secret).
    - Tell Claude here: Claude runs the first backup with the restore check and reports the result.
+   - Prove the key opens a backup, you alone (no automated run can: the key never leaves you). First `age-keygen -y ~/activity-planet-backup.key`: it must print exactly the `age1...` value you pasted. Then, once Claude has reported the first backup, open it once with the key file from where you stored it: `docs/ops/backup-restore.md`, "One-time setup", step 4.
    - While the password manager is open: if you still have the VAPID key pair (web push, set up Nov 8), save it there too. It is the one key no provider can issue again; without it a restored project means every member turns notifications on again (`docs/ops/backup-restore.md`).
 3. **A GitHub token so jobs start on time** (10 minutes).
    - Claude opens `https://github.com/settings/personal-access-tokens/new`: name `activity-planet jobs`, the longest expiry offered, "Only select repositories" with `activity-planet`, Repository permissions, Actions: Read and write. Nothing else. Generate.
