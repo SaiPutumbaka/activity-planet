@@ -117,7 +117,8 @@ describe("discovery config", () => {
     ]);
     expect(cfg.gate.expected).toHaveLength(8);
     // One miss in all, and the two discovered sources cannot carry a pass: 5 of the 6 seeds.
-    // (lakecityga.net left the list on Dec 6: it answers GitHub's runners with a bot check.)
+    // (lakecityga.net left the list on Dec 6: it answers GitHub's runners with a bot check.
+    // brookhavenga.gov left it on Dec 24: both projects had paused it for an empty calendar.)
     expect(cfg.gate.required).toBe(7);
     expect(cfg.gate.requiredSeeds).toBe(5);
     expect(cfg.caps.requestsPerHostPerProbe).toBe(8);

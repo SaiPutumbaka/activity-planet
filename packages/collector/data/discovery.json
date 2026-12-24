@@ -66,10 +66,10 @@
         "evidence": "City of Tucker (OSM place). The Events Calendar ICS: 5 items in region in gate runs 42493117791 and 42527003957; enabled on staging (5 good runs on 4 days, no empty or error run, Nov 18)."
       },
       {
-        "seed": "discovered:brookhavenga.gov",
-        "site": "brookhavenga.gov",
+        "seed": "discovered:riverdalega.gov",
+        "site": "riverdalega.gov",
         "origin": "discovered",
-        "evidence": "City of Brookhaven (Wikidata). CivicPlus ICS: 6 items in region in gate runs 42493117791 and 42527003957; enabled on staging (5 good runs on 4 days, no empty or error run, Nov 18)."
+        "evidence": "City of Riverdale (Wikidata). CivicPlus ICS: 6 to 8 items in region in all eight gate runs from 44436178030 (Nov 19) to 51631102706 (Dec 24); enabled on production (18 good runs on 17 days, no empty or error run) and on staging (8 on 7 days), Dec 24."
       }
     ],
     "withoutCandidate": [

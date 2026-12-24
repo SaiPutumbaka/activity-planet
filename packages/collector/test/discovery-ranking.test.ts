@@ -102,10 +102,12 @@ describe("candidate ranking", () => {
       "piedmontpark.org",
       "atlantahistorycenter.com",
       "alliancetheatre.org",
-      // Discovered sources the gate expects since Nov 18 (they stand in for seeds no place links).
+      // Discovered sources the gate expects (they stand in for seeds no place links).
       "tuckerga.gov",
+      "riverdalega.gov",
+      // Still ranked, but off the gate list: since Dec 24 (paused, its calendar had been empty) and
+      // since Dec 6 (its site answers runners with a bot check).
       "brookhavenga.gov",
-      // Still ranked, but off the gate list since Dec 6 (its site answers runners with a bot check).
       "lakecityga.net",
     ]) {
       ranks[site] = list.findIndex((c) => c.host === site) + 1;
