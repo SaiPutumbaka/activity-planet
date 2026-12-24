@@ -25,6 +25,8 @@ class CheckRow(unittest.TestCase):
     def test_good_rows(self):
         dp.check_row(row(), 0)
         dp.check_row(row(source="user", osm_ref=None, tags={}), 1)
+        # A public website may carry a uuid of its own (two such rows on staging, Dec 24).
+        dp.check_row(row(website="https://example.org/store/0f8fad5b-d9cb-469f-a165-70867728950e"), 2)
 
     def test_extra_or_missing_keys(self):
         with self.assertRaises(dp.DumpError):
@@ -42,9 +44,12 @@ class CheckRow(unittest.TestCase):
             with self.assertRaises(dp.DumpError, msg=str(over)):
                 dp.check_row(row(**over), 0)
 
-    def test_no_uuid_anywhere(self):
-        with self.assertRaises(dp.DumpError):
-            dp.check_row(row(name="Spot 0f8fad5b-d9cb-469f-a165-70867728950e"), 0)
+    def test_no_uuid_outside_the_website(self):
+        for over in ({"name": "Spot 0f8fad5b-d9cb-469f-a165-70867728950e"},
+                     {"opening_hours": "0f8fad5b-d9cb-469f-a165-70867728950e"},
+                     {"tags": {"sport": "0f8fad5b-d9cb-469f-a165-70867728950e"}}):
+            with self.assertRaises(dp.DumpError, msg=str(over)):
+                dp.check_row(row(**over), 0)
 
 
 class Paging(unittest.TestCase):
