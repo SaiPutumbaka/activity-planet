@@ -205,7 +205,10 @@ export function pageHints(body: string, pageUrl: string): string[] {
     ["wp-rest", /\/wp-json\//i],
     ["nextjs", /__NEXT_DATA__|\/_next\/static\//],
     ["nuxt", /__NUXT__|\/_nuxt\//],
-    ["js-app-root", /<div[^>]+id=["'](?:root|app|__next|___gatsby)["'][^>]*>\s*<\/div>/i],
+    [
+      "js-app-root",
+      /<div[^<>]{1,2000}?id=["'](?:root|app|__next|___gatsby)["'][^<>]{0,2000}>\s{0,200}<\/div>/i,
+    ],
     ["noscript", /<noscript\b/i],
   ];
   for (const [name, re] of marks) if (re.test(body)) out.push(name);
@@ -228,13 +231,13 @@ export function pageHints(body: string, pageUrl: string): string[] {
     }
     return [...set];
   };
-  const frames = hosts(/<iframe\b[^>]*\bsrc=["']([^"']{1,500})["']/gi, 4);
+  const frames = hosts(/<iframe\b[^<>]{0,2000}?\bsrc=["']([^"']{1,500})["']/gi, 4);
   if (frames.length) out.push(`iframes=${frames.join(",")}`);
-  const scripts = hosts(/<script\b[^>]*\bsrc=["']([^"']{1,500})["']/gi, 8);
+  const scripts = hosts(/<script\b[^<>]{0,2000}?\bsrc=["']([^"']{1,500})["']/gi, 8);
   if (scripts.length) out.push(`script_hosts=${scripts.join(",")}`);
   let anchors = 0;
   let eventish = 0;
-  for (const m of body.matchAll(/<a\b[^>]*\bhref=["']([^"']{1,500})["']/gi)) {
+  for (const m of body.matchAll(/<a\b[^<>]{0,2000}?\bhref=["']([^"']{1,500})["']/gi)) {
     anchors++;
     if (/\/events?\/[^/?#]+/i.test(m[1] ?? "")) eventish++;
     if (anchors >= 5000) break;

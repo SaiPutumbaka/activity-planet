@@ -72,7 +72,9 @@ export function isValidZone(tz: string): boolean {
  * "/mozilla.org/20050126_1/America/New_York" prefix form, and common Windows names.
  */
 export function resolveZone(tzid: string | null | undefined): string | null {
-  if (!tzid) return null;
+  // No zone's name comes near 200 characters, and the look for one at the end of a longer text
+  // would start again at every letter.
+  if (!tzid || tzid.length > 200) return null;
   let t = tzid.trim().replace(/^"|"$/g, "");
   if (t === "") return null;
   if (isValidZone(t)) return t;

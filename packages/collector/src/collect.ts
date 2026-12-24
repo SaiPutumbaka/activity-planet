@@ -758,10 +758,20 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
     }
   };
 
+  // One source never ends the others: whatever a parser could not take (a page made to break it, a
+  // case nobody thought of) is that source's failure alone, and a gap, so nothing it listed before
+  // is cancelled for it.
+  const broken = (run: SourceRun, e: unknown) => {
+    const url = redactUrl(run.seed?.url ?? "");
+    errors.push({ sourceKey: run.key, url, reason: "read_failed", gap: true });
+    log(`fail ${run.key}: read_failed (${e instanceof Error ? e.name : "error"})`);
+  };
   const concurrency = opts.concurrency ?? 4;
   await Promise.all([
-    pool(seedRuns, concurrency, runSeed),
-    pool(apiRuns, Math.max(1, Math.min(2, concurrency)), runApi),
+    pool(seedRuns, concurrency, (run) => runSeed(run).catch((e) => broken(run, e))),
+    pool(apiRuns, Math.max(1, Math.min(2, concurrency)), (a) =>
+      runApi(a).catch((e) => broken(a.run, e)),
+    ),
   ]);
 
   // Normalize, then region and window filters, then dedupe within each source.
@@ -783,7 +793,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
     notSent.set(key, set);
   };
   let rawCount = 0;
-  for (const run of allRuns) {
+  const prepare = (run: SourceRun) => {
     skipped.set(run.key, skipped.get(run.key) ?? {});
     const region = run.region;
     let siteHost = "";
@@ -839,23 +849,29 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
         const s = skipped.get(run.key) ?? {};
         s.eu_not_first_party = (s.eu_not_first_party ?? 0) + normalized.length;
         skipped.set(run.key, s);
-        continue;
+        return;
       }
     }
     for (const { item } of normalized) {
-      const res = { item };
-      if (!inAnyRegion(res.item, opts.regions, region)) {
+      if (!inAnyRegion(item, opts.regions, region)) {
         bump(run.key, "outside_region");
-        markNotSent(run.key, res.item.external_id);
+        markNotSent(run.key, item.external_id);
         continue;
       }
-      const w = windowReason(res.item, windowStart, windowEnd);
+      const w = windowReason(item, windowStart, windowEnd);
       if (w) {
         bump(run.key, w);
-        if (w === "beyond_window") markNotSent(run.key, res.item.external_id);
+        if (w === "beyond_window") markNotSent(run.key, item.external_id);
         continue;
       }
-      candidates.push({ sourceKey: run.key, item: res.item, order: run.order });
+      candidates.push({ sourceKey: run.key, item, order: run.order });
+    }
+  };
+  for (const run of allRuns) {
+    try {
+      prepare(run);
+    } catch (e) {
+      broken(run, e);
     }
   }
   const { kept, dropped, notSent: dupIds } = dedupe(candidates);

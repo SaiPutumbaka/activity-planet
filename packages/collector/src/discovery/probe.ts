@@ -114,12 +114,12 @@ const MARKS: [string, RegExp][] = [
   ["tec", /tribe-events|the-events-calendar|tec-api-version|\/wp-json\/tribe\/events\//i],
   [
     "localist",
-    /(?:src|href|content|action)\s*=\s*["'][^"']*\blocalist\b[^"']*["']|(?:powered by|software by|calendar by)\s*(?:<[^>]+>\s*)*localist\b|LocalistWidget|localist-widget/i,
+    /(?:src|href|content|action)\s{0,20}=\s{0,20}["'][^"']{0,2000}?\blocalist\b|(?:powered by|software by|calendar by)\s{0,500}(?:<[^<>]{1,2000}>\s{0,500}){0,10}localist\b|LocalistWidget|localist-widget/i,
   ],
   ["trumba", /\$Trumba\.addSpud|trumba\.com\/(?:calendars|scripts)\//i],
   ["civicplus", /civicplus|civicengage|\/(?:i)?Calendar\.aspx\b/i],
-  ["libcal", /[a-z0-9-]+\.libcal\.com/i],
-  ["communico", /[a-z0-9-]+\.libnet\.info|communico/i],
+  ["libcal", /[a-z0-9-]\.libcal\.com/i],
+  ["communico", /[a-z0-9-]\.libnet\.info|communico/i],
   ["gcal", /calendar\.google\.com\/calendar\/(?:embed|ical)/i],
 ];
 
@@ -132,7 +132,7 @@ export function platformsIn(body: string): string[] {
 export function trumbaFeeds(body: string): string[] {
   const out = new Set<string>();
   for (const m of body.matchAll(
-    /\$Trumba\.addSpud\(\s*\{[^}]*?webName\s*:\s*["']([A-Za-z0-9._-]{1,80})["']/g,
+    /\$Trumba\.addSpud\(\s{0,200}\{[^}]{0,5000}?webName\s{0,20}:\s{0,20}["']([A-Za-z0-9._-]{1,80})["']/g,
   ))
     out.add(`https://www.trumba.com/calendars/${m[1]}.ics`);
   return [...out];
@@ -344,6 +344,35 @@ interface Seen {
   noindex: boolean;
   nofollow: boolean;
   events: number;
+}
+
+/** The answer for a candidate whose probe threw: nothing found, tried again like any error. */
+export function brokenProbe(c: ProbeInput): ProbeResult {
+  return {
+    candidate: c,
+    outcome: "error",
+    kind: null,
+    url: null,
+    platform: null,
+    platforms: [],
+    items: 0,
+    in_region: 0,
+    requests: 0,
+    requests_max_host: 0,
+    request_hosts: 0,
+    errors: 1,
+    complete: false,
+    deadline: false,
+    score: probeScore(c, {
+      feedEvents: false,
+      jsonLdEvents: 0,
+      platform: false,
+      items: 0,
+      inRegion: 0,
+    }),
+    notes: ["read_failed"],
+    trace: [],
+  };
 }
 
 export async function probe(c: ProbeInput, ctx: ProbeContext): Promise<ProbeResult> {

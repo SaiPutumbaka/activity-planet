@@ -19,6 +19,8 @@
 // soft 404 serving the homepage) counts as no file. Which forms a court will accept as
 // machine-readable is unsettled (OLG Hamburg 5 U 104/24); these are the ones most likely to count.
 
+import { wildcard } from "../util/wildcard.ts";
+
 /** Our product token (robots.ts BOT_TOKEN; not imported, robots.ts imports this file). */
 export const TDM_OWN_TOKEN = "activityplanetbot";
 const BOT_TOKEN = TDM_OWN_TOKEN;
@@ -59,20 +61,6 @@ export const TDM_AGENTS = [
   "tdmbot",
 ] as const;
 
-function globToRegExp(path: string): RegExp {
-  let anchored = false;
-  let p = path;
-  if (p.endsWith("$")) {
-    anchored = true;
-    p = p.slice(0, -1);
-  }
-  const body = p
-    .split("*")
-    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
-    .join(".*");
-  return new RegExp(`^${body}${anchored ? "$" : ""}`, "i");
-}
-
 function pathOf(url: string): string | null {
   try {
     const u = new URL(url);
@@ -86,7 +74,7 @@ function pathOf(url: string): string | null {
 export interface TdmRepRule {
   location: string;
   reserved: boolean;
-  re: RegExp;
+  matches: (path: string) => boolean;
 }
 
 /**
@@ -113,7 +101,7 @@ export function parseTdmRep(body: string): TdmRepRule[] | null {
     rules.push({
       location: loc,
       reserved: r === 1 || r === "1" || r === true,
-      re: globToRegExp(loc),
+      matches: wildcard(loc, true),
     });
   }
   return rules;
@@ -123,7 +111,7 @@ export function parseTdmRep(body: string): TdmRepRule[] | null {
 export function tdmRepReserved(rules: TdmRepRule[], url: string): boolean {
   const p = pathOf(url);
   if (p === null) return true;
-  return rules.some((r) => r.reserved && r.re.test(p));
+  return rules.some((r) => r.reserved && r.matches(p));
 }
 
 const TEXT_FILES = /\.(?:html?|php|aspx?|jsp|txt|ics|ical|xml|rss|atom|json|jsonld)\$?$/i;
@@ -135,7 +123,7 @@ const TEXT_FILES = /\.(?:html?|php|aspx?|jsp|txt|ics|ical|xml|rss|atom|json|json
  * lift a reservation: the stricter reading.
  */
 export function parseAiTxt(body: string): (url: string) => boolean {
-  const rules: RegExp[] = [];
+  const rules: ((path: string) => boolean)[] = [];
   let wholeSite = false;
   for (const raw of body.split(/\r\n|\r|\n/)) {
     const line = raw.replace(/#.*$/, "").trim();
@@ -144,13 +132,13 @@ export function parseAiTxt(body: string): (url: string) => boolean {
     const v = (m[1] ?? "").trim();
     if (v === "") continue;
     if (v === "/" || v === "*" || v === "/*" || TEXT_FILES.test(v)) wholeSite = true;
-    else rules.push(globToRegExp(v.startsWith("/") || v.startsWith("*") ? v : `/${v}`));
+    else rules.push(wildcard(v.startsWith("/") || v.startsWith("*") ? v : `/${v}`, true));
   }
   return (url) => {
     if (wholeSite) return true;
     const p = pathOf(url);
     if (p === null) return true;
-    return rules.some((re) => re.test(p) || (p.split("?")[0] ?? "").match(re) !== null);
+    return rules.some((matches) => matches(p) || matches(p.split("?")[0] ?? ""));
   };
 }
 
@@ -161,7 +149,7 @@ export function parseAiTxt(body: string): (url: string) => boolean {
 export function robotsTdm(body: string): (url: string) => string | null {
   interface G {
     agents: string[];
-    rules: { allow: boolean; path: string; re: RegExp }[];
+    rules: { allow: boolean; path: string; matches: (path: string) => boolean }[];
   }
   const groups: G[] = [];
   let current: G | null = null;
@@ -190,7 +178,11 @@ export function robotsTdm(body: string): (url: string) => string | null {
     lastWasAgent = false;
     if (!current) continue;
     if ((key === "allow" || key === "disallow") && value !== "")
-      current.rules.push({ allow: key === "allow", path: value, re: globToRegExp(value) });
+      current.rules.push({
+        allow: key === "allow",
+        path: value,
+        matches: wildcard(value, true),
+      });
   }
   const agents = new Set<string>(TDM_AGENTS);
   const tdmGroups = groups.filter((g) => g.agents.some((a) => agents.has(a) && a !== BOT_TOKEN));
@@ -201,7 +193,7 @@ export function robotsTdm(body: string): (url: string) => string | null {
     for (const g of tdmGroups) {
       let best: { allow: boolean; path: string } | null = null;
       for (const r of g.rules) {
-        if (!r.re.test(p)) continue;
+        if (!r.matches(p)) continue;
         if (
           !best ||
           r.path.length > best.path.length ||

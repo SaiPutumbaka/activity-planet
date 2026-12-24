@@ -847,6 +847,36 @@ describe("gate report", () => {
     );
     expect(out.map((r) => r.outcome)).toEqual(["ok", "error"]);
   });
+
+  it("a host whose page breaks the reader is an error of its own", async () => {
+    const { fetcher } = fetcherWith({
+      ...robots,
+      [HOME]: { body: html('<a href="/events/">Events</a>') },
+      "https://museum.example.org/events/": { body: html(eventLd("Talk")) },
+    });
+    const get = fetcher.get.bind(fetcher);
+    fetcher.get = (url, opts) => {
+      if (url.includes("other.example.org")) throw new RangeError("Maximum call stack size");
+      return get(url, opts);
+    };
+    const seen: string[] = [];
+    const out = await probeAll(
+      [
+        { url: "https://other.example.org/", host: "other.example.org", origin: "osm" },
+        { url: HOME, host: "museum.example.org", origin: "osm" },
+      ],
+      {
+        region: ATL,
+        fetcher,
+        now: NOW,
+        caps: cfg.caps,
+        onResult: (r) => seen.push(`${r.candidate.host} ${r.outcome}`),
+      },
+    );
+    expect(out.map((r) => r.outcome)).toEqual(["error", "ok"]);
+    expect(out[0]).toMatchObject({ notes: ["read_failed"], complete: false, items: 0 });
+    expect(seen.sort()).toEqual(["museum.example.org ok", "other.example.org error"]);
+  });
 });
 
 describe("probe hash", () => {

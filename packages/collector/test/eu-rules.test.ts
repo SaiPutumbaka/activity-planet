@@ -319,6 +319,38 @@ describe("condition 5: private people", () => {
       "Am 04.11.2026 von 10:00 bis 12:00 Uhr, Eintritt 5 €, 1,000 people, 12345 Leipzig, 2026-11-04";
     expect(scrubContacts(keep)).toBe(keep);
   });
+
+  it("leaves ordinary event texts exactly as they are", () => {
+    for (const text of [
+      "Jazz @ Eddies. Doors at 8, show at 9.",
+      "Yoga @ 7.15 with Anna. Bring a mat.",
+      "Trivia night @ The Local. No cover",
+      "Meet @ noon by the fountain, or call it a day at 5.",
+      "Saxophone 2026 2027 season opener",
+      "Mobile 2026/2027 exhibition",
+      "Phone 2026-2027 programme",
+      "Open 0900-1700, last entry 1630",
+      "Season 2026-11-04 to 2027-01-10, rooms 101 and 102",
+      "A telephone museum tour. Contact juggling workshop. Mail art for beginners.",
+      "$15 / $20 at the door, 1,000 seats, 30305 Atlanta",
+    ])
+      expect(scrubContacts(text), text).toBe(text);
+  });
+
+  it("removes what stands after a label, and the label with it", () => {
+    const cases: [string, string][] = [
+      ["Tickets at the door. Tel. 0341 1234567", "Tickets at the door."],
+      ["Write to anna @ verein-leipzig.de. Free entry.", "Write to. Free entry."],
+      ["Info: jo.b(at)club(dot)example. Free entry.", "Info. Free entry."],
+      ["Mobile: 404 555 0123. Free entry.", ". Free entry."],
+    ];
+    for (const [text, gone] of cases) {
+      const out = scrubContacts(text);
+      expect(out, text).not.toMatch(/@|\(at\)|verein|club|0123|1234567/);
+      if (!gone.startsWith(".")) expect(out).toBe(gone);
+      if (text.includes("Free entry")) expect(out).toContain("Free entry.");
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------------------------

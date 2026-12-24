@@ -4,6 +4,7 @@
 // A 4xx robots.txt means no rules; 5xx or a network failure means everything is disallowed
 // until it can be read (RFC 9309 2.3.1.3 and 2.3.1.4).
 
+import { wildcard } from "../util/wildcard.ts";
 import { robotsTdm } from "./tdm.ts";
 
 export const BOT_TOKEN = "activityplanetbot";
@@ -11,7 +12,7 @@ export const BOT_TOKEN = "activityplanetbot";
 interface Rule {
   allow: boolean;
   path: string;
-  re: RegExp;
+  matches: (path: string) => boolean;
 }
 
 interface Group {
@@ -31,20 +32,6 @@ export interface Robots {
    * "content-signal" for Content-Signal: search=no; null when nothing reserves it.
    */
   tdmReserved?(url: string): string | null;
-}
-
-function patternToRegExp(path: string): RegExp {
-  let anchored = false;
-  let p = path;
-  if (p.endsWith("$")) {
-    anchored = true;
-    p = p.slice(0, -1);
-  }
-  const body = p
-    .split("*")
-    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
-    .join(".*");
-  return new RegExp(`^${body}${anchored ? "$" : ""}`);
 }
 
 /** Percent-encoding normalized so "/a%7eb" and "/a~b" compare equal. */
@@ -80,7 +67,7 @@ export function parseRobots(text: string, token: string = BOT_TOKEN): Robots {
     if (key === "allow" || key === "disallow") {
       if (value === "") continue; // "Disallow:" with no path allows everything
       const path = normPath(value);
-      current.rules.push({ allow: key === "allow", path, re: patternToRegExp(path) });
+      current.rules.push({ allow: key === "allow", path, matches: wildcard(path) });
     } else if (key === "crawl-delay") {
       const n = Number(value);
       if (Number.isFinite(n) && n >= 0) current.crawlDelaySec = n;
@@ -108,7 +95,7 @@ export function parseRobots(text: string, token: string = BOT_TOKEN): Robots {
       if (target === "/robots.txt") return true;
       let best: Rule | null = null;
       for (const r of rules) {
-        if (!r.re.test(target)) continue;
+        if (!r.matches(target)) continue;
         if (
           !best ||
           r.path.length > best.path.length ||

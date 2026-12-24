@@ -1,9 +1,9 @@
 // RawEvent -> ImportItem within the events constraints import_upsert_batch() applies
 // (supabase/migrations/*importer*.sql): title 3 to 120 after whitespace collapse, description
-// at most 2000 (we keep a 280-character excerpt, 160 for EU sources), https link required, ends_at always set
-// (start + 2 h, or the end of the day for all-day items) and at most 3 days after starts_at,
-// location at most 120, price text at most 40, external id 1 to 200. The database checks
-// again; doing it here keeps the dry-run counts honest and the payload small.
+// at most 2000 (we keep a 280-character excerpt, 160 for EU sources), https link required,
+// ends_at always set (start + 2 h, or the end of the day for all-day items) and at most 3 days
+// after starts_at, location at most 120, price text at most 40, external id 1 to 200. The
+// database checks again; doing it here keeps the dry-run counts honest and the payload small.
 
 import type { ImportItem, RawEvent, Region } from "./types.ts";
 import { validPoint } from "./util/geo.ts";

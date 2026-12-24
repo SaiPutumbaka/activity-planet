@@ -23,7 +23,13 @@ import {
   tilesForRegion,
 } from "./candidates.ts";
 import type { DiscoveryCaps, GateExpectation } from "./config.ts";
-import { probe, probeHostAllowance, type ProbeInput, type ProbeResult } from "./probe.ts";
+import {
+  brokenProbe,
+  probe,
+  probeHostAllowance,
+  type ProbeInput,
+  type ProbeResult,
+} from "./probe.ts";
 
 /** Rows of a region's place tiles from GET /collector/tiles/{id}/rows (5,000 a page). */
 export async function fetchTileRows(
@@ -168,13 +174,14 @@ export async function probeAll(
     while (i < inputs.length) {
       const k = i++;
       const input = inputs[k] as ProbeInput;
+      // A candidate whose page breaks a parser is an "error" of its own and ends no other's probe.
       const r = await probe(input, {
         fetcher: o.fetcher,
         region: o.region,
         now: o.now,
         requestsPerHost: o.caps.requestsPerHostPerProbe,
         eventPages: o.caps.eventPagesPerProbe,
-      });
+      }).catch(() => brokenProbe(input));
       out[k] = r;
       o.onResult?.(r);
     }

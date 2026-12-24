@@ -114,10 +114,10 @@ export function sourceForApi(
 
 /**
  * Fetch failures that are answers, not gaps: policy refusals (https only, private addresses,
- * the denylist, sign-in pages), robots.txt Disallow, noindex, and the EU refusals. Any other failed fetch
- * (5xx, 429, 401/403, timeouts, budgets, redirects, unsupported types, a crawl delay we will not
- * wait for) means part of the source was not read this run, so a missing item may still be
- * listed: the batch is then partial and the RPC counts no missed runs for it.
+ * the denylist, sign-in pages), robots.txt Disallow, noindex, and the EU refusals. Any other
+ * failed fetch (5xx, 429, 401/403, timeouts, budgets, redirects, unsupported types, a crawl delay
+ * we will not wait for) means part of the source was not read this run, so a missing item may
+ * still be listed: the batch is then partial and the RPC counts no missed runs for it.
  */
 const ANSWER_REASONS = new Set<string>([
   "not_https",

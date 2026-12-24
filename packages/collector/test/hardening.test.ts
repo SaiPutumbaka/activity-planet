@@ -1,28 +1,36 @@
 // Review fixes: SSRF guards, markup that survives decoding, API keys and the cache, linear-time
-// feed and HTML scans, recurrence edge cases, API redirects, denylist gaps, snippet directives
-// and the region filter for items without a point. Fixtures and in-memory inputs only.
+// scans of whatever a site sends (feeds, pages, robots.txt), one broken source leaving the others
+// alone, recurrence edge cases, API redirects, denylist gaps, snippet directives and the region
+// filter for items without a point. Fixtures and in-memory inputs only.
 
 import { describe, expect, it } from "vitest";
 import { collect } from "../src/collect.ts";
+import { pageHints } from "../src/diagnose.ts";
+import { platformsIn, trumbaFeeds } from "../src/discovery/probe.ts";
 import { inAnyRegion } from "../src/filter.ts";
 import { isBlockedIp, publicHostProblem, safeLookup } from "../src/net/address.ts";
 import { MemoryHttpCache } from "../src/net/cache.ts";
 import { defaultTransport, PoliteFetcher } from "../src/net/fetcher.ts";
 import { normalize } from "../src/normalize.ts";
 import { parseFeed } from "../src/parse/feed.ts";
+import { scanHtml } from "../src/parse/html.ts";
 import { parseIcs } from "../src/parse/ics.ts";
 import { expandRRule, parseRRule } from "../src/parse/rrule.ts";
 import { Denylist } from "../src/policy/denylist.ts";
 import {
+  looksLikeLoginPage,
   mergeDirectives,
   metaDirectives,
   parseXRobotsTag,
   snippetLimit,
 } from "../src/policy/meta.ts";
+import { parseRobots } from "../src/policy/robots.ts";
+import { parseAiTxt, parseTdmRep, robotsTdm, tdmRepReserved } from "../src/policy/tdm.ts";
 import type { CityFile, Region, RawEvent } from "../src/types.ts";
-import { htmlToText, plain } from "../src/util/text.ts";
+import { htmlToText, plain, SCRUB_MAX, scrubContacts } from "../src/util/text.ts";
 import { fetchableUrl } from "../src/util/url.ts";
-import { zonedToUtc } from "../src/util/time.ts";
+import { resolveZone, zonedToUtc } from "../src/util/time.ts";
+import { wildcard } from "../src/util/wildcard.ts";
 import {
   ATL,
   fakeClock,
@@ -278,6 +286,229 @@ describe("linear-time scans of hostile input", () => {
     expect(html.length).toBeGreaterThan(1_000_000);
     expect(time(() => htmlToText(html))).toBeLessThan(budgetMs);
     expect(htmlToText("a<script>x</script>b<style>y</style>c<script>unclosed")).toBe("a b c");
+  });
+
+  const pageUrl = "https://a.example.org/events/";
+  const repeat = (unit: string, size: number) => unit.repeat(Math.ceil(size / unit.length));
+
+  it("robots.txt, ai.txt and tdmrep.json patterns with many stars", () => {
+    // Ten of these stars once took a regular expression hours for one address.
+    const stars = `/${"*a".repeat(200)}*b`;
+    const path = `/${"a".repeat(8000)}`;
+    const url = `https://a.example.org${path}`;
+    for (const pattern of [stars, `${stars}$`]) {
+      const robots = parseRobots(`User-agent: *\nDisallow: ${pattern}`);
+      const mining = robotsTdm(`User-agent: GPTBot\nDisallow: ${pattern}`);
+      const ai = parseAiTxt(`User-Agent: *\nDisallow: ${pattern}`);
+      const rep = parseTdmRep(JSON.stringify([{ location: pattern, "tdm-reservation": 1 }])) ?? [];
+      const spent = time(() => {
+        for (let i = 0; i < 20; i++) {
+          expect(robots.isAllowed(url)).toBe(true);
+          expect(mining(url)).toBeNull();
+          expect(ai(url)).toBe(false);
+          expect(tdmRepReserved(rep, url)).toBe(false);
+        }
+      });
+      expect(spent).toBeLessThan(budgetMs);
+      expect(robots.isAllowed(`${url}b`)).toBe(false);
+      expect(mining(`${url}b`)).toBe("gptbot");
+      expect(ai(`${url}b`)).toBe(true);
+      expect(tdmRepReserved(rep, `${url}b`)).toBe(true);
+    }
+  });
+
+  it("pages of unclosed tags and half marks", () => {
+    const units = [
+      "<form ",
+      "<input ",
+      "<a ",
+      "<iframe ",
+      "<script ",
+      "<div ",
+      "<b>",
+      "<",
+      "<a href=x>",
+    ];
+    const marks = ["powered by<", "powered by ", "$Trumba.addSpud({", "src='", 'href="', "a."];
+    for (const unit of [...units, ...marks]) {
+      const page = repeat(unit, 300_000);
+      const spent = time(() => {
+        looksLikeLoginPage(page);
+        pageHints(page, pageUrl);
+        platformsIn(page);
+        trumbaFeeds(page);
+        scanHtml(page, pageUrl);
+      });
+      expect(spent, unit).toBeLessThan(budgetMs);
+    }
+  });
+
+  it("still knows a login form, a Localist page and a Trumba calendar", () => {
+    expect(looksLikeLoginPage('<input name="p" autocomplete="off"\n type = "password">')).toBe(
+      true,
+    );
+    expect(looksLikeLoginPage('<form method="post" action="/users/sign-in">')).toBe(true);
+    expect(looksLikeLoginPage('<form action="/search"><input type="text">')).toBe(false);
+    const indent = `\n${" ".repeat(60)}`;
+    for (const mark of [
+      '<script src="https://cdn.localist.com/w.js"></script>',
+      `Powered by${indent}<a href="https://www.concept3d.com/">${indent}<b>Localist</b></a>`,
+      "<script>new LocalistWidget()</script>",
+    ])
+      expect(platformsIn(mark), mark).toContain("localist");
+    expect(platformsIn("Powered by coffee. Localist groceries at the market")).toEqual([]);
+    expect(
+      trumbaFeeds(
+        `$Trumba.addSpud({${indent}spudType : "main",${indent}webName : "city-events" })`,
+      ),
+    ).toEqual(["https://www.trumba.com/calendars/city-events.ics"]);
+  });
+
+  it("a time zone name as long as a file", () => {
+    expect(time(() => resolveZone(repeat("a/", 300_000)))).toBeLessThan(budgetMs);
+    expect(resolveZone("/mozilla.org/20050126_1/America/New_York")).toBe("America/New_York");
+  });
+
+  it("excerpts full of half addresses and numbers", () => {
+    for (const unit of ["a", "a.", "a@", "1 ", "0123 ", "tel ", "+1 ", "a (at) ", "a @ "]) {
+      const text = repeat(unit, 300_000);
+      expect(
+        time(() => scrubContacts(text)),
+        unit,
+      ).toBeLessThan(budgetMs);
+      expect(scrubContacts(text).length).toBeLessThanOrEqual(SCRUB_MAX);
+    }
+  });
+
+  it("a page nested deeper than any real one is read up to the place where it goes wrong", () => {
+    // 400,000 open elements took the parser minutes, and 10,000 item scopes overflowed the stack,
+    // which ended the run for every source.
+    for (const open of ["<div>", "<i>", '<div itemscope itemprop="a">']) {
+      const page = `<a href="/e/1">One</a>${repeat(open, 3_000_000)}<a href="/e/2">Two</a>`;
+      let anchors: string[] = [];
+      const spent = time(() => {
+        anchors = scanHtml(page, pageUrl).anchors.map((a) => a.href);
+      });
+      expect(spent, open).toBeLessThan(budgetMs);
+      expect(anchors[0]).toBe("/e/1");
+      expect(anchors).not.toContain("/e/2");
+    }
+  });
+
+  it("a page 1,500 levels deep is read whole", () => {
+    const inner = '<a href="/e/deep">Deep <b>down</b></a>';
+    const page = `${"<div>".repeat(1500)}${inner}${"</div>".repeat(1500)}<a href="/e/after">After</a>`;
+    expect(scanHtml(page, pageUrl).anchors.map((a) => [a.href, a.text])).toEqual([
+      ["/e/deep", expect.any(String)],
+      ["/e/after", "After"],
+    ]);
+  });
+
+  it("a marked-up value is read to 5,000 characters", () => {
+    const scan = scanHtml(
+      `<div itemscope itemtype="https://schema.org/Event"><p itemprop="name">Open <i>house</i><script>x</script></p><div itemprop="description">${"<b>ab</b> ".repeat(100_000)}</div></div>`,
+      pageUrl,
+    );
+    expect(scan.microdata[0]?.name).toBe("Open house");
+    expect(String(scan.microdata[0]?.description).length).toBeLessThanOrEqual(5000);
+    expect(String(scan.microdata[0]?.description).startsWith("ab ab ab")).toBe(true);
+  });
+});
+
+describe("robots.txt patterns without a regular expression", () => {
+  /** What the matcher replaces: safe here because the patterns are short. */
+  const asRegExp = (pattern: string) => {
+    const anchored = pattern.endsWith("$");
+    const body = (anchored ? pattern.slice(0, -1) : pattern)
+      .split("*")
+      .map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join(".*");
+    return new RegExp(`^${body}${anchored ? "$" : ""}`, "s");
+  };
+
+  it("matches exactly what the expression matched", () => {
+    let seed = 7;
+    const rnd = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return Math.floor((seed / 2147483648) * n);
+    };
+    const word = (letters: string, max: number) =>
+      Array.from({ length: rnd(max + 1) }, () => letters[rnd(letters.length)]).join("");
+    let matched = 0;
+    for (let i = 0; i < 20_000; i++) {
+      const pattern = `/${word("ab*/?.$", 7)}${rnd(3) === 0 ? "$" : ""}`;
+      const path = `/${word("ab/?.$", 9)}`;
+      const want = asRegExp(pattern).test(path);
+      if (want) matched++;
+      expect(wildcard(pattern)(path), `${pattern} on ${path}`).toBe(want);
+    }
+    expect(matched).toBeGreaterThan(2000);
+  });
+
+  it("folds the case only when asked", () => {
+    expect(wildcard("/Events/*")("/events/1")).toBe(false);
+    expect(wildcard("/Events/*", true)("/events/1")).toBe(true);
+  });
+});
+
+describe("one source never ends the others", () => {
+  const seed = (id: string, extra: object = {}): CityFile["seeds"][number] => ({
+    id,
+    kind: "ics",
+    url: `https://${id}.example.org/cal.ics`,
+    name: id,
+    attribution: `Listed from ${id} (${id}.example.org).`,
+    ...extra,
+  });
+  const calendar = {
+    body: fixture("calendar.ics"),
+    headers: { "content-type": "text/calendar" },
+  };
+  const routes = {
+    "https://aaa.example.org/robots.txt": { body: "" },
+    "https://aaa.example.org/cal.ics": calendar,
+    "https://bbb.example.org/robots.txt": { body: "" },
+    "https://bbb.example.org/cal.ics": calendar,
+  };
+  const run = async (seeds: CityFile["seeds"], fetcher: PoliteFetcher) => {
+    const logged: string[] = [];
+    const result = await collect({
+      regions: [ATL],
+      cities: [{ region: ATL, seeds }],
+      fetcher,
+      env: {},
+      now: NOW,
+      windowDays: 60,
+      log: (line: string) => logged.push(line),
+    });
+    return { by: Object.fromEntries(result.batches.map((b) => [b.sourceKey, b])), logged };
+  };
+
+  it("a source whose reading breaks is a gap of its own", async () => {
+    const { fetcher } = setup(routes);
+    const get = fetcher.get.bind(fetcher);
+    fetcher.get = (url, opts) => {
+      if (url.includes("aaa.example.org/cal")) throw new RangeError("Maximum call stack size");
+      return get(url, opts);
+    };
+    const { by, logged } = await run([seed("aaa"), seed("bbb")], fetcher);
+    expect(by.aaa).toMatchObject({ items: [], errors: { read_failed: 1 }, complete: false });
+    expect(by.aaa?.gap).toBe(true);
+    expect(by.bbb?.items.length).toBeGreaterThan(0);
+    expect(by.bbb?.complete).toBe(true);
+    expect(logged).toContain("fail aaa: read_failed (RangeError)");
+  });
+
+  it("a source whose items cannot be prepared is a gap of its own", async () => {
+    const { fetcher } = setup(routes);
+    const broken = Object.defineProperty(seed("aaa"), "host_org", {
+      get: () => {
+        throw new TypeError("not a name");
+      },
+    });
+    const { by } = await run([broken, seed("bbb")], fetcher);
+    expect(by.aaa).toMatchObject({ items: [], errors: { read_failed: 1 }, complete: false });
+    expect(by.bbb?.items.length).toBeGreaterThan(0);
   });
 });
 

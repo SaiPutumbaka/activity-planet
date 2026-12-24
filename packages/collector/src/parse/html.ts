@@ -3,8 +3,8 @@
 // blocks and microdata items. Page text is never read beyond the schema.org fields the page
 // itself marks up; no model reads it (D-040: no LLM extraction).
 
-import { parseDocument } from "htmlparser2";
-import type { ChildNode, Element } from "domhandler";
+import { DomHandler, type ChildNode, type Element } from "domhandler";
+import { Parser } from "htmlparser2";
 import { looksLikeLoginPage } from "../policy/meta.ts";
 import { fetchableUrl } from "../util/url.ts";
 import { classifyLink, isPerEventExport, type LinkSkipReason } from "./links.ts";
@@ -35,13 +35,68 @@ function isElement(n: ChildNode): n is Element {
   return n.type === "tag" || n.type === "script" || n.type === "style";
 }
 
-function textContent(n: ChildNode): string {
-  if (n.type === "text") return (n as unknown as { data: string }).data;
-  if (isElement(n)) {
-    if (n.name === "script" || n.name === "style") return "";
-    return n.children.map(textContent).join(" ");
+/**
+ * How deep a page's tree goes, and how many elements may be open at once. Browsers stop nesting at
+ * 512 levels, where a deeper element becomes its ancestor's child: the same here. A page with 2,000
+ * elements open is broken, or made to hold up the run: what stands before that place is read, the
+ * rest is not (without a limit one such page overflowed the stack, or took the parser minutes).
+ */
+const DEPTH_MAX = 512;
+const OPEN_MAX = 2000;
+
+class TooManyOpen extends Error {}
+
+class FlatHandler extends DomHandler {
+  private open = 0;
+  override onopentag(name: string, attribs: Record<string, string>): void {
+    if (++this.open > OPEN_MAX) throw new TooManyOpen();
+    super.onopentag(name, attribs);
+    if (this.open > DEPTH_MAX) super.onclosetag();
   }
-  return "";
+  override onclosetag(): void {
+    if (this.open-- > DEPTH_MAX) return;
+    super.onclosetag();
+  }
+}
+
+/** The page's nodes, as far as it can be read (above). */
+function parsePage(html: string): ChildNode[] {
+  const handler = new FlatHandler();
+  try {
+    new Parser(handler, {
+      lowerCaseTags: true,
+      lowerCaseAttributeNames: true,
+      decodeEntities: true,
+    }).end(html);
+  } catch (e) {
+    if (!(e instanceof TooManyOpen)) throw e;
+  }
+  return handler.dom;
+}
+
+/** What one marked-up value may say (an excerpt keeps 280 characters), and the nodes read for it. */
+const TEXT_MAX = 5000;
+const TEXT_NODES_MAX = 20_000;
+
+/** An element's text with single spaces, at most max characters, read no further than that. */
+function textOf(el: Element, max = TEXT_MAX): string {
+  const parts: string[] = [];
+  let length = 0;
+  let nodes = TEXT_NODES_MAX;
+  const walk = (children: ChildNode[]) => {
+    for (const n of children) {
+      if (length >= max || nodes-- <= 0) return;
+      if (n.type === "text") {
+        const data = (n as unknown as { data: string }).data.slice(0, 4 * max);
+        const t = data.replace(/\s+/g, " ").trim();
+        if (t === "") continue;
+        parts.push(t);
+        length += t.length + 1;
+      } else if (isElement(n) && n.name !== "script" && n.name !== "style") walk(n.children);
+    }
+  };
+  if (el.name !== "script" && el.name !== "style") walk(el.children);
+  return parts.join(" ").slice(0, max).trim();
 }
 
 function rawText(n: Element): string {
@@ -84,9 +139,9 @@ function propValue(el: Element, base: string): unknown {
     case "meter":
       return attr(el, "value") ?? "";
     case "time":
-      return attr(el, "datetime") ?? textContent(el).replace(/\s+/g, " ").trim();
+      return attr(el, "datetime") ?? textOf(el);
     default:
-      return textContent(el).replace(/\s+/g, " ").trim();
+      return textOf(el);
   }
 }
 
@@ -108,7 +163,8 @@ function microItem(scope: Element, base: string): MicroItem {
   const add = (name: string, value: unknown) => {
     const prev = item[name];
     if (prev === undefined) item[name] = value;
-    else item[name] = Array.isArray(prev) ? [...prev, value] : [prev, value];
+    else if (Array.isArray(prev)) prev.push(value);
+    else item[name] = [prev, value];
   };
   const walk = (nodes: ChildNode[]) => {
     for (const n of nodes) {
@@ -127,11 +183,6 @@ function microItem(scope: Element, base: string): MicroItem {
 }
 
 export function scanHtml(html: string, pageUrl: string): PageScan {
-  const doc = parseDocument(html, {
-    lowerCaseTags: true,
-    lowerCaseAttributeNames: true,
-    decodeEntities: true,
-  });
   const scan: PageScan = {
     baseUrl: pageUrl,
     metas: [],
@@ -177,7 +228,7 @@ export function scanHtml(html: string, pageUrl: string): PageScan {
               href,
               rel: (attr(n, "rel") ?? "").toLowerCase().split(/\s+/).filter(Boolean),
               type: attr(n, "type")?.toLowerCase().trim() ?? null,
-              text: textContent(n).replace(/\s+/g, " ").trim().slice(0, 200),
+              text: textOf(n, 200),
               classes: (attr(n, "class") ?? "").split(/\s+/).filter(Boolean).slice(0, 20),
             });
           break;
@@ -193,7 +244,7 @@ export function scanHtml(html: string, pageUrl: string): PageScan {
       walk(n.children, inScope || scope);
     }
   };
-  walk(doc.children, false);
+  walk(parsePage(html), false);
 
   for (const s of topScopes) scan.microdata.push(microItem(s, scan.baseUrl));
   return scan;

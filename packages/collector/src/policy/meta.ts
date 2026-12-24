@@ -103,11 +103,15 @@ export function isLoginUrl(url: string): boolean {
   }
 }
 
-/** A page whose content is a sign-in form: a password field, or a login-form marker. */
+/**
+ * A page whose content is a sign-in form: a password field, or a login-form marker. A tag is read
+ * up to the next angle bracket and 2,000 characters at most: a page of ten thousand unclosed tags
+ * must not cost ten thousand readings of the whole page.
+ */
 export function looksLikeLoginPage(html: string): boolean {
   return (
-    /<input\b[^>]*\btype\s*=\s*["']?password\b/i.test(html) ||
-    /<form\b[^>]*\b(id|name|class|action)\s*=\s*["'][^"']*(login|signin|sign-in|log-in)[^"']*["']/i.test(
+    /<input\b[^<>]{0,2000}?\btype\s{0,20}=\s{0,20}["']?password\b/i.test(html) ||
+    /<form\b[^<>]{0,2000}?\b(id|name|class|action)\s{0,20}=\s{0,20}["'][^"'<>]{0,300}?(login|signin|sign-in|log-in)/i.test(
       html,
     )
   );

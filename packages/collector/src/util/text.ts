@@ -155,37 +155,75 @@ export function pick(obj: unknown, path: string): unknown {
 // "name [at] example [dot] de" spellings common on German sites) and phone numbers go, with the
 // label in front of them ("Tel.:", "E-Mail:"). Dates, times, prices and years stay: a number is
 // taken for a phone only with a leading + or (, a phone label, or a national layout (US
-// 404-555-0123, a 0-prefixed area code with at least 7 digits in all), never with a colon.
+// 404-555-0123, a 0-prefixed area code with at least 7 digits in all), never with a colon. A label
+// is a word of its own (not the end of "saxophone"), and a date, a season ("2026/27") or a time
+// range ("0900-1700") after or without one is none. "Jazz @ Eddies. Doors at 8" names a place: an
+// @ with spaces around it is an address only before a whole domain ("info @ example.de").
+//
+// Only the first SCRUB_MAX characters are read and given back: the callers cut to 280 at most, and
+// one feed with a picture written into its text must not hold up the run. For the same reason a
+// name in front of an @ is only looked for where a word starts, at most 64 characters long.
 
-const CONTACT_LABEL =
-  "(?:(?:e-?mail|mail|email-adresse|kontakt|contact|tel(?:efon|ephone)?|phone|fon|mobil(?:e|telefon)?|handy|fax|whats-?app|call|ruf(?:\\s+an)?)\\.?\\s*:?\\s*)?";
+export const SCRUB_MAX = 2000;
+
+const WORD_START = "(?<![\\p{L}\\p{N}])";
+const LOCAL_PART = "(?<![A-Z0-9._%+-])[A-Z0-9._%+-]{1,64}";
+const CONTACT_LABEL = `(?:${WORD_START}(?:e-?mail|mail|email-adresse|kontakt|contact|tel(?:efon|ephone)?|phone|fon|mobil(?:e|telefon)?|handy|fax|whats-?app|call|ruf(?:\\s+an)?)\\.?\\s*:?\\s*)?`;
 const EMAIL = new RegExp(
-  `${CONTACT_LABEL}(?:mailto:)?[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\\.[A-Z0-9-]+)*\\.[A-Z]{2,24}\\b`,
-  "gi",
+  `${CONTACT_LABEL}(?:mailto:)?${LOCAL_PART}@[A-Z0-9-]+(?:\\.[A-Z0-9-]+)*\\.[A-Z]{2,24}\\b`,
+  "giu",
 );
+/** The at sign spelled out or in brackets; the dots may be spelled or have spaces around them. */
 const EMAIL_SPELLED = new RegExp(
-  `${CONTACT_LABEL}[A-Z0-9._%+-]+\\s*(?:\\[at\\]|\\(at\\)|\\{at\\}|\\[ät\\]|\\(ät\\)|\\s\\[?@\\]?\\s)\\s*[A-Z0-9-]+(?:\\s*(?:\\[dot\\]|\\(dot\\)|\\{dot\\}|\\[punkt\\]|\\(punkt\\)|\\.)\\s*[A-Z0-9-]+)+`,
-  "gi",
+  `${CONTACT_LABEL}${LOCAL_PART}\\s*(?:\\[at\\]|\\(at\\)|\\{at\\}|\\[ät\\]|\\(ät\\)|\\[@\\]|\\(@\\))\\s*[A-Z0-9-]+(?:\\s*(?:\\[dot\\]|\\(dot\\)|\\{dot\\}|\\[punkt\\]|\\(punkt\\)|\\.)\\s*[A-Z0-9-]+)*?\\s*(?:\\[dot\\]|\\(dot\\)|\\{dot\\}|\\[punkt\\]|\\(punkt\\)|\\.)\\s*[A-Z]{2,24}\\b`,
+  "giu",
 );
-const PHONE_LABELLED =
-  /(?:tel(?:efon|ephone)?|phone|fon|mobil(?:e|telefon)?|handy|fax|whats-?app|call|ruf(?:\s+an)?|hotline)\.?\s*:?\s*(?:\+|00)?[\d(][\d\s()./-]{4,}\d/gi;
+/** A bare @ with a space on either side: only before a domain written as one, its end in small letters. */
+const EMAIL_SPACED =
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}(?:\s+@\s*|\s*@\s+)(?:[A-Za-z0-9-]+\.)+(?:[a-z]{2}|com|org|net|edu|gov|info|biz|events|club|app|berlin|hamburg|koeln|cologne|bayern|nrw|saarland|wien|tirol|london|paris|museum|art|online|email)\b/g;
+const PHONE_LABELLED = new RegExp(
+  `(${WORD_START}(?:tel(?:efon|ephone)?|phone|fon|mobil(?:e|telefon)?|handy|fax|whats-?app|call|ruf(?:\\s+an)?|hotline)\\.?\\s*:?\\s*)((?:\\+|00)?[\\d(][\\d\\s()./-]{4,}\\d)`,
+  "giu",
+);
 const PHONE_INTL = /(?:\+|\b00)\d{1,3}[\s./-]?(?:\(0?\d{1,5}\)[\s./-]?)?\d[\d\s./-]{4,}\d/g;
 const PHONE_US = /(?:\(\d{3}\)\s?|\b\d{3}[.-])\d{3}[.-]\d{4}\b/g;
 const PHONE_NATIONAL = /\b0\d{2,5}(?:\s?\/\s?|[\s-])\d{3,}(?:[\s-]\d{1,6})*\b/g;
 
+const YEAR = "(?:19|20)\\d{2}";
+const DAY = "(?:0?[1-9]|[12]\\d|3[01])";
+const MONTH = "(?:0?[1-9]|1[0-2])";
+const CLOCK = "(?:[01]\\d|2[0-4])[0-5][05]";
+/** A year range, a date in either order, or a range of times: never a phone number. */
+const DATE_LIKE = new RegExp(
+  `^(?:${YEAR}\\s?[/-]\\s?(?:${YEAR}|\\d{2})|${YEAR}\\s${YEAR}|${YEAR}[\\s./-]${MONTH}[\\s./-]${DAY}|${DAY}[\\s./-]${MONTH}[\\s./-]${YEAR}|${MONTH}[\\s./-]${DAY}[\\s./-]${YEAR}|${CLOCK}\\s?-\\s?${CLOCK})$`,
+);
+
 const digits = (s: string) => s.replace(/\D/g, "").length;
 
-/** Text with email addresses and phone numbers (and their labels) removed. */
-export function scrubContacts(text: string): string {
-  if (!text) return text;
-  const phone = (min: number) => (m: string) => {
-    const n = digits(m);
-    return n >= min && n <= 16 ? " " : m;
+/**
+ * The start of a text (SCRUB_MAX characters, cut at a space where one is close) with email
+ * addresses and phone numbers (and their labels) removed.
+ */
+export function scrubContacts(whole: string): string {
+  if (!whole) return whole;
+  let text = whole;
+  if (text.length > SCRUB_MAX) {
+    text = text.slice(0, SCRUB_MAX);
+    const space = text.lastIndexOf(" ");
+    if (space > SCRUB_MAX * 0.8) text = text.slice(0, space);
+  }
+  const isPhone = (s: string, min: number) => {
+    const n = digits(s);
+    return n >= min && n <= 16 && !DATE_LIKE.test(s.trim());
   };
+  const phone = (min: number) => (m: string) => (isPhone(m, min) ? " " : m);
   const out = text
     .replace(EMAIL, " ")
     .replace(EMAIL_SPELLED, " ")
-    .replace(PHONE_LABELLED, phone(6))
+    .replace(EMAIL_SPACED, " ")
+    .replace(PHONE_LABELLED, (m: string, _label: string, number: string) =>
+      isPhone(number, 6) ? " " : m,
+    )
     .replace(PHONE_INTL, phone(8))
     .replace(PHONE_US, phone(10))
     .replace(PHONE_NATIONAL, phone(7));
