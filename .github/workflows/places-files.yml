@@ -141,22 +141,13 @@ jobs:
         with:
           version: 2.122.0
 
-      # The secret is captured, never echoed; ::add-mask:: hides it if anything ever prints it.
       - name: Link the target and read the collector secret
         if: steps.mode.outputs.target != 'none'
         env:
           SUPABASE_ACCESS_TOKEN: ${{ steps.mode.outputs.target == 'production' && (secrets.SUPABASE_PROD_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN) || (secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN) }}
           SUPABASE_DB_PASSWORD: ${{ steps.mode.outputs.target == 'production' && secrets.SUPABASE_PROD_DB_PASSWORD || secrets.SUPABASE_STAGING_DB_PASSWORD }}
           PROJECT_REF: ${{ steps.mode.outputs.project_ref }}
-        run: |
-          supabase link --project-ref "$PROJECT_REF" > /dev/null
-          out=$(supabase db query --linked "select 'CSECRET:' || ds.decrypted_secret as v from vault.decrypted_secrets ds where ds.name = 'collector_secret'" 2>/dev/null || true)
-          secret=$(printf '%s' "$out" | grep -o 'CSECRET:[0-9a-f]\{64\}' | head -1 | cut -d: -f2)
-          unset out
-          if [ -z "$secret" ]; then echo "collector_secret not found in the target vault"; exit 1; fi
-          echo "::add-mask::$secret"
-          echo "COLLECTOR_SECRET=$secret" >> "$GITHUB_ENV"
-          echo "Collector secret read (masked)."
+        run: bash .github/scripts/collector-secret.sh "$PROJECT_REF" COLLECTOR_SECRET
 
       - name: Files queue
         if: steps.mode.outputs.target != 'none'
@@ -297,21 +288,16 @@ jobs:
       - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
         with:
           version: 2.122.0
-      - name: Record the published files
+      - name: Link production and read the collector secret
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_PROD_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_PROD_DB_PASSWORD }}
-          PROJECT_REF: ${{ env.PROD_PROJECT_REF }}
+        run: bash .github/scripts/collector-secret.sh "$PROD_PROJECT_REF" COLLECTOR_SECRET
+      - name: Record the published files
         run: |
-          supabase link --project-ref "$PROJECT_REF" > /dev/null
-          out=$(supabase db query --linked "select 'CSECRET:' || ds.decrypted_secret as v from vault.decrypted_secrets ds where ds.name = 'collector_secret'" 2>/dev/null || true)
-          secret=$(printf '%s' "$out" | grep -o 'CSECRET:[0-9a-f]\{64\}' | head -1 | cut -d: -f2)
-          unset out
-          [ -n "$secret" ] || { echo "collector_secret not found"; exit 1; }
-          echo "::add-mask::$secret"
           python3 -I scripts/places/build_place_files.py record-body --build-dir site --published > record.json
-          code=$(curl -sS -o result.json -w '%{http_code}' -X POST -H "x-collector-secret: $secret" \
+          code=$(curl -sS -o result.json -w '%{http_code}' -X POST -H "x-collector-secret: $COLLECTOR_SECRET" \
             -H "Content-Type: application/json" --data-binary @record.json \
-            "https://$PROJECT_REF.supabase.co/functions/v1/collector/files/record")
+            "https://$PROD_PROJECT_REF.supabase.co/functions/v1/collector/files/record")
           echo "record: HTTP $code $(cat result.json)"
           [ "$code" = "200" ]

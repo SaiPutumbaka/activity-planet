@@ -154,7 +154,6 @@ jobs:
         with:
           version: 2.122.0
 
-      # The secret is captured, never echoed; ::add-mask:: hides it if anything ever prints it.
       - name: Read the collector secret
         env:
           SUPABASE_ACCESS_TOKEN: ${{ steps.mode.outputs.production == 'true' && (secrets.SUPABASE_PROD_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN) || (secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN) }}
@@ -163,15 +162,8 @@ jobs:
           PROD_DB_PASSWORD: ${{ secrets.SUPABASE_PROD_DB_PASSWORD }}
         run: |
           if [ "$PRODUCTION" = "true" ]; then ref="$PROD_PROJECT_REF"; pw="$PROD_DB_PASSWORD"; else ref="$STAGING_PROJECT_REF"; pw="$STAGING_DB_PASSWORD"; fi
-          SUPABASE_DB_PASSWORD="$pw" supabase link --project-ref "$ref" > /dev/null
-          out=$(supabase db query --linked "select 'CSECRET:' || ds.decrypted_secret as v from vault.decrypted_secrets ds where ds.name = 'collector_secret'" 2>/dev/null || true)
-          secret=$(printf '%s' "$out" | grep -o 'CSECRET:[0-9a-f]\{64\}' | head -1 | cut -d: -f2 || true)
-          unset out
-          if [ -z "$secret" ]; then echo "::error::collector_secret not found in the vault (can the token read it?)"; exit 1; fi
-          echo "::add-mask::$secret"
-          echo "COLLECTOR_SECRET=$secret" >> "$GITHUB_ENV"
+          SUPABASE_DB_PASSWORD="$pw" bash .github/scripts/collector-secret.sh "$ref" COLLECTOR_SECRET
           echo "COLLECTOR_BASE=https://$ref.supabase.co/functions/v1/collector" >> "$GITHUB_ENV"
-          echo "Collector secret read (masked)."
 
       - name: Gate (Atlanta from scratch)
         if: steps.mode.outputs.mode == 'gate'
@@ -225,15 +217,7 @@ jobs:
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_STAGING_DB_PASSWORD }}
-        run: |
-          supabase link --project-ref "$STAGING_PROJECT_REF" > /dev/null
-          out=$(supabase db query --linked "select 'CSECRET:' || ds.decrypted_secret as v from vault.decrypted_secrets ds where ds.name = 'collector_secret'" 2>/dev/null || true)
-          ssecret=$(printf '%s' "$out" | grep -o 'CSECRET:[0-9a-f]\{64\}' | head -1 | cut -d: -f2 || true)
-          unset out
-          if [ -z "$ssecret" ]; then echo "::error::staging collector_secret not found (can the staging token read the vault?)"; exit 1; fi
-          echo "::add-mask::$ssecret"
-          echo "STAGING_COLLECTOR_SECRET=$ssecret" >> "$GITHUB_ENV"
-          echo "Staging collector secret read (masked)."
+        run: bash .github/scripts/collector-secret.sh "$STAGING_PROJECT_REF" STAGING_COLLECTOR_SECRET
 
       - name: Production nightly, gate on staging's tiles, then record the pass on production
         if: steps.mode.outputs.mode == 'nightly' && steps.gate.outputs.open == 'false' && steps.mode.outputs.production == 'true'

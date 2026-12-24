@@ -231,7 +231,6 @@ jobs:
         with:
           version: 2.122.0
 
-      # The secret is captured, never echoed; ::add-mask:: hides it if anything ever prints it.
       - name: Link the target and read the collector secret
         if: steps.mode.outputs.post == 'true'
         id: link
@@ -239,15 +238,7 @@ jobs:
           SUPABASE_ACCESS_TOKEN: ${{ steps.mode.outputs.target == 'production' && (secrets.SUPABASE_PROD_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN) || (secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN) }}
           SUPABASE_DB_PASSWORD: ${{ steps.mode.outputs.target == 'production' && secrets.SUPABASE_PROD_DB_PASSWORD || secrets.SUPABASE_STAGING_DB_PASSWORD }}
           PROJECT_REF: ${{ steps.mode.outputs.project_ref }}
-        run: |
-          supabase link --project-ref "$PROJECT_REF" > /dev/null
-          out=$(supabase db query --linked "select 'CSECRET:' || ds.decrypted_secret as v from vault.decrypted_secrets ds where ds.name = 'collector_secret'" 2>/dev/null || true)
-          secret=$(printf '%s' "$out" | grep -o 'CSECRET:[0-9a-f]\{64\}' | head -1 | cut -d: -f2)
-          unset out
-          if [ -z "$secret" ]; then echo "collector_secret not found in the target vault"; exit 1; fi
-          echo "::add-mask::$secret"
-          echo "COLLECTOR_SECRET=$secret" >> "$GITHUB_ENV"
-          echo "Collector secret read (masked)."
+        run: bash .github/scripts/collector-secret.sh "$PROJECT_REF" COLLECTOR_SECRET
 
       - name: Database size before
         if: steps.mode.outputs.post == 'true'
