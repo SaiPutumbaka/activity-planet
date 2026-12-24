@@ -42,6 +42,11 @@ name: Back up production
 # with one of two boxes ticked does something else instead, and never reads production:
 #   storage_selftest  checks the staging target alone: it uploads 1 KB of random bytes (no data)
 #                     to prod-backups/selftest/, lists it and deletes it, and prints pass or fail.
+#                     Then it runs the restore guide's two file commands in their hosted form
+#                     (`supabase storage cp -r ... --linked --project-ref`), which the restore
+#                     check can only run against a local stack: two small files of random bytes
+#                     go up under selftest/ with a type and a cache setting, are read back,
+#                     downloaded and removed.
 #   restore_drill     the whole restore check above with STAGING as the source: dumps staging and
 #                     copies its buckets onto the runner, restores, repairs and compares. Nothing
 #                     is encrypted or uploaded, and the runner's copy is deleted at the end. It is
@@ -58,7 +63,7 @@ on:
         type: boolean
         default: false
       storage_selftest:
-        description: "Only check the staging bucket target with 1 KB of random bytes (any branch; no production access)"
+        description: "Only check the staging bucket target and the restore guide's file commands with random bytes (any branch; no production access)"
         type: boolean
         default: false
       restore_drill:
@@ -85,9 +90,12 @@ jobs:
   storage-selftest:
     if: inputs.storage_selftest == true
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
+        with:
+          version: 2.122.0
       - name: Upload, list and delete 1 KB of random bytes in the staging bucket
         env:
           STAGING_TOKEN: ${{ secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN }}
@@ -106,6 +114,57 @@ jobs:
           left=$(list_names "selftest/" | grep -cF "${name#selftest/}" || true)
           [ "$n" -ge 1 ] && [ "$left" = 0 ] || { echo "::error::SELFTEST FAIL"; exit 1; }
           echo "SELFTEST PASS"
+      # A real restore puts the files back with .github/scripts/restore-files.py, which runs
+      # `supabase storage cp -r <folder named like the bucket> ss:/// --content-type ...
+      # --cache-control ... --linked --project-ref <ref>`, and downloads a backup with the same
+      # command the other way. The restore check runs both against a local stack only. Here they
+      # run against a hosted project, from an empty folder as on a person's computer: what is
+      # stored must carry the type and the cache setting that were sent (one file reads as a PNG
+      # by its first bytes and is sent as a JPEG), and the download must bring the same bytes.
+      - name: The restore guide's file commands against a hosted project
+        env:
+          STAGING_TOKEN: ${{ secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          source .github/scripts/backup-staging.sh
+          staging_key
+          export SUPABASE_ACCESS_TOKEN="$STAGING_TOKEN"
+          tag="cli-$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM"
+          up="$RUNNER_TEMP/cli-up"; back="$RUNNER_TEMP/cli-back"; here="$RUNNER_TEMP/cli-here"
+          mkdir -p "$up/$BACKUP_BUCKET/selftest/$tag/a folder" "$back" "$here"
+          { printf '\x89PNG\r\n\x1a\n'; head -c 512 /dev/urandom; } > "$up/$BACKUP_BUCKET/selftest/$tag/a folder/one.bin"
+          head -c 1024 /dev/urandom > "$up/$BACKUP_BUCKET/selftest/$tag/two.bin"
+          # "<type> <cache setting> <size>" as the object's record holds them.
+          about() {
+            local auth
+            mapfile -t auth < <(_auth)
+            curl -sS --max-time 60 -X POST "${auth[@]}" -H "Content-Type: application/json" \
+              --data "$(jq -nc --arg p "$1" '{prefix: $p, limit: 100, offset: 0}')" \
+              "$SURL/storage/v1/object/list/$BACKUP_BUCKET" \
+              | jq -r --arg n "$2" '.[] | select(.name == $n) | "\(.metadata.mimetype) \(.metadata.cacheControl) \(.metadata.size)"' || true
+          }
+          result=pass
+          (cd "$here" && supabase --experimental storage cp -r "$up/$BACKUP_BUCKET" ss:/// \
+            --content-type image/jpeg --cache-control no-cache --linked --project-ref "$STAGING_PROJECT_REF" > /dev/null 2>&1) \
+            || result="the upload failed"
+          if [ "$result" = pass ]; then
+            one=$(about "selftest/$tag/a folder/" one.bin); two=$(about "selftest/$tag/" two.bin)
+            [ "$one" = "image/jpeg no-cache 520" ] && [ "$two" = "image/jpeg no-cache 1024" ] \
+              || result="a file is not stored with the type, cache setting and size it was sent with"
+          fi
+          if [ "$result" = pass ]; then
+            (cd "$here" && supabase --experimental storage cp -r "ss:///$BACKUP_BUCKET/selftest/$tag" "$back" \
+              --linked --project-ref "$STAGING_PROJECT_REF" > /dev/null 2>&1) \
+              && cmp -s "$up/$BACKUP_BUCKET/selftest/$tag/two.bin" "$back/$tag/two.bin" \
+              && cmp -s "$up/$BACKUP_BUCKET/selftest/$tag/a folder/one.bin" "$back/$tag/a folder/one.bin" \
+              || result="the download failed or did not bring the same bytes"
+          fi
+          remove_paths "selftest/$tag/a folder/one.bin" "selftest/$tag/two.bin" || true
+          left=$({ list_names "selftest/$tag/" || true; } | grep -c . || true)
+          rm -rf "$up" "$back" "$here"
+          [ "$result" = pass ] && [ "$left" = 0 ] || { echo "::error::SELFTEST CLI FAIL: $result (objects left under its folder: $left)"; exit 1; }
+          echo "SELFTEST CLI PASS: a folder uploaded with a type and a cache setting, read back as sent, downloaded byte for byte and removed"
 
   restore-drill:
     if: inputs.restore_drill == true && inputs.storage_selftest != true

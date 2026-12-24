@@ -7,19 +7,6 @@
 
 AP_BUCKETS="avatars chat-images chat-evidence legal-hold"
 
-# The cache setting the files of a bucket were stored with: one year for the public profile and
-# coach photos (apps/app/src/lib/avatar.ts), none for the evidence copies the image guard writes
-# (supabase/functions/image-guard sends no Cache-Control), the platform's hour for the rest. The
-# upload command of the restore guide repeats these three values (docs/ops/backup-restore.md,
-# step 6); the check uploads with them and says when a file was stored with another one.
-ap_cache_control() {
-  case "$1" in
-    avatars) echo "max-age=31536000" ;;
-    chat-evidence) echo "no-cache" ;;
-    *) echo "max-age=3600" ;;
-  esac
-}
-
 # ap_q <sql that returns one text value starting with APQ:>: prints what follows the marker, from
 # the linked project.
 ap_q() {
@@ -141,8 +128,8 @@ _ap_local() { psql "$AP_LOCAL_URL" --no-psqlrc -At -c "$1" 2> /dev/null; }
 # schemas, none of ours) with the command of docs/ops/backup-restore.md, the repair and the new
 # address inside the same transaction, then proves the copy: private.restore_check(), the schema
 # of the copy dumped again and compared line by line with the source's, the triggers and policies
-# in the platform's schemas, the image links, and the files uploaded with the guide's command and
-# read back.
+# in the platform's schemas, the image links, the files uploaded with the guide's command and
+# read back, and the statements that make a copy read-only.
 ap_restore_check() (
   dir="$1"; internal="$2"; ok=1
   repo="$PWD"
@@ -170,7 +157,7 @@ ap_restore_check() (
   ready auth/v1/health || echo "::warning::the local Auth service does not answer"
   ready storage/v1/status || echo "::warning::the local Storage service does not answer"
   [ "$(_ap_local "select to_regclass('realtime.messages') is not null")" = t ] \
-    || echo "::warning::the local stack has no realtime.messages: its policy is not part of this check"
+    || echo "::warning::the local stack has no realtime.messages: the repair cannot make its policy, and the lines below will say so"
 
   # The hosted platform can be ahead of this CLI's local images: its auth and storage schemas
   # then have a table or a column the local ones lack, and the data file's COPY of it would stop
@@ -294,38 +281,59 @@ ap_restore_check() (
     fail "ADDRESS CHANGE FAIL: ${was:-?} links before, ${left:-?} left in guarded columns, ${now:-?} under the new address, result $(printf '%s' "$moved" | cut -c1-200)"
   fi
 
-  # 5. The files, with the guide's upload command. The copy's storage.objects rows came with the
-  #    data; the upload must fill exactly those (no new object names) and leave what each row
-  #    says about its file as the source had it (the type it is served as, its size, and who
-  #    uploaded it; the upload writes the row again). A file read back through the public
-  #    address must be the file that was backed up.
+  # 5. The files, with the guide's command (restore-files.py: every file goes up with the type
+  #    and the cache setting its own record holds). The copy's storage.objects rows came with
+  #    the data; the upload must fill exactly those and leave what each row says about its file
+  #    as the source had it (type, size, cache setting, and who uploaded it; the upload writes
+  #    the row again). A file read back through the public address must be the file that was
+  #    backed up.
   for _ in $(seq 1 30); do
     [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:54321/storage/v1/status || true)" = 200 ] && break
     sleep 2
   done
   _ap_local "create table private.ap_objects_before as select o.bucket_id, o.name, to_jsonb(o) ->> 'owner' as owner, to_jsonb(o) ->> 'owner_id' as owner_id, o.metadata ->> 'mimetype' as type, o.metadata ->> 'size' as size, o.metadata ->> 'cacheControl' as cache from storage.objects o" > /dev/null \
     || fail "FILES: the copy's object records could not be noted before the upload"
-  for b in $AP_BUCKETS; do
-    files=$(find "$dir/storage/$b" -type f 2> /dev/null | wc -l)
-    rows=$(_ap_local "select count(*) from storage.objects where bucket_id = '$b'")
-    if [ "$files" = 0 ]; then echo "FILES $b: none to place ($rows objects in the copy)"; continue; fi
-    t0=$(_ap_local "select now()")
-    if ! supabase --experimental storage cp -r "$dir/storage/$b" ss:/// --cache-control "$(ap_cache_control "$b")" --local > /dev/null 2>&1; then
-      fail "FILES $b: the upload failed"; continue
-    fi
-    rows2=$(_ap_local "select count(*) from storage.objects where bucket_id = '$b'")
-    fresh=$(_ap_local "select count(*) from storage.objects where bucket_id = '$b' and updated_at >= '$t0'")
-    # Of the objects the upload wrote: how many it found in the data file's records, and on how
-    # many of those the type, the size, the uploader or the cache setting now reads differently.
-    same=$(_ap_local "select count(*) || ' ' || count(*) filter (where b.type is distinct from o.metadata ->> 'mimetype') || ' ' || count(*) filter (where b.size is distinct from o.metadata ->> 'size') || ' ' || count(*) filter (where b.owner is distinct from to_jsonb(o) ->> 'owner' or b.owner_id is distinct from to_jsonb(o) ->> 'owner_id') || ' ' || count(*) filter (where b.cache is distinct from o.metadata ->> 'cacheControl') from private.ap_objects_before b join storage.objects o on o.bucket_id = b.bucket_id and o.name = b.name where b.bucket_id = '$b' and o.updated_at >= '$t0'" || true)
-    read -r known d_type d_size d_owner d_cache <<< "${same:-? ? ? ? ?}"
-    if [ "$rows2" = "$rows" ] && [ "$fresh" = "$files" ] && [ "$known" = "$files" ] && [ "$d_type" = 0 ] && [ "$d_size" = 0 ] && [ "$d_owner" = 0 ]; then
-      echo "FILES $b: $files placed on the $rows objects of the copy; type, size and uploader of each as recorded"
-      [ "$d_cache" = 0 ] || echo "::warning::FILES $b: $d_cache files were stored with another cache setting than the upload gives ($(ap_cache_control "$b")); they are served with the upload's (ap_cache_control in restore-check.sh, and step 6 of the restore guide)."
+  t0=$(_ap_local "select now()")
+  if placed=$(python3 "$repo/.github/scripts/restore-files.py" --buckets "${AP_BUCKETS// /,}" "$dir/storage" "$AP_LOCAL_URL" --local 2> /dev/null); then
+    printf '%s\n' "$placed"
+    # A file uploaded or removed while the backup was being made shows here; the same counts on
+    # every run would mean the names of files and records do not meet.
+    case "$placed" in
+      *"have no file"* | *"have no record"*) echo "::warning::FILES: the backup's files and the data file's records are not the same set (the FILES lines)" ;;
+    esac
+  else
+    printf '%s\n' "$placed" | cut -c1-300
+    fail "FILES: not every file was placed (the lines above)"
+  fi
+  # Of the objects the upload wrote: how many the data file had a record of, and on how many of
+  # those the type, the size, the uploader or the cache setting now reads differently.
+  same=$(_ap_local "select count(*) || ' ' || count(*) filter (where b.type is distinct from o.metadata ->> 'mimetype') || ' ' || count(*) filter (where b.size is distinct from o.metadata ->> 'size') || ' ' || count(*) filter (where b.owner is distinct from to_jsonb(o) ->> 'owner' or b.owner_id is distinct from to_jsonb(o) ->> 'owner_id') || ' ' || count(*) filter (where b.cache is distinct from o.metadata ->> 'cacheControl') || ' ' || (select count(*) from storage.objects n where n.updated_at >= '$t0') from private.ap_objects_before b join storage.objects o on o.bucket_id = b.bucket_id and o.name = b.name where o.updated_at >= '$t0'" || true)
+  read -r known d_type d_size d_owner d_cache wrote <<< "${same:-? ? ? ? ? ?}"
+  if [ "$known" = "$wrote" ] && [ "$d_type" = 0 ] && [ "$d_size" = 0 ] && [ "$d_owner" = 0 ] && [ "$d_cache" = 0 ]; then
+    echo "FILES: the $known objects written are the ones the data file lists; type, size, uploader and cache setting of each as recorded"
+  else
+    fail "FILES: $wrote objects written, $known of them in the data file's records; the upload changed the type of $d_type, the size of $d_size, the uploader of $d_owner, the cache setting of $d_cache"
+  fi
+  # A file whose bytes are not what its record says (a signed-in member can store one through
+  # the API): it goes back under its recorded type, where the CLI alone, which sends the type it
+  # reads from the bytes, is refused by a bucket that takes JPEG only and stops there.
+  odd="$work/odd/chat-images/ap-restore-check"; mkdir -p "$odd"
+  printf '\x89PNG\r\n\x1a\n%s' "not what its record says" > "$odd/odd.jpg"
+  size=$(wc -c < "$odd/odd.jpg" | tr -d ' ')
+  if _ap_local "insert into storage.objects (bucket_id, name, metadata) values ('chat-images', 'ap-restore-check/odd.jpg', jsonb_build_object('mimetype', 'image/jpeg', 'size', $size, 'cacheControl', 'no-cache'))" > /dev/null; then
+    alone=accepted
+    supabase --experimental storage cp "$odd/odd.jpg" ss:///chat-images/ap-restore-check/alone.jpg --local > /dev/null 2>&1 || alone=refused
+    t1=$(_ap_local "select clock_timestamp()")
+    python3 "$repo/.github/scripts/restore-files.py" --buckets chat-images "$work/odd" "$AP_LOCAL_URL" --local > /dev/null 2>&1 || true
+    got=$(_ap_local "select concat_ws(' ', metadata ->> 'mimetype', metadata ->> 'cacheControl', metadata ->> 'size', (updated_at >= '$t1')::text) from storage.objects where bucket_id = 'chat-images' and name = 'ap-restore-check/odd.jpg'" || true)
+    if [ "$got" = "image/jpeg no-cache $size true" ]; then
+      echo "FILES: a file stored as a type its bytes are not goes back as recorded (the CLI alone: $alone)"
     else
-      fail "FILES $b: $files files, $fresh objects written ($known of them in the data file's records), $rows objects before and $rows2 after; the upload changed the type of $d_type, the size of $d_size, the uploader of $d_owner, the cache setting of $d_cache"
+      fail "FILES: a file stored as a type its bytes are not did not go back as recorded (the CLI alone: $alone)"
     fi
-  done
+  else
+    echo "::warning::FILES: the case of a file stored as a type its bytes are not could not be set up in the local stack; not tested"
+  fi
   pre="http://127.0.0.1:54321/storage/v1/object/public/avatars/"
   one=$(_ap_local "select encode(convert_to(o.name, 'utf8'), 'hex') from public.profiles p join storage.objects o on o.bucket_id = 'avatars' and '$pre' || o.name = p.avatar_url order by 1 limit 1")
   if [ -n "$one" ]; then
@@ -339,6 +347,24 @@ ap_restore_check() (
     fi
   else
     echo "FILES: no profile photo link to read back"
+  fi
+
+  # 6. A copy that is only read (the guide's "Read a backup on your own computer"): the two last
+  #    statements of its command leave the copy with no job and an address of its own, so that a
+  #    backup of production on somebody's computer is nobody's production and calls nothing.
+  #    Here the jobs go first and the copy is then given production's address, as such a backup
+  #    has it, to see the statement take it away.
+  jobs=$(_ap_local "select count(*) from cron.job" || true)
+  _ap_local "select count(cron.unschedule(jobid)) from cron.job" > /dev/null || true
+  left=$(_ap_local "select count(*) from cron.job" || true)
+  _ap_local "update public.meta set value = 'https://' || (select value from public.meta where key = 'production_ref') || '.supabase.co' where key = 'project_url'" > /dev/null || true
+  was=$(_ap_local "select private.is_production()" || true)
+  _ap_local "update public.meta set value = 'http://127.0.0.1:54321' where key = 'project_url'" > /dev/null || true
+  now=$(_ap_local "select private.is_production()" || true)
+  if [ "${jobs:-0}" -gt 0 ] && [ "$left" = 0 ] && [ "$was" = t ] && [ "$now" = f ]; then
+    echo "READ-ONLY COPY PASS: its $jobs jobs are unscheduled, and with an address of its own it is not production"
+  else
+    fail "READ-ONLY COPY FAIL: ${jobs:-?} jobs before and ${left:-?} after; production with production's address: ${was:-?}, with its own: ${now:-?}"
   fi
 
   supabase stop --no-backup > /dev/null 2>&1 || true
