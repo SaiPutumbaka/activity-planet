@@ -36,10 +36,18 @@ When a reviewed text replaces a draft, we bump that page's version and remove it
 
 The collector can automatically find and read the public event calendars of venues and store facts, a short excerpt and a link. In the EU, the sui generis database right (Directive 96/9/EC, Article 7; the CJEU's Innoweb C-202/12 and CV-Online C-762/19) protects a "substantial part" of a database that took substantial investment. Today automatic discovery is **off** for the EU, EEA and UK (two independent switches); member-suggested sources are allowed everywhere.
 
-- (a) May the collector read EU venues' public calendars and store facts, an excerpt of up to about 300 characters and a link, as it does in the US?
-- (b) Does it matter whether it reads one venue's own calendar versus an aggregator's listings?
-- (c) Does the UK database right raise anything different?
-- (d) If yes with conditions, which (for example honoring an opt-out, limiting the excerpt, never copying images)?
+These conditions are already built. They hold today for the calendars members suggest in the EU, EEA and UK, and would hold for the ones the collector finds:
+
+- It reads only a venue's or organizer's own calendar. Known ticket sellers, event portals, tourism boards and newspapers are refused, and a site is dropped as a whole when fewer than 80% of its events share one venue or one organizer.
+- It honors a machine-readable reservation against text and data mining (Directive 2019/790, Article 4(3)): TDMRep, `ai.txt`, a robots.txt that turns away AI or data-mining crawlers, and page tags that say so.
+- It keeps an excerpt of at most 160 characters and no images. An organizer's name is kept only for an organization, and email addresses and phone numbers are removed.
+
+The questions:
+
+- (a) May the collector find and read EU venues' own public calendars on these conditions, and store facts, the excerpt and a link?
+- (b) Is the line between a venue's own calendar and an aggregator's listings drawn in the right place?
+- (c) Does the UK database right raise anything different? The UK can be switched on by itself.
+- (d) Is any other condition needed, for example a limit on how long past listings are kept? Today they stay until someone removes them; deleting them 30 days after the event is planned.
 
 ### 2. Ticketmaster and SeatGeek terms next to paid coaching
 

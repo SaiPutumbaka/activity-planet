@@ -145,6 +145,29 @@ It collects once (`--dry-run --diagnose --save`), then posts the saved batches (
 
 `discovery.yml` runs the gate as a check on every push to a branch other than main and every pull request that changes the collector's code or data, and nightly at 02:19 UTC runs gate-if-needed, candidates and probes on staging (since Nov 18 the schedule and nightly or rescore dispatches from main run on production unless the repository variable `DISCOVERY_PRODUCTION` is `false`). The nightly collector run then reads probation and enabled sources (`GET /collector/sources`) and moves them on: a second good UTC day enables a source.
 
+## EU source rules (the EU, the EEA and the UK)
+
+These hold for every source whose region lies in or reaches one of the 31 countries in `data/eu-policy.json`, and for every host under one of their country domains or `.eu`, whatever the discovery switches say. Today that means calendars members suggest, calendars organizers connect, and Ticketmaster and SeatGeek there. The code is `src/policy/eu.ts` and `src/policy/tdm.ts`; the tests are `test/eu-rules.test.ts` and `test/eu-tdm.test.ts`; the public wording is on `/bot` and in the Privacy Policy.
+
+1. **First party only** (suggested and discovered calendars). Known ticket sellers, event portals, tourism boards and newspapers are refused by host before any request, or by the page's own schema.org type. A source whose items do not share one venue or one organizer (at least 80% of them) is dropped whole. Both are logged as `eu_aggregator`.
+2. **Text and data mining reservations** (the same calendars). A site that reserves this in a machine-readable way is not read: TDMRep (header, meta tag, `/.well-known/tdmrep.json`), `/ai.txt`, a robots.txt that turns away an AI or data-mining crawler, `Content-Signal: search=no`, or `noai`. A file that cannot be read counts as a reservation until it can.
+3. **Excerpts** of at most 160 characters (elsewhere 280).
+4. **No images**, licensed or not.
+5. **Organizer names** only when the source marks them as an organization or they are the site's own name. (In every region a schema.org `Person` organizer is dropped, and email addresses and phone numbers are taken out of excerpts.)
+
+### What is left before discovery is switched on there
+
+Automatic discovery in these countries is off in two places: `euGate` in `data/discovery.json` (no candidates and no probes) and `meta.eu_discovery` in the database (`source_discovery_allowed`). In this order:
+
+1. **The attorney's answer** to question 1 of `docs/legal/attorney-packet.md`. It may differ for the UK, and each country can be opened by itself.
+2. **The owner's name and public address** (`IMPRESSUM` in `packages/core/src/config/site.ts`). Filling both publishes the Impressum and names the controller in the Privacy Policy; until then neither is shown anywhere.
+3. **Representatives**, if the attorney says they are needed (question 6(c)): one in the EU and one in the UK under Article 27 GDPR, and a legal representative under Article 13 of the Digital Services Act. Their contact goes on `/impressum` and `/privacy`, where a comment marks the place.
+4. **A limit on past listings.** Not built. Today a listing from these sources stays as a past event until it is removed (Ticketmaster and SeatGeek listings go 7 days after the event). The plan is to delete them 30 days after the event. It takes one migration, because the database does not yet know which sources these rules cover, and one line in the Privacy Policy ("How long").
+5. **A trial on staging** with one German region: both switches on there only, then the counts of candidates, refusals by rule, and kept items, and a reading of 20 refused and 20 kept sources by hand. The first-party test was written from examples, so this is where it meets real calendars.
+6. **The switch.** For every country at once: `euGate.enabled` to `false`, and `update public.meta set value = 'on' where key = 'eu_discovery'`. For some countries only: take them off `euGate.countries` and, in a migration, off the list in `source_discovery_allowed`, and leave both switches as they are. The rules above keep their own list, so they stay in force either way. Changing `data/discovery.json` changes the probe code's hash, so the Atlanta gate has to pass again first. `test/eu-rules.test.ts` and `test/discovery-probe.test.ts` pin today's state and change in the same commit.
+
+To stop it again, set `meta.eu_discovery` back to `off`: no new site there is probed from then on. Sources already found keep being read until they are paused; the switch does not reach them.
+
 ## Collector completion (migrations 62 and 63)
 
 The plan, with the reasons, is `docs/design/collector/COLLECTOR_COMPLETION.md`. Slice 1 (database, collector package, workflows, Edge Functions) is built; the app, web and admin screens are Slice 2.
