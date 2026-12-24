@@ -7,6 +7,11 @@
 
 AP_BUCKETS="avatars chat-images chat-evidence legal-hold"
 
+# What the dump or the bucket copy found that a restore of this very backup would stumble on, a
+# line each. The nightly run uploads the backup all the same (a backup with a flaw is better than
+# none) and then ends red with these lines, so that the flaw is not found on the day of a restore.
+AP_AFTER="${RUNNER_TEMP:-/tmp}/ap-after-upload.txt"
+
 # ap_q <sql that returns one text value starting with APQ:>: prints what follows the marker, from
 # the linked project.
 ap_q() {
@@ -23,11 +28,20 @@ _ap_unhex() { python3 -c 'import binascii, sys; sys.stdout.write(binascii.unhexl
 # backup knows the policies, triggers and privileges of this very night.
 ap_dump() {
   local dir="$1" kept f n ro left
+  : > "$AP_AFTER"
   kept=$(ap_q "select 'APQ:' || coalesce(r ->> 'kept', 'none') || ':' || coalesce(r ->> 'why', '') as v from (select private.restore_extras_refresh() as r) x") || kept=failed
+  # A row that is kept is a row of another day: what a migration added since is not in it, and a
+  # restore of this backup would bring those objects back open to everyone while its check, which
+  # counts against the same old row, says ok. Only a project that was restored and not finished
+  # keeps its row, so the run says so twice: here, and in red after the upload.
   case "$kept" in
     false:*) echo "restore notes rewritten (private.restore_extras)" ;;
-    true:restored_copy) echo "::warning::The restore notes were not rewritten: this project is a restored copy that is not production yet (docs/ops/backup-restore.md, \"Make the new project production\"). The backup carries the notes of the backup it was restored from." ;;
-    true:*) echo "::warning::The restore notes were not rewritten: private.restore_repair() has work left on this project (select private.restore_check()). The backup carries the notes it had." ;;
+    true:restored_copy)
+      echo "::warning::The restore notes were not rewritten: this project is a restored copy that is not production yet (docs/ops/backup-restore.md, \"Make the new project production\"). The backup carries the notes of the backup it was restored from."
+      echo "this project is a restored copy that was never made production, so the backup carries the restore notes of the backup it was restored from: a restore of it would leave open what a migration added since. Finish \"Make the new project production\" in docs/ops/backup-restore.md." >> "$AP_AFTER" ;;
+    true:*)
+      echo "::warning::The restore notes were not rewritten: private.restore_repair() has work left on this project (select private.restore_check()). The backup carries the notes it had."
+      echo "private.restore_repair() has work left on this project (select private.restore_check()), so the backup carries the restore notes it had, not this night's: a restore of it would leave open what a migration added since." >> "$AP_AFTER" ;;
     *) echo "::warning::The restore notes could not be rewritten (private.restore_extras_refresh, migration 87); the backup carries the notes of the last nightly run." ;;
   esac
   supabase db dump --linked --role-only -f "$dir/roles.sql" > /dev/null 2>&1 || { echo "::error::the roles dump failed"; return 1; }
@@ -93,23 +107,37 @@ ap_dump_internal() {
 # not in a database dump. The number of files must be the number of objects the database lists
 # (counted before and after, since people keep uploading), and one known object must be where the
 # restore guide's upload command expects it. An empty bucket is not an error. <dir>/file-counts.txt
-# lists how many files each bucket has here: restore-files.py refuses a folder that holds another
-# number (a backup that was not unpacked completely, or two unpacked into one folder).
+# lists how many files each bucket has here, and how many of them are not named like the litter a
+# computer leaves in a folder it shows (the names restore-files.py calls LITTER): the script
+# refuses a folder that holds another number of either (a backup that was not unpacked completely,
+# or two unpacked into one folder), and the second number is the one a litter file cannot fake.
+# The counts go by bytes, one a file, so that a name with a line break in it is one file.
 ap_copy_buckets() {
-  local dir="$1" b before after got first lo hi
+  local dir="$1" b before after got neat first lo hi versions these
   mkdir -p "$dir"
   : > "$dir/file-counts.txt"
+  # A bucket that keeps older versions of its objects has more than one file a name. The copy
+  # below brings the current one only, and restore-files.py refuses a backup whose records show
+  # versions. No bucket of this app keeps any; one that is switched to it is said here.
+  # shellcheck disable=SC2086 # one word a bucket
+  these=$(printf "'%s', " $AP_BUCKETS)
+  versions=$(ap_q "select 'APQ:' || coalesce(string_agg(b.id, ',' order by b.id), '-') as v from storage.buckets b where b.id in (${these%, }) and coalesce(to_jsonb(b) ->> 'versioning_status', 'DISABLED') <> 'DISABLED'") || versions=
+  if [ -n "$versions" ] && [ "$versions" != - ]; then
+    echo "::warning::These buckets keep older versions of their objects: $versions. The backup holds the current file of each name only."
+    echo "these buckets keep older versions of their objects: $versions. The backup holds the current file of each name only, and the restore guide's file step refuses a backup whose records show versions (docs/ops/backup-restore.md, \"What a backup cannot bring back\")." >> "$AP_AFTER"
+  fi
   for b in $AP_BUCKETS; do
     before=$(ap_q "select 'APQ:' || count(*) as v from storage.objects where bucket_id = '$b' and exists (select 1 from storage.buckets where id = '$b')") || before=
     [ -n "$before" ] || { echo "::error::could not count the objects of bucket $b"; return 1; }
     mkdir -p "$dir/$b"
-    if [ "$before" = 0 ]; then printf '%s\t0\n' "$b" >> "$dir/file-counts.txt"; echo "bucket $b: empty"; continue; fi
+    if [ "$before" = 0 ]; then printf '%s\t0\t0\n' "$b" >> "$dir/file-counts.txt"; echo "bucket $b: empty"; continue; fi
     first=$(ap_q "select 'APQ:' || encode(convert_to(min(name), 'utf8'), 'hex') as v from storage.objects where bucket_id = '$b'") || first=
     # The destination is the parent, which exists: the CLI then writes <dir>/<bucket>/<object name>.
     supabase --experimental storage cp -r "ss:///$b" "$dir" --linked > /dev/null 2>&1 \
       || { echo "::error::could not copy bucket $b"; return 1; }
     after=$(ap_q "select 'APQ:' || count(*) as v from storage.objects where bucket_id = '$b'") || after=$before
-    got=$(find "$dir/$b" -type f | wc -l)
+    got=$(find "$dir/$b" -type f -printf x | wc -c | tr -d ' ')
+    neat=$(find "$dir/$b" -type f ! -name .DS_Store ! -name Thumbs.db ! -name desktop.ini ! -name '._*' -printf x | wc -c | tr -d ' ')
     lo=$(( before < after ? before : after )); hi=$(( before > after ? before : after ))
     if [ "$got" -lt "$lo" ] || [ "$got" -gt "$hi" ]; then
       echo "::error::bucket $b: $got files copied, the database lists $before (then $after) objects"; return 1
@@ -120,7 +148,7 @@ ap_copy_buckets() {
         echo "::error::bucket $b was copied in another layout than <bucket>/<object name>"; return 1
       fi
     fi
-    printf '%s\t%s\n' "$b" "$got" >> "$dir/file-counts.txt"
+    printf '%s\t%s\t%s\n' "$b" "$got" "$neat" >> "$dir/file-counts.txt"
     echo "bucket $b: $got files"
   done
 }
@@ -386,6 +414,55 @@ ap_restore_check() (
     fi
   else
     echo "::warning::FILES: the case of a file stored as a type its bytes are not could not be set up in the local stack; not tested"
+  fi
+  # A record that is deleted in the copy in the moment before its file goes up (a member removes
+  # a photo while the files are being placed). An upload cannot be told to write only where a
+  # record is, so that file is stored again. The script must see it by the record itself (another
+  # id, made since the run began, no uploader), say so, list it, send no such file on a second
+  # run, and be done once the file is out of the bucket again. "A backup" of two files of this
+  # case's own; the delete comes from a stand-in in front of the CLI, which then runs the real one.
+  cas="$work/again"; mkdir -p "$cas/storage/chat-images/ap-restore-check" "$work/again-files" "$work/wrap"
+  printf '\xff\xd8\xff\xe0%s' "a file whose record goes" > "$cas/storage/chat-images/ap-restore-check/again.jpg"
+  printf '\xff\xd8\xff\xe0%s' "a file whose record stays" > "$cas/storage/chat-images/ap-restore-check/stays.jpg"
+  size_a=$(wc -c < "$cas/storage/chat-images/ap-restore-check/again.jpg" | tr -d ' '); size_s=$(wc -c < "$cas/storage/chat-images/ap-restore-check/stays.jpg" | tr -d ' ')
+  cat > "$work/wrap/supabase" << 'WRAP'
+#!/usr/bin/env bash
+# For one run of restore-files.py: before the upload of a folder that holds again.jpg, that file's
+# record is deleted (the platform guards the table against a plain delete: the setting lifts it).
+if [ "${3:-}" = cp ] && [ -f "${5:-}/ap-restore-check/again.jpg" ]; then
+  psql "$AP_LOCAL_URL" --no-psqlrc -q -c "begin; set local storage.allow_delete_query = 'true'; delete from storage.objects where bucket_id = 'chat-images' and name = 'ap-restore-check/again.jpg'; commit" > /dev/null 2>&1 || true
+fi
+exec "$AP_REAL_CLI" "$@"
+WRAP
+  chmod +x "$work/wrap/supabase"
+  about_again() { _ap_local "select concat_ws(' ', o.id, o.updated_at, (to_jsonb(o) ->> 'owner_id' is null and to_jsonb(o) ->> 'owner' is null)::int) from storage.objects o where o.bucket_id = 'chat-images' and o.name = 'ap-restore-check/again.jpg'" || true; }
+  again_run() { python3 "$repo/.github/scripts/restore-files.py" --buckets chat-images --work "$work/again-files" "$cas" "$AP_LOCAL_URL" --local 2> /dev/null; }
+  if _ap_local "insert into storage.objects (bucket_id, name, metadata) values ('chat-images', 'ap-restore-check/again.jpg', jsonb_build_object('mimetype', 'image/jpeg', 'size', $size_a, 'cacheControl', 'no-cache')), ('chat-images', 'ap-restore-check/stays.jpg', jsonb_build_object('mimetype', 'image/jpeg', 'size', $size_s, 'cacheControl', 'no-cache'))" > /dev/null \
+     && rows=$(_ap_local "\\copy (select o.bucket_id, o.name, to_jsonb(o) ->> 'owner_id', o.metadata from storage.objects o where o.bucket_id = 'chat-images' and o.name in ('ap-restore-check/again.jpg', 'ap-restore-check/stays.jpg') order by o.name) to stdout") \
+     && [ "$(printf '%s\n' "$rows" | grep -c . || true)" = 2 ] && printf 'COPY "storage"."objects" ("bucket_id", "name", "owner_id", "metadata") FROM stdin;\n%s\n\\.\n' "$rows" > "$cas/data.sql"; then
+    was=$(about_again); real=$(command -v supabase)
+    first=$(AP_LOCAL_URL="$AP_LOCAL_URL" AP_REAL_CLI="$real" PATH="$work/wrap:$PATH" again_run) && first_code=0 || first_code=$?
+    now=$(about_again); listed=$(cut -f1,2 "$work/again-files/stored-again.txt" 2> /dev/null | tr '\t' ' ' || true); listed_id=$(cut -f3 "$work/again-files/stored-again.txt" 2> /dev/null || true)
+    second=$(again_run) && second_code=0 || second_code=$?
+    still=$(about_again)
+    _ap_local "begin; set local storage.allow_delete_query = 'true'; delete from storage.objects where bucket_id = 'chat-images' and name = 'ap-restore-check/again.jpg'; commit" > /dev/null || true
+    third=$(again_run) && third_code=0 || third_code=$?
+    said=ok
+    case "$first" in *"1 of 1 placed; 1 were stored again although their record was deleted in the copy while this ran"*"FILES: NOT DONE: 1 files are in their bucket although their record was deleted"*) ;; *) said="the first run did not say it" ;; esac
+    [ "$first_code" = 1 ] || said="the first run ended with $first_code"
+    [ -n "$was" ] && [ -n "$now" ] && [ "${was%% *}" != "${now%% *}" ] && [ "${now##* }" = 1 ] || said="the upload did not make a record of its own, without an uploader"
+    [ "$listed" = "chat-images ap-restore-check/again.jpg" ] && [ "$listed_id" = "${now%% *}" ] || said="the file is not listed with its record"
+    case "$second" in *"1 that an earlier run stored again are still in the bucket"*"FILES: NOT DONE: 1 files are in their bucket"*) ;; *) said="a second run did not say it again" ;; esac
+    [ "$second_code" = 1 ] && [ "$still" = "$now" ] || said="a second run sent the file again, or ended with $second_code"
+    case "$third" in *"FILES: ALL PLACED (1 files in 1 groups"*"1 records are no longer in the copy"*) ;; *) said="with the file out of the bucket the run was not done" ;; esac
+    [ "$third_code" = 0 ] && [ ! -e "$work/again-files/stored-again.txt" ] || said="with the file out of the bucket the run ended with $third_code, or the list stayed"
+    if [ "$said" = ok ]; then
+      echo "FILES: a file whose record is deleted just before its upload is stored again, and the script says so, lists it, leaves it on a second run and is done once it is out of the bucket"
+    else
+      fail "FILES: the case of a record deleted just before its file's upload: $said"
+    fi
+  else
+    echo "::warning::FILES: the case of a record deleted just before its file's upload could not be set up in the local stack; not tested"
   fi
   pre="http://127.0.0.1:54321/storage/v1/object/public/avatars/"
   one=$(_ap_local "select encode(convert_to(o.name, 'utf8'), 'hex') from public.profiles p join storage.objects o on o.bucket_id = 'avatars' and '$pre' || o.name = p.avatar_url order by 1 limit 1")

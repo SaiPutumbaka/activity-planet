@@ -182,7 +182,11 @@ jobs:
       # they are two groups), and their two rows are then written into a data file in the form a
       # dump has them. The script must find that the database and the ref are one project, list
       # the buckets, send each group, see both files as written in the records and read each as
-      # the data file says. Without the database password of staging the step says so and passes.
+      # the data file says. The script tells an upload by the record: one over a record keeps the
+      # record (its id) and writes a new version into it, one where the record was deleted makes
+      # a record of its own, made at that moment and without an uploader. Both are asked of the
+      # hosted Storage server here, since a real restore goes to one. Without the database
+      # password of staging the step says so and passes.
       - name: The restore guide's file script against a hosted project
         env:
           STAGING_TOKEN: ${{ secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN }}
@@ -221,7 +225,13 @@ jobs:
               result="the records of the two files could not be read"
             fi
           fi
-          out=""
+          # mark <a moment> <file>: "<id> <version> <made since that moment: 1 or 0> <no uploader:
+          # 1 or 0>" of the file's record.
+          mark() {
+            psql "$url" --no-psqlrc -At -F ' ' -c "select o.id, coalesce(o.version, '-'), (o.created_at >= '$1'::timestamptz)::int, (to_jsonb(o) ->> 'owner_id' is null and to_jsonb(o) ->> 'owner' is null)::int from storage.objects o where o.bucket_id = '$BACKUP_BUCKET' and o.name = 'selftest/$tag/$2'" 2> /dev/null || true
+          }
+          out=""; t0=$(psql "$url" --no-psqlrc -At -c "select now()" 2> /dev/null || true)
+          read -r was_id was_version _ <<< "$(mark "$t0" "a folder/one.bin")"
           if [ "$result" = pass ]; then
             # Counts and the bucket's name only; what psql or the CLI say is never shown.
             out=$(cd "$here" && python3 "$GITHUB_WORKSPACE/.github/scripts/restore-files.py" --buckets "$BACKUP_BUCKET" "$all" "$url" \
@@ -233,6 +243,11 @@ jobs:
             esac
           fi
           if [ "$result" = pass ]; then
+            read -r now_id now_version _ <<< "$(mark "$t0" "a folder/one.bin")"
+            [ -n "$was_id" ] && [ "$was_id" = "$now_id" ] && [ "$now_version" != - ] && [ "$was_version" != "$now_version" ] \
+              || result="an upload over a record did not keep the record's id and write a new version into it"
+          fi
+          if [ "$result" = pass ]; then
             # The same call with another ref (one that is no project) must upload nothing: the
             # script stops before it calls the CLI.
             wrong=$(cd "$here" && python3 "$GITHUB_WORKSPACE/.github/scripts/restore-files.py" --buckets "$BACKUP_BUCKET" "$all" "$url" \
@@ -242,11 +257,23 @@ jobs:
               *) [ "$result" != pass ] || result="the script did not refuse another project's ref" ;;
             esac
           fi
+          if [ "$result" = pass ]; then
+            # The file removed as a member's delete removes it, and uploaded again.
+            read -r two_id _ <<< "$(mark "$t0" two.bin)"
+            t1=$(psql "$url" --no-psqlrc -At -c "select clock_timestamp()" 2> /dev/null || true)
+            if remove_paths "selftest/$tag/two.bin" && first "$two" no-cache; then
+              read -r new_id _ new_made new_bare <<< "$(mark "$t1" two.bin)"
+              [ -n "$two_id" ] && [ -n "$new_id" ] && [ "$two_id" != "$new_id" ] && [ "$new_made" = 1 ] && [ "$new_bare" = 1 ] \
+                || result="an upload where the record was deleted did not make a record of its own, made at that moment and without an uploader"
+            else
+              result="a file could not be removed and uploaded again"
+            fi
+          fi
           remove_paths "selftest/$tag/a folder/one.bin" "selftest/$tag/two.bin" || true
           if names=$(list_names "selftest/$tag/"); then left=$(printf '%s' "$names" | grep -c . || true); else left=unknown; fi
           rm -rf "$one" "$two" "$all" "$here" supabase/.temp
           [ "$result" = pass ] && [ "$left" = 0 ] || { echo "::error::SELFTEST SCRIPT FAIL: $result (objects left under its folder: $left)"; exit 1; }
-          echo "SELFTEST SCRIPT PASS: restore-files.py placed 2 files in 2 groups in a hosted project, each as its data file's row said, and refused another project's ref"
+          echo "SELFTEST SCRIPT PASS: restore-files.py placed 2 files in 2 groups in a hosted project, each as its data file's row said, and refused another project's ref; an upload over a record kept its id and wrote a new version, and one after the record's deletion made a record of its own"
 
   restore-drill:
     if: inputs.restore_drill == true && inputs.storage_selftest != true
@@ -281,7 +308,7 @@ jobs:
           ap_restore_check "$RUNNER_TEMP/ap-backup" "$RUNNER_TEMP/ap-internal.sql"
       - name: Clean up
         if: always()
-        run: rm -rf "$RUNNER_TEMP/ap-backup" "$RUNNER_TEMP/ap-restore" "$RUNNER_TEMP/ap-restore.log" "$RUNNER_TEMP/ap-restore.out" "$RUNNER_TEMP/ap-internal.sql"
+        run: rm -rf "$RUNNER_TEMP/ap-backup" "$RUNNER_TEMP/ap-restore" "$RUNNER_TEMP/ap-restore.log" "$RUNNER_TEMP/ap-restore.out" "$RUNNER_TEMP/ap-internal.sql" "$RUNNER_TEMP/ap-after-upload.txt"
 
   backup:
     if: github.ref == 'refs/heads/main' && inputs.storage_selftest != true && inputs.restore_drill != true
@@ -534,7 +561,10 @@ jobs:
             | while read -r tag; do gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag > /dev/null 2>&1 || echo "::warning::an old release could not be removed"; done
 
       # Both uploads are continue-on-error so one failing target does not stop the other; this
-      # turns any failed target red, so a missed backup is never a green run.
+      # turns any failed target red, so a missed backup is never a green run. So does what the
+      # dump or the bucket copy found that a restore of this backup would stumble on (restore
+      # notes of another day, on a project that was restored and never finished; a bucket that
+      # keeps versions): the backup is uploaded, and the run then ends red with the reason.
       - name: Fail if a target failed
         if: ${{ !cancelled() && steps.cfg.outputs.ready == 'true' }}
         env:
@@ -546,7 +576,11 @@ jobs:
           if [ "$STAGING" = failure ] || [ "$REPO" = failure ]; then echo "::error::a backup target failed"; exit 1; fi
           [ "$STAGING" = success ] || [ "$REPO" = success ] || { echo "::error::no target received the backup"; exit 1; }
           if [ "$VERIFY" = failure ]; then echo "::error::the backup was uploaded, but the restore check failed"; exit 1; fi
+          if [ -s "$RUNNER_TEMP/ap-after-upload.txt" ]; then
+            while IFS= read -r line; do echo "::error::the backup was uploaded, but $line"; done < "$RUNNER_TEMP/ap-after-upload.txt"
+            exit 1
+          fi
 
       - name: Clean up
         if: always()
-        run: rm -rf "$RUNNER_TEMP/ap-backup" "$RUNNER_TEMP/ap-restore" "$RUNNER_TEMP/ap-restore.log" "$RUNNER_TEMP/ap-restore.out" "$RUNNER_TEMP/ap-internal.sql" "$RUNNER_TEMP/parts" "$RUNNER_TEMP"/activity-planet-prod-*.age "$RUNNER_TEMP/staging-key"
+        run: rm -rf "$RUNNER_TEMP/ap-backup" "$RUNNER_TEMP/ap-restore" "$RUNNER_TEMP/ap-restore.log" "$RUNNER_TEMP/ap-restore.out" "$RUNNER_TEMP/ap-internal.sql" "$RUNNER_TEMP/ap-after-upload.txt" "$RUNNER_TEMP/parts" "$RUNNER_TEMP"/activity-planet-prod-*.age "$RUNNER_TEMP/staging-key"

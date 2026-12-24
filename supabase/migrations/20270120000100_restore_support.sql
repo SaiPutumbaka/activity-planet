@@ -142,7 +142,7 @@ begin
   end if;
 end $$;
 comment on table private.restore_extras is
-  'Migration 87: one row. objects: the triggers and policies this repository''s migrations made in the auth, storage and realtime schemas, each with the statement that makes it (a schema dump leaves those schemas out). acls: who holds which privilege on each table, view, sequence, column and function of public and private, on the two schemas, and what new objects of the migration owner get by default (a dump holds no REVOKE for what a new project grants by default). jobs: the migration owner''s pg_cron jobs, each with its name, schedule, command and whether it is on (a dump has no row of cron.job, the extension''s own table). migrations: the applied migration versions (a dump leaves supabase_migrations out). expect: counts of what the database held (private.restore_counts), for private.restore_check(). pending: what the last private.restore_repair() could not make or set; while it is not empty the row is not rewritten. restored_at: when private.restore_repair() repaired this database as a restored copy; while it is set the row is not rewritten either, so that private.restore_check() goes on comparing the copy with what its backup''s database held, until private.become_production() clears it. Written by private.restore_extras_refresh(), read by private.restore_repair() after a restore. No client role reaches it.';
+  'Migration 87: one row. objects: the triggers and policies this repository''s migrations made in the auth, storage and realtime schemas, each with the statement that makes it (a schema dump leaves those schemas out). acls: who holds which privilege on each table, view, sequence, column and function of public and private, on the two schemas, and what new objects of the migration owner get by default (a dump holds no REVOKE for what a new project grants by default). jobs: the migration owner''s pg_cron jobs, each with its name, schedule, command and whether it is on (a dump has no row of cron.job, the extension''s own table). migrations: the applied migration versions (a dump leaves supabase_migrations out). expect: counts of what the database held (private.restore_counts), for private.restore_check(). pending: what the last private.restore_repair() could not make or set; while it is not empty the row is not rewritten. restored_at: when private.restore_repair() repaired this database as a restored copy (one it had restore work on); while it is set the row is not rewritten either, so that private.restore_check() goes on comparing the copy with what its backup''s database held, until private.become_production() clears it. private.restore_extras_refresh(true), by hand, rewrites the row on such a copy all the same and leaves the mark. On a copy that will never be production (a rehearsal), update private.restore_extras set restored_at = null where id = 1 ends the hold by hand. Written by private.restore_extras_refresh(), read by private.restore_repair() after a restore. No client role reaches it.';
 alter table private.restore_extras enable row level security;
 revoke all on private.restore_extras from public, anon, authenticated, service_role;
 
@@ -534,7 +534,7 @@ begin
                             'migrations', jsonb_array_length(v_migs));
 end $$;
 comment on function private.restore_extras_refresh(boolean) is
-  'Migration 87, migration owner only (pg_cron nightly, backup.yml before it dumps): rewrites private.restore_extras from the catalogs, cron.job, the migration history and private.restore_counts(). Returns {kept: false, objects, privileges, jobs, migrations}, or {kept: true, why} with nothing written: not_repaired on a restored copy before private.restore_repair(), pending while the last repair left something unmade (run it again; to give one up, set pending to ''[]''), restored_copy on a repaired copy that private.become_production() has not made production yet. restore_extras_refresh(true), by hand only, rewrites the row on such a copy all the same (the copy is taken as right as it is now; the mark stays).';
+  'Migration 87, migration owner only (pg_cron nightly, backup.yml before it dumps): rewrites private.restore_extras from the catalogs, cron.job, the migration history and private.restore_counts(). Returns {kept: false, objects, privileges, jobs, migrations}, or {kept: true, why} with nothing written: not_repaired on a restored copy before private.restore_repair(), pending while the last repair left something unmade (run it again; to give one up, set pending to ''[]'' and, on a restored copy, then run private.restore_extras_refresh(true)), restored_copy on a repaired copy that private.become_production() has not made production yet. restore_extras_refresh(true), by hand only, rewrites the row on such a copy all the same (the copy is taken as right as it is now; the mark stays).';
 
 -- ---------------------------------------------------------------------------
 -- 2. The repair, run once after a restore
@@ -565,6 +565,7 @@ declare
   v_stmt     text;
   v_acl      integer := 0;
   v_acl_gone integer := 0;
+  v_marked   boolean;
 begin
   select * into v_row from private.restore_extras e where e.id = 1;
   if not found then
@@ -718,14 +719,21 @@ begin
   end if;
 
   -- A restored copy is marked as one, so that the row outlives the nightly rewrite until the
-  -- copy is made production. A later run here (no longer "restored": the secrets exist) leaves
-  -- the mark as it is.
+  -- copy is made production. A restored copy is an unrepaired database on which this run had
+  -- restore work: a privilege it set, a policy, a trigger or a job it made, a migration it
+  -- recorded, or one of those it could not make or set (kept in pending). Every restore has
+  -- such work: a dump holds no job and no history, and a new project's grants are not the
+  -- saved ones. A database that lost its nine secrets some other way and holds everything else
+  -- the row describes is no copy: the nine are made and nothing is held. A later run here (no
+  -- longer unrepaired: the secrets exist) leaves the mark as it is.
+  v_marked := v_restored and (v_acl > 0 or v_pol > 0 or v_trg > 0 or v_mig > 0 or v_jobs > 0
+                              or jsonb_array_length(v_bad) > 0);
   update private.restore_extras e
-     set pending = v_bad, restored_at = case when v_restored then now() else e.restored_at end
-   where e.id = 1 and (v_restored or e.pending is distinct from v_bad);
+     set pending = v_bad, restored_at = case when v_marked then now() else e.restored_at end
+   where e.id = 1 and (v_marked or e.pending is distinct from v_bad);
 
   return jsonb_build_object(
-    'restored_copy', v_restored, 'saved_at', v_row.made_at,
+    'restored_copy', v_marked, 'saved_at', v_row.made_at,
     'privileges_set', v_acl, 'privileges_not_here', v_acl_gone,
     'policies_made', v_pol, 'triggers_made', v_trg, 'tables_missing', v_wait,
     'not_made', (select coalesce(jsonb_agg(case b ->> 'kind'
@@ -739,7 +747,7 @@ begin
     'jobs_made', v_jobs, 'cron_jobs', v_cron);
 end $$;
 comment on function private.restore_repair() is
-  'Migration 87, migration owner only, run right after a restore, in the same transaction (docs/ops/backup-restore.md): sets the privileges on everything in public and private back to the saved ones, makes the triggers and policies of private.restore_extras that are missing, the generated vault secrets that are missing or unreadable, records the saved migration versions as applied and schedules the saved pg_cron jobs that are not here. Makes nothing that exists. Returns counts and names, never a secret: {restored_copy, saved_at, privileges_set, privileges_not_here, policies_made, triggers_made, tables_missing, not_made, secrets_made, secrets_failed, migrations_recorded, history_error, jobs_made, cron_jobs}. What it could not make or set is named in not_made with the error''s code (no table: its table is not in this database yet) and kept in pending for the next run; a secret or the history that could not be written is named in secrets_failed or history_error and the rest still goes on. On a restored copy (restored_copy true) it also sets restored_at in the row, which holds the row as the backup made it until private.become_production(). Then run private.restore_check().';
+  'Migration 87, migration owner only, run right after a restore, in the same transaction (docs/ops/backup-restore.md): sets the privileges on everything in public and private back to the saved ones, makes the triggers and policies of private.restore_extras that are missing, the generated vault secrets that are missing or unreadable, records the saved migration versions as applied and schedules the saved pg_cron jobs that are not here. Makes nothing that exists. Returns counts and names, never a secret: {restored_copy, saved_at, privileges_set, privileges_not_here, policies_made, triggers_made, tables_missing, not_made, secrets_made, secrets_failed, migrations_recorded, history_error, jobs_made, cron_jobs}. What it could not make or set is named in not_made with the error''s code (no table: its table is not in this database yet) and kept in pending for the next run; a secret or the history that could not be written is named in secrets_failed or history_error and the rest still goes on. On a restored copy (restored_copy true: the vault held none of the generated secrets, and besides them there was a privilege to set, an object or a job to make or a migration to record, done or not) it also sets restored_at in the row, which holds the row as the backup made it until private.become_production(). Then run private.restore_check().';
 
 -- Does this database have everything the saved row describes? problems names what it lacks:
 -- privileges that differ, objects, secrets and jobs (by name), unrecorded migrations (a number)
@@ -902,7 +910,7 @@ begin
       'this database is not production (meta.production_ref names no project): private.become_production makes it so');
   end if;
   if v_row.restored_at is not null then
-    v_note := v_note || 'this is a restored copy: the saved row stays as its backup made it until private.become_production (private.restore_extras_refresh(true) takes the database as it is now instead)'::text;
+    v_note := v_note || 'this is a restored copy: the saved row stays as its backup made it until private.become_production'::text;
   end if;
   return jsonb_build_object('ok', cardinality(v_bad) = 0, 'problems', to_jsonb(v_bad), 'notes', to_jsonb(v_note),
                             'saved_at', v_row.made_at, 'unrepaired', private.restore_is_unrepaired(),
@@ -1055,7 +1063,12 @@ begin
   end if;
   v_check := private.restore_check();
   if (v_check ->> 'ok') is distinct from 'true' then
-    raise exception 'private.restore_check() is not ok here: %', left(v_check ->> 'problems', 300);
+    -- (An error's text is no place for the whole list: it is cut, and the count says how much
+    -- of it there is.)
+    raise exception 'private.restore_check() is not ok here: % (select jsonb_pretty(private.restore_check()) shows the whole list): %',
+      case jsonb_array_length(v_check -> 'problems') when 1 then '1 problem'
+           else jsonb_array_length(v_check -> 'problems') || ' problems' end,
+      left(v_check ->> 'problems', 300);
   end if;
   select m.value into v_was from public.meta m where m.key = 'production_ref';
   insert into public.meta (key, value) values ('production_ref', v_here)
