@@ -180,12 +180,12 @@ export function candidateGate(
 }
 
 /**
- * Whether the EU source rules apply in a region (docs/legal EU findings, conditions 1 to 5):
- * its zone is a gated country's or an unlisted European zone, or the zone at its centre or at
- * any of eight points on its edge is (a Basel region in Europe/Zurich reaches Germany and
- * France), or a zone cannot be read there (fail closed). Unlike euGated this does not depend on
- * euGate.enabled: the rules hold for every source in such a region, whether automatic discovery
- * is on or off.
+ * Whether the EU source rules (docs/design/collector.md, "EU source rules") apply in a region:
+ * its zone is in one of `countries` (the rules' own list, data/eu-policy.json) or an unlisted
+ * European zone, or the zone at its centre or at any of eight points on its edge is (a Basel
+ * region in Europe/Zurich reaches Germany and France), or a zone cannot be read there (fail
+ * closed). Nothing here reads the euGate settings: the rules hold for every source in such a
+ * region, whether automatic discovery is on or off there.
  */
 export function regionInEu(
   region: { lat: number; lng: number; radiusKm: number; timezone?: string | null },
@@ -216,7 +216,7 @@ export function regionInEu(
   return false;
 }
 
-/** Country-code top-level domains of the gated countries (GB is .uk), plus .eu. */
+/** Country-code top-level domains of the given countries (GB is .uk), plus .eu. */
 export function euTlds(countries: string[]): Set<string> {
   const out = new Set<string>(["eu"]);
   for (const c of countries) out.add(c === "GB" ? "uk" : c.toLowerCase());
@@ -225,7 +225,7 @@ export function euTlds(countries: string[]): Set<string> {
   return out;
 }
 
-/** Whether a host is under a gated country's top-level domain (or .eu). */
+/** Whether a host is under one of the given countries' top-level domains (or .eu). */
 export function hostInEu(host: string, countries: string[]): boolean {
   const tld = host.toLowerCase().replace(/\.$/, "").split(".").pop() ?? "";
   return euTlds(countries).has(tld);

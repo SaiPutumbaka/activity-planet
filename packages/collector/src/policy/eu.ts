@@ -21,12 +21,13 @@
 // data portals) run under their own licences: rules 3 to 5 hold.
 
 import { readFileSync } from "node:fs";
-import { loadDiscoveryConfig } from "../discovery/config.ts";
 import { hostInEu, regionInEu } from "../discovery/eu.ts";
 import type { ImportItem, Region, Seed } from "../types.ts";
 import { siteOf } from "../util/url.ts";
 
 export interface EuPolicyData {
+  /** Where the rules hold: the EU, the EEA and the UK (not the gate's list, see the file). */
+  countries: string[];
   firstPartyShare: number;
   aggregators: {
     domains: { domain: string; reason?: string }[];
@@ -45,6 +46,12 @@ export function parseEuPolicy(text: string): EuPolicyData {
   const fail = (m: string): never => {
     throw new Error(`eu-policy.json: ${m}`);
   };
+  if (
+    !Array.isArray(d.countries) ||
+    d.countries.length === 0 ||
+    d.countries.some((c) => typeof c !== "string" || !/^[A-Z]{2}$/.test(c))
+  )
+    fail("countries must be a list of two-letter country codes");
   if (typeof d.firstPartyShare !== "number" || d.firstPartyShare < 0.5 || d.firstPartyShare > 1)
     fail("firstPartyShare must be 0.5..1");
   const a = d.aggregators;
@@ -54,15 +61,11 @@ export function parseEuPolicy(text: string): EuPolicyData {
   return d;
 }
 
-let cached: { policy: EuPolicyData; countries: string[] } | null = null;
+let cached: EuPolicyData | null = null;
 
-/** The policy and the EU, EEA and UK country list (discovery.json euGate.countries). */
-export function euPolicy(): { policy: EuPolicyData; countries: string[] } {
-  if (!cached)
-    cached = {
-      policy: parseEuPolicy(readFileSync(EU_POLICY_PATH, "utf8")),
-      countries: loadDiscoveryConfig().euGate.countries,
-    };
+/** The policy, read once. */
+export function euPolicy(): EuPolicyData {
+  cached ??= parseEuPolicy(readFileSync(EU_POLICY_PATH, "utf8"));
   return cached;
 }
 
@@ -96,10 +99,7 @@ export function firstPartyRulesApply(seed: Seed): boolean {
 }
 
 /** Why a host is a known aggregator (ticket reseller, portal, tourism board, newspaper), or null. */
-export function aggregatorHost(
-  host: string,
-  data: EuPolicyData = euPolicy().policy,
-): string | null {
+export function aggregatorHost(host: string, data: EuPolicyData = euPolicy()): string | null {
   const h = host
     .toLowerCase()
     .replace(/\.$/, "")
@@ -125,7 +125,7 @@ export function aggregatorHost(
 /** The schema.org type among a page's types that marks a news or tourism portal, or null. */
 export function aggregatorPageType(
   types: string[],
-  data: EuPolicyData = euPolicy().policy,
+  data: EuPolicyData = euPolicy(),
 ): string | null {
   const bad = new Set(data.aggregators.pageTypes);
   return types.find((t) => bad.has(t.replace(/^https?:\/\/schema\.org\//, ""))) ?? null;
@@ -226,7 +226,7 @@ export interface FirstPartyVerdict {
 export function firstPartyVerdict(
   items: Pick<ImportItem, "location" | "host_org">[],
   site: SiteIdentity,
-  share: number = euPolicy().policy.firstPartyShare,
+  share: number = euPolicy().firstPartyShare,
 ): FirstPartyVerdict {
   const venueShare = topShare(
     items.map((i) => i.location),

@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { collect } from "../src/collect.ts";
 import { loadDiscoveryConfig } from "../src/discovery/config.ts";
-import { hostInEu, regionInEu } from "../src/discovery/eu.ts";
+import { hostInEu, listedZones, regionInEu } from "../src/discovery/eu.ts";
 import { probe } from "../src/discovery/probe.ts";
 import { PoliteFetcher } from "../src/net/fetcher.ts";
 import { EU_EXCERPT_MAX, EXCERPT_MAX, normalize, type NormalizeContext } from "../src/normalize.ts";
@@ -14,9 +14,12 @@ import { Denylist } from "../src/policy/denylist.ts";
 import {
   aggregatorHost,
   aggregatorPageType,
+  EU_POLICY_PATH,
+  euPolicy,
   euRulesFor,
   firstPartyVerdict,
   isOwnName,
+  parseEuPolicy,
 } from "../src/policy/eu.ts";
 import { sourceResults } from "../src/regions.ts";
 import type { CityFile, ImportItem, RawEvent, Region, Seed, SourceBatch } from "../src/types.ts";
@@ -31,7 +34,7 @@ const LEIPZIG: Region = {
   radiusKm: 25,
   timezone: "Europe/Berlin",
 };
-const countries = loadDiscoveryConfig().euGate.countries;
+const countries = euPolicy().countries;
 
 function raw(over: Partial<RawEvent> = {}): RawEvent {
   return {
@@ -62,6 +65,18 @@ const euCtx: NormalizeContext = {
 };
 
 describe("where the EU rules apply", () => {
+  it("the EU, the EEA and the UK, by the policy's own list and not the gate's", () => {
+    // Opening discovery for one country (a shorter euGate list) must leave its rules in force.
+    expect(new Set(countries).size).toBe(31);
+    for (const c of loadDiscoveryConfig().euGate.countries) expect(countries).toContain(c);
+    const zones = new Set(Object.values(listedZones()));
+    for (const c of countries) expect(zones.has(c)).toBe(true);
+    const text = readFileSync(EU_POLICY_PATH, "utf8");
+    expect(parseEuPolicy(text).countries).toEqual(countries);
+    const data = JSON.parse(text) as Record<string, unknown>;
+    for (const bad of [undefined, [], ["Germany"], "DE"])
+      expect(() => parseEuPolicy(JSON.stringify({ ...data, countries: bad }))).toThrow(/countries/);
+  });
   it("regions in the EU, the EEA and the UK, and regions that reach them", () => {
     expect(regionInEu(LEIPZIG, countries)).toBe(true);
     expect(regionInEu(ATL, countries)).toBe(false);
