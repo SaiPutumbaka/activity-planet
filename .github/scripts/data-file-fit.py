@@ -7,7 +7,9 @@ usage: data-file-fit.py drop <data.sql> <out.sql> <schema.table,schema.table,...
 
 drop and have are backup.yml's, and both touch COPY blocks of the auth and storage schemas
 only. Every other line, and so every row of this repository's own schemas, passes through
-unchanged.
+unchanged. The rows of every table are read as rows, to the line that ends their block, so no
+text inside a row (a member's message, say) can be taken for the start of a block. A file that
+ends inside a block is refused: it is not a whole dump.
 
 drop, when the backup is made: the named tables are ones the project's own role may not write.
 A restore runs as that role, and a COPY into such a table stops it even when the block has no
@@ -73,7 +75,7 @@ elif mode == "have":
 else:
     sys.exit("the first argument is drop, have or sql")
 
-COPY = re.compile(rb'^COPY "(auth|storage)"\."((?:[^"]|"")+)" \((.*)\) FROM stdin;\n$')
+COPY = re.compile(rb'^COPY "((?:[^"]|"")+)"\."((?:[^"]|"")+)" \((.*)\) FROM stdin;\n$')
 SETVAL = re.compile(rb"""^SELECT pg_catalog\.setval\('"(auth|storage)"\."((?:[^"]|"")+)"', """)
 END = b"\\.\n"
 
@@ -82,10 +84,14 @@ def ident(raw):
     return raw.decode("utf-8").replace('""', '"')
 
 
+def cut_short(schema, table):
+    sys.exit("the data file ends inside the rows of %s.%s: it is not a whole dump" % (schema, table))
+
+
 left_out = []
 with open(src, "rb") as f, open(dst, "wb") as out:
     for line in f:
-        m = COPY.match(line)
+        m = COPY.match(line) if line.startswith(b"COPY ") else None
         if not m:
             s = SETVAL.match(line) if mode == "have" else None
             if s and (ident(s.group(1)), ident(s.group(2))) not in sequences:
@@ -95,17 +101,23 @@ with open(src, "rb") as f, open(dst, "wb") as out:
             continue
         schema, table = ident(m.group(1)), ident(m.group(2))
         names = [c[1:-1].replace('""', '"') for c in re.findall(r'"(?:[^"]|"")+"', m.group(3).decode("utf-8"))]
-        if mode == "drop":
+        if schema not in ("auth", "storage"):
+            have = set(names)  # not the platform's: every row as it is
+        elif mode == "drop":
             have = None if (schema, table) in dropped else set(names)
         else:
             have = columns.get((schema, table))
         keep = [i for i, c in enumerate(names) if have is not None and c in have]
+        ended = False
         if len(keep) == len(names):
             out.write(line)
             for row in f:
                 out.write(row)
                 if row == END:
+                    ended = True
                     break
+            if not ended:
+                cut_short(schema, table)
             continue
         if keep:
             kept = ", ".join('"%s"' % names[i].replace('"', '""') for i in keep)
@@ -113,6 +125,7 @@ with open(src, "rb") as f, open(dst, "wb") as out:
         rows = 0
         for row in f:
             if row == END:
+                ended = True
                 if keep:
                     out.write(row)
                 break
@@ -122,6 +135,8 @@ with open(src, "rb") as f, open(dst, "wb") as out:
                 if len(fields) != len(names):
                     sys.exit("a row of %s.%s has %d fields for %d columns" % (schema, table, len(fields), len(names)))
                 out.write(b"\t".join(fields[i] for i in keep) + b"\n")
+        if not ended:
+            cut_short(schema, table)
         if have is None:
             left_out.append("%s.%s (table, %d rows)" % (schema, table, rows))
         elif not keep:

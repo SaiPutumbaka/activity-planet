@@ -23,10 +23,11 @@ _ap_unhex() { python3 -c 'import binascii, sys; sys.stdout.write(binascii.unhexl
 # backup knows the policies, triggers and privileges of this very night.
 ap_dump() {
   local dir="$1" kept f n ro left
-  kept=$(ap_q "select 'APQ:' || coalesce(private.restore_extras_refresh() ->> 'kept', 'none') as v") || kept=failed
+  kept=$(ap_q "select 'APQ:' || coalesce(r ->> 'kept', 'none') || ':' || coalesce(r ->> 'why', '') as v from (select private.restore_extras_refresh() as r) x") || kept=failed
   case "$kept" in
-    false) echo "restore notes rewritten (private.restore_extras)" ;;
-    true) echo "::warning::The restore notes were not rewritten: private.restore_repair() has work left on this project (select private.restore_check()). The backup carries the notes it had." ;;
+    false:*) echo "restore notes rewritten (private.restore_extras)" ;;
+    true:restored_copy) echo "::warning::The restore notes were not rewritten: this project is a restored copy that is not production yet (docs/ops/backup-restore.md, \"Make the new project production\"). The backup carries the notes of the backup it was restored from." ;;
+    true:*) echo "::warning::The restore notes were not rewritten: private.restore_repair() has work left on this project (select private.restore_check()). The backup carries the notes it had." ;;
     *) echo "::warning::The restore notes could not be rewritten (private.restore_extras_refresh, migration 87); the backup carries the notes of the last nightly run." ;;
   esac
   supabase db dump --linked --role-only -f "$dir/roles.sql" > /dev/null 2>&1 || { echo "::error::the roles dump failed"; return 1; }
@@ -130,7 +131,8 @@ _ap_local() { psql "$AP_LOCAL_URL" --no-psqlrc -At -c "$1" 2> /dev/null; }
 # ap_restore_check <backup dir> <internal schema dump of the source>: restores the dump into an
 # empty local Supabase stack (like a new project: the platform's own auth, storage and realtime
 # schemas, none of ours) with the command of docs/ops/backup-restore.md, the repair and the new
-# address inside the same transaction, then proves the copy: private.restore_check(), the schema
+# address inside the same transaction, then proves the copy: private.restore_check(), that the
+# nightly job's statement leaves the copy's saved row as the backup made it, the schema
 # of the copy dumped again and compared line by line with the source's, the triggers and policies
 # in the platform's schemas, the image links, the files uploaded with the guide's command and
 # read back, and the statements that make a copy read-only.
@@ -225,6 +227,17 @@ ap_restore_check() (
   else
     fail "RESTORE CHECK FAIL: $(printf '%s' "$check" | jq -c '.problems' | cut -c1-1500)"
   fi
+  # The copy keeps the row its backup made. The statement its own nightly job runs must change
+  # nothing here: a row rewritten from the copy would make the check above compare the copy with
+  # itself, and what a restore lost and no repair makes would be forgotten within a day.
+  made=$(_ap_local "select made_at from private.restore_extras where id = 1" || true)
+  held=$(_ap_local "select concat_ws(':', r ->> 'kept', r ->> 'why') from (select private.restore_extras_refresh() as r) x" || true)
+  if [ "$held" = "true:restored_copy" ] && [ -n "$made" ] \
+     && [ "$(_ap_local "select made_at from private.restore_extras where id = 1" || true)" = "$made" ]; then
+    echo "RECORD KEPT PASS: the nightly job's statement leaves the copy's saved row as the backup made it"
+  else
+    fail "RECORD KEPT FAIL: on the copy the nightly job's statement answered ${held:-nothing}"
+  fi
 
   # 2. The schema of the copy, dumped the same way, against the source's: every table, column,
   #    default, constraint, index, function, policy, trigger, comment and privilege of our own
@@ -286,11 +299,11 @@ ap_restore_check() (
   fi
 
   # 5. The files, with the guide's command (restore-files.py: every file goes up with the type
-  #    and the cache setting its own record holds). The copy's storage.objects rows came with
-  #    the data; the upload must fill exactly those and leave what each row says about its file
-  #    as the source had it (type, size, cache setting, and who uploaded it; the upload writes
-  #    the row again). A file read back through the public address must be the file that was
-  #    backed up.
+  #    and the cache setting its row in the backup's data file holds). The copy's
+  #    storage.objects rows came with the data; the upload must fill exactly those and leave
+  #    what each row says about its file as the source had it (type, size, cache setting, and
+  #    who uploaded it; the upload writes the row again). A file read back through the public
+  #    address must be the file that was backed up.
   for _ in $(seq 1 30); do
     [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:54321/storage/v1/status || true)" = 200 ] && break
     sleep 2
@@ -298,21 +311,34 @@ ap_restore_check() (
   _ap_local "create table private.ap_objects_before as select o.bucket_id, o.name, to_jsonb(o) ->> 'owner' as owner, to_jsonb(o) ->> 'owner_id' as owner_id, o.metadata ->> 'mimetype' as type, o.metadata ->> 'size' as size, o.metadata ->> 'cacheControl' as cache from storage.objects o" > /dev/null \
     || fail "FILES: the copy's object records could not be noted before the upload"
   t0=$(_ap_local "select now()")
-  # Its note and its links go to a folder of the check's own: $dir is what a backup run encrypts
-  # next.
+  # Its links go to a folder of the check's own: $dir is what a backup run encrypts next.
   mkdir -p "$work/files" "$work/odd-files"
-  if placed=$(python3 "$repo/.github/scripts/restore-files.py" --buckets "${AP_BUCKETS// /,}" --work "$work/files" "$dir/storage" "$AP_LOCAL_URL" --local 2> /dev/null); then
+  if placed=$(python3 "$repo/.github/scripts/restore-files.py" --buckets "${AP_BUCKETS// /,}" --work "$work/files" "$dir" "$AP_LOCAL_URL" --local 2> /dev/null); then
     printf '%s\n' "$placed"
     # A file uploaded or removed while the backup was being made shows here; the same counts on
     # every run would mean the names of files and records do not meet.
     case "$placed" in
       *"have no file"* | *"have no record"*) echo "::warning::FILES: the backup's files and the data file's records are not the same set (the FILES lines)" ;;
     esac
-    # A second run is what the guide asks for after an upload that stopped. It compares with the
-    # note the first run made, and must say the same.
-    again=$(python3 "$repo/.github/scripts/restore-files.py" --buckets "${AP_BUCKETS// /,}" --work "$work/files" "$dir/storage" "$AP_LOCAL_URL" --local 2> /dev/null) || true
+    # The copy got its rows from this very data file a moment ago: each row of the one is a row
+    # of the other.
+    case "$placed" in
+      *"no longer in the copy"* | *"not in the backup's data file"*) fail "FILES: the copy's object records are not the ones of the backup's data file (the FILES lines)" ;;
+    esac
+    # A second run is what the guide asks for after an upload that stopped. By then the copy's
+    # rows are the ones the first upload wrote, and no witness of what the backup said: here one
+    # of them is given another cache setting first. The second run must read the backup's data
+    # file again, put that file back as recorded (the comparison below sees it) and say the
+    # same; a script that went by the copy's rows would send the file as a group of its own.
+    between="with nothing to change in between: no file was placed"
+    if [ "$(_ap_local "select count(*) from storage.objects where updated_at >= '$t0'" || true)" != 0 ]; then
+      between="after a record of the copy was changed in between"
+      [ "$(_ap_local "update storage.objects set metadata = jsonb_set(metadata, '{cacheControl}', to_jsonb('max-age=1'::text)) where id = (select o.id from storage.objects o where o.updated_at >= '$t0' order by o.bucket_id, o.name limit 1) returning 1" | head -1 || true)" = 1 ] \
+        || fail "FILES: a record of the copy could not be changed before the second run"
+    fi
+    again=$(python3 "$repo/.github/scripts/restore-files.py" --buckets "${AP_BUCKETS// /,}" --work "$work/files" "$dir" "$AP_LOCAL_URL" --local 2> /dev/null) || true
     if [ "$again" = "$placed" ]; then
-      echo "FILES: a second run says the same"
+      echo "FILES: a second run says the same, $between"
     else
       printf '%s\n' "$again" | cut -c1-300
       fail "FILES: a second run does not say what the first did (the lines above)"
@@ -333,10 +359,14 @@ ap_restore_check() (
   # A file whose bytes are not what its record says (a signed-in member can store one through
   # the API): it goes back under its recorded type, where the CLI alone, which sends the type it
   # reads from the bytes, is refused by a bucket that takes JPEG only and stops there.
-  odd="$work/odd/chat-images/ap-restore-check"; mkdir -p "$odd"
+  odd="$work/odd/storage/chat-images/ap-restore-check"; mkdir -p "$odd"
   printf '\x89PNG\r\n\x1a\n%s' "not what its record says" > "$odd/odd.jpg"
   size=$(wc -c < "$odd/odd.jpg" | tr -d ' ')
-  if _ap_local "insert into storage.objects (bucket_id, name, metadata) values ('chat-images', 'ap-restore-check/odd.jpg', jsonb_build_object('mimetype', 'image/jpeg', 'size', $size, 'cacheControl', 'no-cache'))" > /dev/null; then
+  # Its row goes into the copy and, from there, into a data file of this case's own, in the form
+  # a dump has it: "a backup" of one file.
+  if _ap_local "insert into storage.objects (bucket_id, name, metadata) values ('chat-images', 'ap-restore-check/odd.jpg', jsonb_build_object('mimetype', 'image/jpeg', 'size', $size, 'cacheControl', 'no-cache'))" > /dev/null \
+     && row=$(_ap_local "\\copy (select o.bucket_id, o.name, to_jsonb(o) ->> 'owner_id', o.metadata from storage.objects o where o.bucket_id = 'chat-images' and o.name = 'ap-restore-check/odd.jpg') to stdout") \
+     && [ -n "$row" ] && printf 'COPY "storage"."objects" ("bucket_id", "name", "owner_id", "metadata") FROM stdin;\n%s\n\\.\n' "$row" > "$work/odd/data.sql"; then
     # The control: the CLI alone must be refused, and for the type. Its words name this test file
     # only and are not shown.
     alone=accepted

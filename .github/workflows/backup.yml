@@ -48,8 +48,8 @@ name: Back up production
 #                     go up under selftest/ with a type and a cache setting, are read back,
 #                     downloaded and removed. Last it runs the guide's file script itself
 #                     (restore-files.py) against staging, with staging's database address and
-#                     ref, on two such files: the one part of a restore's file step that the
-#                     local check cannot show.
+#                     ref, on two such files and a data file that holds their two rows: the
+#                     one part of a restore's file step that the local check cannot show.
 #   restore_drill     the whole restore check above with STAGING as the source: dumps staging and
 #                     copies its buckets onto the runner, restores, repairs and compares. Nothing
 #                     is encrypted or uploaded, and the runner's copy is deleted at the end. It is
@@ -177,11 +177,12 @@ jobs:
           [ "$result" = pass ] && [ "$left" = 0 ] || { echo "::error::SELFTEST CLI FAIL: $result (objects left under its folder: $left)"; exit 1; }
           echo "SELFTEST CLI PASS: a folder uploaded with a type and a cache setting, read back as sent, downloaded byte for byte and removed"
       # Step 6 of the restore guide as a whole, against a hosted project: restore-files.py with
-      # the project's database address and `--linked --project-ref`, from an empty folder, on two
-      # files it finds records of (uploaded first, each with a cache setting of its own, so they
-      # are two groups). It must find that the database and the ref are one project, list the
-      # buckets, send each group, see both files as written in the records and read each as it
-      # was before. Without the database password of staging the step says so and passes.
+      # the project's database address and `--linked --project-ref`, from an empty folder, on "a
+      # backup" of two files: they are uploaded first, each with a cache setting of its own (so
+      # they are two groups), and their two rows are then written into a data file in the form a
+      # dump has them. The script must find that the database and the ref are one project, list
+      # the buckets, send each group, see both files as written in the records and read each as
+      # the data file says. Without the database password of staging the step says so and passes.
       - name: The restore guide's file script against a hosted project
         env:
           STAGING_TOKEN: ${{ secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN }}
@@ -211,10 +212,19 @@ jobs:
           }
           result=pass
           first "$one" max-age=31536000 && first "$two" no-cache || result="the two files could not be uploaded first"
+          if [ "$result" = pass ]; then
+            # The backup's data file: the two rows as those uploads left them (never shown).
+            rows=$(psql "$url" --no-psqlrc -At -c "\\copy (select o.bucket_id, o.name, to_jsonb(o) ->> 'owner_id', o.metadata from storage.objects o where o.bucket_id = '$BACKUP_BUCKET' and o.name like 'selftest/$tag/%') to stdout" 2> /dev/null) || rows=
+            if [ "$(printf '%s\n' "$rows" | grep -c . || true)" = 2 ]; then
+              printf 'COPY "storage"."objects" ("bucket_id", "name", "owner_id", "metadata") FROM stdin;\n%s\n\\.\n' "$rows" > "$all/data.sql"
+            else
+              result="the records of the two files could not be read"
+            fi
+          fi
           out=""
           if [ "$result" = pass ]; then
             # Counts and the bucket's name only; what psql or the CLI say is never shown.
-            out=$(cd "$here" && python3 "$GITHUB_WORKSPACE/.github/scripts/restore-files.py" --buckets "$BACKUP_BUCKET" "$all/storage" "$url" \
+            out=$(cd "$here" && python3 "$GITHUB_WORKSPACE/.github/scripts/restore-files.py" --buckets "$BACKUP_BUCKET" "$all" "$url" \
               --linked --project-ref "$STAGING_PROJECT_REF" 2> /dev/null) || result="the script did not end with exit 0"
             printf '%s\n' "$out" | cut -c1-300
             case "$out" in
@@ -225,7 +235,7 @@ jobs:
           if [ "$result" = pass ]; then
             # The same call with another ref (one that is no project) must upload nothing: the
             # script stops before it calls the CLI.
-            wrong=$(cd "$here" && python3 "$GITHUB_WORKSPACE/.github/scripts/restore-files.py" --buckets "$BACKUP_BUCKET" "$all/storage" "$url" \
+            wrong=$(cd "$here" && python3 "$GITHUB_WORKSPACE/.github/scripts/restore-files.py" --buckets "$BACKUP_BUCKET" "$all" "$url" \
               --linked --project-ref aaaaaaaaaaaaaaaaaaaa 2> /dev/null) && result="the script ran with another project's ref" || true
             case "$wrong" in
               *"does not call itself the project"*"Nothing was uploaded"*) ;;
@@ -236,7 +246,7 @@ jobs:
           if names=$(list_names "selftest/$tag/"); then left=$(printf '%s' "$names" | grep -c . || true); else left=unknown; fi
           rm -rf "$one" "$two" "$all" "$here" supabase/.temp
           [ "$result" = pass ] && [ "$left" = 0 ] || { echo "::error::SELFTEST SCRIPT FAIL: $result (objects left under its folder: $left)"; exit 1; }
-          echo "SELFTEST SCRIPT PASS: restore-files.py placed 2 files in 2 groups in a hosted project, each as its record said, and refused another project's ref"
+          echo "SELFTEST SCRIPT PASS: restore-files.py placed 2 files in 2 groups in a hosted project, each as its data file's row said, and refused another project's ref"
 
   restore-drill:
     if: inputs.restore_drill == true && inputs.storage_selftest != true

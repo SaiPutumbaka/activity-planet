@@ -1,49 +1,62 @@
 #!/usr/bin/env python3
 """Puts the files of a backup back into the buckets of a restored copy.
 
-  restore-files.py [--buckets a,b,c] [--work <folder>] <storage folder of the backup> <database address of the copy> <where>...
+  restore-files.py [--buckets a,b,c] [--jobs N] [--work <folder>] <folder of the backup> <database address of the copy> --linked --project-ref <ref>
+  restore-files.py [the same options] <folder of the backup> <database address of the copy> --local
 
-<where> names the copy for the Supabase CLI: `--linked --project-ref <ref>` for a hosted project
-(docs/ops/backup-restore.md), `--local` for a local stack (the restore check). Anything else
-given there goes to the CLI too (`--jobs 4` uploads four files at a time). Without --buckets every
-bucket counts that has a folder in the backup or a record in the copy. --work is the folder the
-script keeps its own two things in (its note and, while it runs, its links); without it that is
-the folder the storage folder is in.
+<folder of the backup> is the backup as unpacked: it holds data.sql and the folder storage. The
+copy is named in one of the two ways above and in no other: `--linked --project-ref <ref>` for a
+hosted project (docs/ops/backup-restore.md), `--local` for a local stack (the restore check). The
+CLI gets those words from this script, never the ones typed: it reads `--local false`, `--no-local`
+or a second `--project-ref` in ways of its own. Without --buckets every bucket counts that has a
+folder in the backup or a record in its data file. --jobs is how many files the CLI sends at a
+time (1 without it). --work is where the script keeps its links while it runs; without it that
+is the folder of the backup.
 
-The records of the files (storage.objects) came with the data file; the upload fills them and
-must leave each one as it was. So every file goes up with the type and the cache setting its own
-record holds. The CLI alone sends the type it reads from a file's first bytes, and a bucket
-refuses a type it does not allow: one file whose bytes are not what it was stored as (any
-signed-in member can store one through the API) would end the upload of its whole bucket there.
-Files are grouped by bucket, type and cache setting, and each group is one
-`supabase storage cp -r`; a group that stops is sent again without the files that arrived.
+What a backup says about a file is its row of storage.objects in data.sql: the type, the size,
+the cache setting and who uploaded it. The script reads those rows from the data file itself, on
+every run. The copy's database got the same rows when the data file was restored, but an upload
+writes a row again, so after a first run the database is no witness of what the backup said.
+
+Every file goes up with the type and the cache setting of its row. The CLI alone sends the type
+it reads from a file's first bytes, and a bucket refuses a type it does not allow: one file whose
+bytes are not what it was stored as (any signed-in member can store one through the API) would
+end the upload of its whole bucket there. Files are grouped by bucket, type and cache setting,
+and each group is one `supabase storage cp -r`. A group that stops is sent again without the
+files that arrived. The CLI stops at the first file the project refuses and sends none after
+it, so such a file is found by sending it alone, set aside and counted, and the rest goes on.
 
 Before anything is uploaded:
-- the copy must call itself the project that <where> names (public.project_url()), so the files
-  cannot go to another project than the one whose database is asked;
+- the copy must call itself the project named (public.project_url()), so the files cannot go to
+  another project than the one whose database is asked;
 - the folder must hold as many files a bucket as the backup wrote (file-counts.txt in the
   storage folder, when the backup has one): a backup that was not unpacked completely, or two
-  unpacked into one folder, stop here;
-- the CLI must be able to list the project's buckets (signed in, and the ref is one it may use);
-- the records are noted as they are (restore-files.<project>.records in the work folder). Every
-  later run compares with that note, not with records an earlier run has already written again.
+  unpacked into one folder, stop here; so does a disk that keeps A.jpg and a.jpg as one file
+  when the backup has such a pair;
+- the CLI must be able to list the project's buckets (signed in, and the ref is one it may use).
 
-A file without a record is left out (it was uploaded while the backup was made, and nothing in
-the data points at it); a record without a file is counted and said. A file whose name the CLI
+Only a file whose row is still in the copy's database is sent: a row that was deleted there since
+the restore (an account closed again, a photo removed) stays deleted, on every run, and is
+counted. So is a row the copy has and the data file does not (an upload since the restore; right
+after a restore there is none, unless this is not the backup that was restored). A file without
+a row in the data file is left out (it was uploaded while the backup was made, and nothing in
+the data points at it); a row without a file is counted and said. A file whose name the CLI
 cannot send as it is (it puts the name into the address unchanged: ? # % or a backslash, a
 control character, a space at the end) is left out and counted. Afterwards the copy's database
 is asked which objects were written, and each one's type, size, cache setting and uploader are
-compared with the note.
+compared with the data file's row.
 
-Prints counts and bucket names, never the name of a file or other text a member chose. Ends
-with `FILES: ALL PLACED` and exit 0 when every file of the backup that has a record was written
-and reads as recorded (and says how many records have no file). `FILES: NOT DONE: ...` (exit 1)
-says what is missing or different; `FILES: NOTHING PLACED: ...` (exit 1) that nothing was
-uploaded and why; exit 2 is a call that cannot work (a missing tool, a wrong address, another
-project). It can be run again: an upload replaces what is there.
+Prints counts and bucket names, never the name of a file or other text a member chose (progress
+goes to the error stream, a line a group). Ends with `FILES: ALL PLACED` and exit 0 when every
+file of the backup whose row the copy still has was written and reads as the data file says.
+`FILES: NOT DONE: ...` (exit 1) says what is missing, refused or different; `FILES: NOTHING
+PLACED: ...` (exit 1) that nothing was uploaded and why; exit 2 is a call that cannot work (a
+missing tool, a wrong address, another project). It can be run again at any time: an upload
+replaces what is there.
 """
 import binascii
 import glob
+import json
 import os
 import re
 import shutil
@@ -51,13 +64,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 GIVE_UP = 3  # tries of one group in a row that bring no file further
-LIMIT = 200  # tries of one group in all
 
-# What a record says about its file, as hex (an object name and a declared type are a member's
-# text): bucket, name, then the four things an upload must leave as they were. The uploader is
-# read through to_jsonb because Storage versions differ in which of the two columns they have.
+# What the copy's database says about a file, as hex (an object name and a declared type are a
+# member's text): bucket, name, then the four things an upload must leave as they were. The
+# uploader is read through to_jsonb because Storage versions differ in which of the two columns
+# they have.
 ABOUT = ", ".join(
     "encode(convert_to(coalesce(%s, ''), 'utf8'), 'hex')" % column
     for column in (
@@ -66,22 +80,19 @@ ABOUT = ", ".join(
         "o.metadata ->> 'mimetype'",
         "o.metadata ->> 'cacheControl'",
         "o.metadata ->> 'size'",
-        "concat(to_jsonb(o) ->> 'owner', '/', to_jsonb(o) ->> 'owner_id')",
+        "coalesce(to_jsonb(o) ->> 'owner_id', to_jsonb(o) ->> 'owner')",
     )
 )
 KINDS = ("type", "cache setting", "size", "uploader")
-# Files a computer puts into a folder that is looked at: no object of the backup unless a record
+# Files a computer puts into a folder that is looked at: no object of the backup unless a row
 # names one.
 LITTER = re.compile(r"(?:^|/)(?:\.DS_Store|Thumbs\.db|desktop\.ini|\._[^/]*)$")
-# What the CLI says when a request fails, in words that can be shown (its own name files).
-REASONS = (
-    (r"access token|not logged in|supabase login", "the CLI is not signed in (supabase login, or SUPABASE_ACCESS_TOKEN)"),
-    (r"mime type|invalid_mime_type|status 415", "a file's type is not one its bucket takes"),
-    (r"maximum allowed size|too large|status 413", "a file is larger than its bucket takes"),
-    (r"bucket not found", "the project has no such bucket"),
-    (r"status 40[13]\b|invalid api key|invalid jwt|unauthorized", "the project refused the CLI's key"),
-    (r"econnrefused|enotfound|etimedout|econnreset|fetch failed|socket|network", "the project could not be reached"),
-)
+# A data file as `supabase db dump --data-only --use-copy` writes it: a block a table, one row a
+# line, a tab between fields, a line of \. at the end.
+BLOCK = re.compile(rb'^COPY "((?:[^"]|"")+)"\."((?:[^"]|"")+)" \((.*)\) FROM stdin;\n$')
+END = b"\\.\n"
+ESCAPED = {0x62: 0x08, 0x66: 0x0C, 0x6E: 0x0A, 0x72: 0x0D, 0x74: 0x09, 0x76: 0x0B}
+UNREADABLE = "FILES: NOTHING PLACED: the rows of storage.objects in the backup's data.sql cannot be read (is the file whole? unpack the backup again)"
 
 
 def stop(text, code=2):
@@ -118,17 +129,96 @@ def records_of(rows):
     return found
 
 
-def project_of(where):
-    """'local', or the ref of the hosted project <where> sends the CLI to; None when it does not
-    say so in the one plain way (--local alone, or --linked with one --project-ref)."""
-    refs = [where[i + 1] for i, word in enumerate(where[:-1]) if word == "--project-ref"]
-    refs += [word.split("=", 1)[1] for word in where if word.startswith("--project-ref=")]
-    named = sum(1 for word in where if word == "--project-ref" or word.startswith("--project-ref="))
-    if named != len(refs) or len(refs) > 1 or any(word == "--" or word.startswith(("--local=", "--linked=")) for word in where):
+def plain(raw):
+    """A field of COPY's text format as the text it stands for; None for a field that is null."""
+    if raw == b"\\N":
         return None
-    if "--local" in where:
-        return None if refs or "--linked" in where else "local"
-    return refs[0] if refs and "--linked" in where and re.fullmatch(r"[a-z0-9]{10,40}", refs[0]) else None
+    if b"\\" not in raw:
+        return raw.decode("utf-8")
+    out, i = bytearray(), 0
+    while i < len(raw):
+        if raw[i] == 0x5C and i + 1 < len(raw):
+            out.append(ESCAPED.get(raw[i + 1], raw[i + 1]))
+            i += 2
+        else:
+            out.append(raw[i])
+            i += 1
+    return out.decode("utf-8")
+
+
+def said(meta, key):
+    """What `metadata ->> key` gives in the database, for the metadata a data file holds."""
+    value = meta.get(key) if isinstance(meta, dict) else None
+    if value is None:
+        return ""
+    if isinstance(value, str):  # a number too: it is read as the text the file has
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return "\x00"  # a list or an object: the database's text of it is not rebuilt here, so it never compares equal
+
+
+def backed_up(path):
+    """{bucket: {name: (type, cache setting, size, uploader)}} as the backup's data file has the
+    rows of storage.objects; None when it has no block of them."""
+    found = None
+    with open(path, "rb") as f:
+        for line in f:
+            block = BLOCK.match(line) if line.startswith(b"COPY ") else None
+            if block is None:
+                continue
+            ended = False
+            if (block.group(1), block.group(2)) != (b"storage", b"objects"):
+                # Another table's rows. They are passed over as rows, so that no text in one of
+                # them can be taken for the start of a block.
+                for row in f:
+                    if row == END:
+                        ended = True
+                        break
+                if not ended:
+                    stop(UNREADABLE, 1)
+                continue
+            columns = [c[1:-1].replace('""', '"') for c in re.findall(r'"(?:[^"]|"")+"', block.group(3).decode("utf-8"))]
+            at = {c: i for i, c in enumerate(columns)}
+            if not {"bucket_id", "name", "metadata"} <= set(at):
+                stop(UNREADABLE, 1)
+            found = {} if found is None else found
+            for row in f:
+                if row == END:
+                    ended = True
+                    break
+                fields = row[:-1].split(b"\t")
+                if len(fields) != len(columns):
+                    stop(UNREADABLE, 1)
+                bucket, name, meta = (plain(fields[at[c]]) for c in ("bucket_id", "name", "metadata"))
+                try:
+                    meta = None if meta is None else json.loads(meta, parse_int=str, parse_float=str)
+                except ValueError:
+                    stop(UNREADABLE, 1)
+                owners = (plain(fields[at[c]]) for c in ("owner_id", "owner") if c in at)
+                owner = next((v for v in owners if v is not None), "")
+                found.setdefault(bucket or "", {})[name or ""] = (said(meta, "mimetype"), said(meta, "cacheControl"), said(meta, "size"), owner)
+            if not ended:
+                stop(UNREADABLE, 1)
+    return found
+
+
+def target_of(where):
+    """('local' or the hosted project's ref, the CLI's words for it), or None when <where> is not
+    one of the two plain forms."""
+    if where == ["--local"]:
+        return "local", ["--local"]
+    ref = None
+    if len(where) == 3 and where[:2] == ["--linked", "--project-ref"]:
+        ref = where[2]
+    elif len(where) == 3 and where[0] == "--project-ref" and where[2] == "--linked":
+        ref = where[1]
+    elif len(where) == 2 and "--linked" in where:
+        other = where[1 - where.index("--linked")]
+        ref = other[len("--project-ref=") :] if other.startswith("--project-ref=") else None
+    if ref is not None and re.fullmatch(r"[a-z0-9]{10,40}", ref):
+        return ref, ["--linked", "--project-ref", ref]
+    return None
 
 
 def files_of(folder):
@@ -155,6 +245,31 @@ def counts_of(root):
         stop("FILES: NOTHING PLACED: file-counts.txt in the storage folder cannot be read (unpack the backup again)", 1)
 
 
+def one_letter(root):
+    """Whether the disk under this folder keeps A.jpg and a.jpg as one file (a Mac's own disk
+    does): asked of the disk itself, with the name of something the folder holds."""
+    names = os.listdir(root)
+    for name in names:
+        other = name.swapcase()
+        if other != name and other not in names:
+            return os.path.lexists(os.path.join(root, other))
+    return False
+
+
+def alike(names):
+    """How many of these names such a disk cannot keep apart from another of them: the name, or
+    a folder in it, is spelled as another's, capitals aside."""
+    spelled = {}
+    for name in names:
+        parts = name.split("/")
+        for i in range(1, len(parts) + 1):
+            part = "/".join(parts[:i])
+            flat = unicodedata.normalize("NFD", unicodedata.normalize("NFD", part).casefold())
+            spelled.setdefault(flat, set()).add(part)
+    clash = set(part for group in spelled.values() if len(group) > 1 for part in group)
+    return sum(1 for name in names if any("/".join(name.split("/")[:i]) in clash for i in range(1, name.count("/") + 2)))
+
+
 def sendable(name):
     """Whether the CLI sends this name as it is: it puts it into the address unchanged."""
     return not (
@@ -162,26 +277,61 @@ def sendable(name):
     )
 
 
+def carried(value):
+    """Whether a recorded type or cache setting can be given to the CLI as it is."""
+    return not re.search(r"[\x00-\x1f\x7f]", value)
+
+
 def shown(bucket):
     return bucket if re.fullmatch(r"[A-Za-z0-9._-]{1,63}", bucket) else "(a bucket)"
 
 
-def reason_in(said):
-    for pattern, words in REASONS:
-        if re.search(pattern, said, re.IGNORECASE):
-            return words
-    status = re.findall(r"\bstatus (\d{3})\b", said)
-    return "the project answered HTTP %s" % status[-1] if status else "the CLI gave no reason that can be shown here"
+def in_order(names):
+    """The order the CLI sends a folder in: the names of each folder sorted, as JavaScript sorts."""
+    return sorted(names, key=lambda name: [part.encode("utf-16-be", "surrogatepass") for part in name.split("/")])
 
 
-def send(tree, root, bucket, names, kind, cache, where, written):
-    """Uploads one group. Returns the names that did not arrive and what the CLI said last."""
-    left, idle, said = set(names), 0, ""
-    for attempt in range(LIMIT):
-        if not left or idle >= GIVE_UP:
-            break
-        top = os.path.join(tree, str(attempt), bucket)
-        for name in left:
+def reason_in(words):
+    """What can be shown of why the CLI failed (its own words name files), and whether it is the
+    project's lasting refusal of one file. Only the CLI's fixed phrases and the answer's status
+    and error code are read, never a message: that can hold a file's name."""
+    status = re.findall(r"Error status (\d{3}): (.*)", words)
+    if status:
+        code, body = status[-1]
+        try:
+            answer = json.loads(body)
+        except ValueError:
+            answer = None
+        answer = answer if isinstance(answer, dict) else {}
+        inner, error = str(answer.get("statusCode", "")), str(answer.get("error", "")).lower()
+        code = inner if re.fullmatch(r"\d{3}", inner) else code
+        if code == "415" or error == "invalid_mime_type":
+            return "a file's type is not one its bucket takes", True
+        if code == "413" or error in ("payload too large", "entitytoolarge"):
+            return "a file is larger than its bucket takes", True
+        if error == "bucket not found":
+            return "the project has no such bucket", False
+        if code in ("401", "403"):
+            return "the project refused the CLI's key", False
+        return "the project answered HTTP %s" % code, code[0] == "4" and code not in ("404", "408", "429")
+    if "Access token not provided" in words:
+        return "the CLI is not signed in (supabase login, or SUPABASE_ACCESS_TOKEN)", False
+    if "failed to execute http request" in words:
+        return "the project could not be reached", False
+    return "the CLI gave no reason that can be shown here", False
+
+
+def send(tree, root, bucket, names, kind, cache, where, jobs, written):
+    """Uploads one group. Returns the files the project refused ({name: why}), the names that did
+    not arrive for another reason, and that reason."""
+    left, refused, idle, last, tries = set(names), {}, 0, "", [0]
+
+    def cp(these):
+        """One `storage cp -r` of these names: its exit code, its words without the lines that
+        name files, and the order it announced the files in."""
+        top = os.path.join(tree, str(tries[0]), bucket)
+        tries[0] += 1
+        for name in these:
             source = os.path.join(root, bucket, *name.split("/"))
             target = os.path.join(top, *name.split("/"))
             os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -196,33 +346,77 @@ def send(tree, root, bucket, names, kind, cache, where, written):
             command.append("--content-type=" + kind)
         if cache:
             command.append("--cache-control=" + cache)
-        # The CLI names every file it uploads: none of that is shown.
+        if jobs:
+            command.append("--jobs=" + jobs)
         done = subprocess.run(command + where, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-        shutil.rmtree(os.path.join(tree, str(attempt)), ignore_errors=True)
+        shutil.rmtree(os.path.dirname(top), ignore_errors=True)
+        # "Uploading: <file> => /<bucket>/<name>", one a file, before the first upload.
+        head, middle, order, words = "Uploading: " + top + os.sep, " => /" + bucket + "/", [], []
+        for line in done.stdout.split("\n"):
+            if not line.startswith("Uploading: "):
+                words.append(line)
+            elif line.startswith(head):
+                size = (len(line) - len(head) - len(middle)) // 2
+                name = line[len(head) : len(head) + size].replace(os.sep, "/")
+                if size > 0 and line[len(head) + size :] == middle + name:
+                    order.append(name)
+        return done.returncode, "\n".join(words), order
+
+    while left and idle < GIVE_UP:
+        code, words, order = cp(left)
         arrived = left & written(bucket)
         left -= arrived
-        idle = 0 if arrived else idle + 1
-        said = "" if done.returncode == 0 else done.stdout
-    if left and not said:
-        return left, "the CLI reported no failure, but the records do not show the files as written"
-    return left, reason_in(said) if left else ""
+        last = "" if code == 0 else words
+        if arrived:
+            idle = 0
+            continue
+        moved = False
+        if code != 0 and reason_in(words)[1]:
+            # The CLI stopped at a file the project refuses, and sent none after it. Sent alone,
+            # in the CLI's own order, each file shows whether it is such a one, until one goes
+            # through: then the rest goes as a group again.
+            for name in [n for n in order if n in left] or in_order(left):
+                code, words, _ = cp([name])
+                if name in written(bucket):
+                    left.discard(name)
+                    moved = True
+                    break
+                why, lasting = reason_in(words)
+                if code == 0 or not lasting:
+                    last = last if code == 0 else words
+                    break
+                refused[name] = why
+                left.discard(name)
+                moved = True
+        idle = 0 if moved else idle + 1
+    if left and not last:
+        return refused, left, "the CLI reported no failure, but the records do not show the files as written"
+    return refused, left, reason_in(last)[0] if left else ""
 
 
 def main():
-    args, only, work = sys.argv[1:], None, None
-    while len(args) >= 2 and args[0] in ("--buckets", "--work"):
+    args, only, work, jobs = sys.argv[1:], None, None, None
+    while len(args) >= 2 and args[0] in ("--buckets", "--jobs", "--work"):
         if args[0] == "--buckets":
             only = [b for b in args[1].split(",") if b]
+            if not only:
+                stop("FILES: --buckets names no bucket")
+        elif args[0] == "--jobs":
+            jobs = args[1]
+            if not re.fullmatch(r"[1-9]|1[0-6]", jobs):
+                stop("FILES: --jobs takes a number from 1 to 16")
         else:
             work = args[1]
         args = args[2:]
-    if len(args) < 3 or not os.path.isdir(args[0]):
-        stop(__doc__.split("\n\n")[1].strip("\n") + "\n\nThe storage folder was not found, or an argument is missing.")
-    root, url, where = os.path.abspath(args[0]), args[1], args[2:]
-    work = os.path.abspath(work) if work else os.path.dirname(root)
-    project = project_of(where)
-    if project is None:
-        stop("FILES: say which project the files go to: --linked --project-ref <ref> (or --local for a local stack)")
+    if len(args) < 3 or not os.path.isdir(os.path.join(args[0], "storage")) or not os.path.isfile(os.path.join(args[0], "data.sql")):
+        stop("\n\n".join(__doc__.split("\n\n")[1:2]).strip("\n") + "\n\nThe folder of the backup was not found (it holds data.sql and the folder storage), or an argument is missing.")
+    target = target_of(args[2:])
+    if target is None:
+        stop("FILES: say which project the files go to, in these words and no others: --linked --project-ref <ref> (or --local for a local stack)")
+    project, where = target
+    backup, url = os.path.abspath(args[0]), args[1]
+    root = os.path.join(backup, "storage")
+    work = os.path.abspath(work) if work else backup
     for tool in ("psql", "supabase"):
         if shutil.which(tool) is None:
             stop("FILES: %s is not installed (or not on the PATH)" % tool)
@@ -242,55 +436,56 @@ def main():
     elif called != "https://%s.supabase.co" % project:
         stop("FILES: the database at that address does not call itself the project %s. Nothing was uploaded: the address and the ref must be the same project's." % project)
 
-    # The folder, against what the backup wrote and against the records.
-    note = os.path.join(work, "restore-files.%s.records" % project)
-    head, fresh = "# " + hexed(called), None
-    try:
-        with open(note, encoding="ascii") as f:
-            lines = f.read().split("\n")
-        rows = [line.split("\t") for line in lines[1:-2]] if lines[0] == head and lines[-2:] == ["# end", ""] else None
-    except (OSError, ValueError, IndexError):
-        rows = None
-    if rows is None:
-        rows = fresh = ask(url, "select %s from storage.objects o" % ABOUT)
-    records = records_of(rows)
+    # What the backup says (its data file), what the copy still has (its database), and what the
+    # folder holds, against what the backup wrote there.
+    backed = backed_up(os.path.join(backup, "data.sql"))
+    if backed is None:
+        stop("FILES: NOTHING PLACED: data.sql in the backup's folder has no rows of storage.objects (is this the folder of a backup?)", 1)
+    live = records_of(ask(url, "select %s from storage.objects o" % ABOUT))
     folders = set(b for b in os.listdir(root) if os.path.isdir(os.path.join(root, b)))
-    if only is not None and [b for b in only if b not in folders and b not in records]:
-        stop("FILES: --buckets names %d that the backup's folder and the copy's records do not have" % len([b for b in only if b not in folders and b not in records]))
-    buckets = sorted(only if only is not None else folders | set(records))
+    if only is not None and [b for b in only if b not in folders and b not in backed]:
+        stop("FILES: --buckets names %d that the backup has neither a folder nor a record of" % len([b for b in only if b not in folders and b not in backed]))
+    buckets = sorted(only if only is not None else folders | set(backed))
     wrote = counts_of(root)
-    plan, groups, no_file, no_record, odd, unlike = {}, {}, {}, {}, {}, []
+    plan, groups, no_file, no_record, odd, gone, beyond, unlike, unlisted = {}, {}, {}, {}, {}, {}, {}, [], []
     for bucket in buckets:
-        known = records.get(bucket, {})
-        have = set(n for n in (files_of(os.path.join(root, bucket)) if bucket in folders else set()) if n in known or not LITTER.search(n))
-        if wrote is not None and len(have) != wrote.get(bucket, 0):
-            unlike.append("%s holds %d files, the backup wrote %d" % (shown(bucket), len(have), wrote.get(bucket, 0)))
-        both = have & set(known)
-        plan[bucket] = sorted(n for n in both if sendable(n))
-        odd[bucket] = len(both) - len(plan[bucket])
+        known = backed.get(bucket, {})
+        here = files_of(os.path.join(root, bucket)) if bucket in folders else set()
+        have = set(n for n in here if n in known or not LITTER.search(n))
+        # Litter without a row may be the backup's own file (then the backup counted it) or this
+        # computer's (then it did not): the folder is as written when the number fits either way.
+        if wrote is not None and bucket in wrote and not len(have) <= wrote[bucket] <= len(here):
+            unlike.append("%s holds %d files, the backup wrote %d" % (shown(bucket), len(have) if wrote[bucket] < len(have) else len(here), wrote[bucket]))
+        if wrote is not None and bucket not in wrote and known:
+            unlisted.append("%s has %d records and is not among the buckets whose files the backup copied" % (shown(bucket), len(known)))
+        both, there = have & set(known), set(live.get(bucket, {}))
+        plan[bucket] = sorted(n for n in both & there if sendable(n) and carried(known[n][0]) and carried(known[n][1]))
+        odd[bucket] = len(both & there) - len(plan[bucket])
+        gone[bucket] = len(both - there)
+        beyond[bucket] = len(there - set(known))
         no_file[bucket] = len(set(known) - have)
         no_record[bucket] = len(have - set(known))
         for name in plan[bucket]:
             groups.setdefault((bucket,) + known[name][:2], []).append(name)
     total, missing, loose = sum(len(names) for names in plan.values()), sum(no_file.values()), sum(no_record.values())
+    deleted, newer = sum(gone.values()), sum(beyond.values())
+    mixed = sum(alike(backed.get(bucket, {})) for bucket in buckets) if one_letter(root) else 0
+    if mixed:
+        stop("FILES: NOTHING PLACED: %d file names of the backup differ from another only in capital letters, and the disk this folder is on keeps such names as one file. Unpack the backup on a disk that tells them apart, and run this there." % mixed, 1)
     if unlike:
         stop("FILES: NOTHING PLACED: the storage folder is not as the backup wrote it (%s). Unpack the backup again, into a folder of its own." % "; ".join(unlike), 1)
-    if total == 0 and loose and not any(records.get(b) for b in buckets):
-        stop("FILES: NOTHING PLACED: the copy's database has no record of any file, and the folder holds %d (was the data file restored into this database?)" % loose, 1)
+    if total == 0 and loose and not any(backed.get(b) for b in buckets):
+        stop("FILES: NOTHING PLACED: the backup's data file has no record of any file, and the folder holds %d (is this the folder of one backup?)" % loose, 1)
+    if total == 0 and deleted and not sum(odd.values()):
+        stop("FILES: NOTHING PLACED: the copy's database has none of the %d file records this backup has files for (was this backup's data file restored into that database?)" % deleted, 1)
     if total == 0 and missing and not sum(odd.values()):
         stop("FILES: NOTHING PLACED: none of the %d records has a file here (is this the backup's storage folder?)" % missing, 1)
 
-    stuck, written = {}, {}
+    stuck, refused, written = {}, {}, {}
     if groups:
         listed = subprocess.run(["supabase", "--experimental", "storage", "ls", "ss:///"] + where, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         if listed.returncode != 0:
-            stop("FILES: the Supabase CLI could not list the buckets of that project (%s). Nothing was uploaded." % reason_in(listed.stdout))
-        if fresh is not None:
-            # The note, before the first upload changes a record. Whole or not at all.
-            with open(note + ".part", "w", encoding="ascii") as f:
-                f.write("\n".join([head] + ["\t".join(row) for row in fresh] + ["# end", ""]))
-            os.chmod(note + ".part", 0o600)
-            os.replace(note + ".part", note)
+            stop("FILES: the Supabase CLI could not list the buckets of that project (%s). Nothing was uploaded." % reason_in(listed.stdout)[0])
         for old in glob.glob(os.path.join(glob.escape(work), ".restore-files-*")):
             shutil.rmtree(old, ignore_errors=True)
         started = ask(url, "select now()")[0][0]
@@ -307,57 +502,80 @@ def main():
         try:
             for number, key in enumerate(sorted(groups)):
                 bucket, kind, cache = key
-                left, why = send(os.path.join(tree, str(number)), root, bucket, groups[key], kind, cache, where, lambda b: set(since(b).get(b, {})))
+                print("FILES: sending %d files to %s (group %d of %d)" % (len(groups[key]), shown(bucket), number + 1, len(groups)), file=sys.stderr, flush=True)
+                no, left, why = send(os.path.join(tree, str(number)), root, bucket, groups[key], kind, cache, where, jobs, lambda b: set(since(b).get(b, {})))
+                refused.setdefault(bucket, {}).update(no)
                 if left:
                     stuck.setdefault(bucket, []).append("%d: %s" % (len(left), why))
             written = since()
         finally:
             shutil.rmtree(tree, ignore_errors=True)
 
-    late, different, others, bare = 0, 0, 0, []
+    late, turned, different, others, bare = 0, 0, 0, 0, []
     for bucket in buckets:
-        want, got, known = set(plan[bucket]), written.get(bucket, {}), records.get(bucket, {})
+        want, got, known, no = set(plan[bucket]), written.get(bucket, {}), backed.get(bucket, {}), refused.get(bucket, {})
         if want:
             line = "FILES %s: %d of %d placed" % (shown(bucket), len(want & set(got)), len(want))
-        elif known and no_file[bucket] == len(known):
-            line = "FILES %s: none to place" % shown(bucket)
-            bare.append("%s has no file for any of its %d records" % (shown(bucket), len(known)))
         else:
             line = "FILES %s: none to place" % shown(bucket)
-        if want - set(got):
-            late += len(want - set(got))
-            line += " (NOT ALL: did not arrive: %s)" % "; ".join(stuck.get(bucket, ["%d" % len(want - set(got))]))
+            if known and no_file[bucket] == len(known):
+                bare.append("%s has no file for any of its %d records" % (shown(bucket), len(known)))
+        absent = want - set(got)
+        if absent:
+            notes = []
+            if absent & set(no):
+                turned += len(absent & set(no))
+                whys = [no[name] for name in absent & set(no)]
+                notes.append("the project refused %s" % "; ".join("%d: %s" % (whys.count(why), why) for why in sorted(set(whys))))
+            if absent - set(no):
+                late += len(absent - set(no))
+                notes.append("did not arrive: %s" % "; ".join(stuck.get(bucket, ["%d" % len(absent - set(no))])))
+            line += " (NOT ALL: %s)" % "; ".join(notes)
         if set(got) - want:
             others += len(set(got) - want)
             line += "; %d other objects were written meanwhile" % len(set(got) - want)
         changed = [sum(1 for name in want & set(got) if got[name][i] != known[name][i]) for i in (0, 1, 2, 3)]
         if any(changed):
             different += sum(1 for name in want & set(got) if got[name] != known[name])
-            line += "; not as their record says: %s" % ", ".join("the %s of %d" % (KINDS[i], changed[i]) for i in (0, 1, 2, 3) if changed[i])
+            line += "; not as the backup's record says: %s" % ", ".join("the %s of %d" % (KINDS[i], changed[i]) for i in (0, 1, 2, 3) if changed[i])
         if no_file[bucket]:
             line += "; %d records have no file in the backup" % no_file[bucket]
         if no_record[bucket]:
             line += "; %d files have no record and were left out" % no_record[bucket]
+        if gone[bucket]:
+            line += "; %d records are no longer in the copy and their files were left out" % gone[bucket]
+        if beyond[bucket]:
+            line += "; %d records of the copy are not in the backup's data file" % beyond[bucket]
         if odd[bucket]:
-            line += "; %d files have a name the upload cannot carry and were left out" % odd[bucket]
+            line += "; %d files have a name or a setting the upload cannot carry and were left out" % odd[bucket]
         print(line)
     problems = []
+    if turned:
+        problems.append("%d files were refused by the project (the lines above say why; running again does not change that)" % turned)
     if late:
         problems.append("%d files did not arrive (run the same command again: an upload replaces what is there)" % late)
     if different:
-        problems.append("%d of %d files are not as their record says (the lines above say in what)" % (different, total))
+        problems.append("%d of %d files are not as the backup's record says (the lines above say in what)" % (different, total))
     if sum(odd.values()):
-        problems.append("%d files have a name the upload cannot carry and were left out" % sum(odd.values()))
+        problems.append("%d files have a name or a setting the upload cannot carry and were left out" % sum(odd.values()))
     if others:
         problems.append("%d objects were written that this run did not send (is something else writing to the copy?)" % others)
+    if unlisted:
+        problems.append("%s (their files are in no backup)" % "; ".join(unlisted))
     if bare and wrote is None:
         problems.append("%s (was the backup unpacked completely?)" % "; ".join(bare))
     if problems:
         print("FILES: NOT DONE: %s" % "; ".join(problems))
         return 1
     print(
-        "FILES: ALL PLACED (%d files in %d groups of one type and cache setting, each as its record said before the first upload)%s"
-        % (total, len(groups), ", and %d records have no file in the backup" % missing if missing else "")
+        "FILES: ALL PLACED (%d files in %d groups of one type and cache setting, each as the backup's data file records it)%s%s%s"
+        % (
+            total,
+            len(groups),
+            ", and %d records have no file in the backup" % missing if missing else "",
+            ", and %d records are no longer in the copy and their files were left out" % deleted if deleted else "",
+            ", and %d records of the copy are not in the backup's data file" % newer if newer else "",
+        )
     )
     return 0
 
