@@ -218,9 +218,9 @@ jobs:
           first "$one" max-age=31536000 && first "$two" no-cache || result="the two files could not be uploaded first"
           if [ "$result" = pass ]; then
             # The backup's data file: the two rows as those uploads left them (never shown).
-            rows=$(psql "$url" --no-psqlrc -At -c "\\copy (select o.bucket_id, o.name, to_jsonb(o) ->> 'owner_id', o.metadata from storage.objects o where o.bucket_id = '$BACKUP_BUCKET' and o.name like 'selftest/$tag/%') to stdout" 2> /dev/null) || rows=
+            rows=$(psql "$url" --no-psqlrc -At -c "\\copy (select o.id, o.bucket_id, o.name, to_jsonb(o) ->> 'owner_id', o.metadata from storage.objects o where o.bucket_id = '$BACKUP_BUCKET' and o.name like 'selftest/$tag/%') to stdout" 2> /dev/null) || rows=
             if [ "$(printf '%s\n' "$rows" | grep -c . || true)" = 2 ]; then
-              printf 'COPY "storage"."objects" ("bucket_id", "name", "owner_id", "metadata") FROM stdin;\n%s\n\\.\n' "$rows" > "$all/data.sql"
+              printf 'COPY "storage"."objects" ("id", "bucket_id", "name", "owner_id", "metadata") FROM stdin;\n%s\n\\.\n' "$rows" > "$all/data.sql"
             else
               result="the records of the two files could not be read"
             fi
@@ -249,12 +249,22 @@ jobs:
           fi
           if [ "$result" = pass ]; then
             # The same call with another ref (one that is no project) must upload nothing: the
-            # script stops before it calls the CLI.
+            # script stops before it calls the CLI. Twice, for it has two ways to tell. The
+            # address as it is names staging by itself (the pooler's user name holds the ref).
+            # With that user name given apart from the address, only what the database calls
+            # itself tells.
             wrong=$(cd "$here" && python3 "$GITHUB_WORKSPACE/.github/scripts/restore-files.py" --buckets "$BACKUP_BUCKET" "$all" "$url" \
               --linked --project-ref aaaaaaaaaaaaaaaaaaaa 2> /dev/null) && result="the script ran with another project's ref" || true
             case "$wrong" in
+              *"the database address names the project"*"Nothing was uploaded"*) ;;
+              *) [ "$result" != pass ] || result="the script did not refuse another project's ref by the address" ;;
+            esac
+            user=${url#*://}; user=${user%%@*}; bare="${url%%://*}://${url#*@}"
+            wrong=$(cd "$here" && PGUSER="${user%%:*}" python3 "$GITHUB_WORKSPACE/.github/scripts/restore-files.py" --buckets "$BACKUP_BUCKET" "$all" "$bare" \
+              --linked --project-ref aaaaaaaaaaaaaaaaaaaa 2> /dev/null) && result="the script ran with another project's ref" || true
+            case "$wrong" in
               *"does not call itself the project"*"Nothing was uploaded"*) ;;
-              *) [ "$result" != pass ] || result="the script did not refuse another project's ref" ;;
+              *) [ "$result" != pass ] || result="the script did not refuse another project's ref by what the database calls itself" ;;
             esac
           fi
           if [ "$result" = pass ]; then
@@ -269,11 +279,29 @@ jobs:
               result="a file could not be removed and uploaded again"
             fi
           fi
+          if [ "$result" = pass ]; then
+            # That record is not the one the data file has. No list of an earlier run is here, as
+            # after a run that was stopped: the script must know the record by its id, send
+            # nothing over it, list it and say that it is not done.
+            read -r _ kept_version _ <<< "$(mark "$t1" two.bin)"
+            third=$(cd "$here" && python3 "$GITHUB_WORKSPACE/.github/scripts/restore-files.py" --buckets "$BACKUP_BUCKET" "$all" "$url" \
+              --linked --project-ref "$STAGING_PROJECT_REF" 2> /dev/null) && result="the script said all was placed over a record that is not the backup's own" || true
+            printf '%s\n' "$third" | cut -c1-300
+            read -r again_id again_version _ <<< "$(mark "$t1" two.bin)"
+            case "$third" in
+              *"1 of 1 placed"*"1 that were stored again before this run are still in the bucket"*"FILES: NOT DONE: 1 files are in their bucket although their record was deleted"*) ;;
+              *) [ "$result" != pass ] || result="the script did not know a record that is not the backup's own" ;;
+            esac
+            if [ "$result" = pass ]; then
+              [ "$again_id" = "$new_id" ] && [ "$again_version" = "$kept_version" ] && [ "$(cut -f3 "$all/stored-again.txt" 2> /dev/null || true)" = "$new_id" ] \
+                || result="the script wrote over a record that is not the backup's own, or did not list it"
+            fi
+          fi
           remove_paths "selftest/$tag/a folder/one.bin" "selftest/$tag/two.bin" || true
           if names=$(list_names "selftest/$tag/"); then left=$(printf '%s' "$names" | grep -c . || true); else left=unknown; fi
           rm -rf "$one" "$two" "$all" "$here" supabase/.temp
           [ "$result" = pass ] && [ "$left" = 0 ] || { echo "::error::SELFTEST SCRIPT FAIL: $result (objects left under its folder: $left)"; exit 1; }
-          echo "SELFTEST SCRIPT PASS: restore-files.py placed 2 files in 2 groups in a hosted project, each as its data file's row said, and refused another project's ref; an upload over a record kept its id and wrote a new version, and one after the record's deletion made a record of its own"
+          echo "SELFTEST SCRIPT PASS: restore-files.py placed 2 files in 2 groups in a hosted project, each as its data file's row said, and refused another project's ref, by the address and by what the database calls itself; an upload over a record kept its id and wrote a new version, and one after the record's deletion made a record of its own, which the script then knew by its id, left as it was and listed"
 
   restore-drill:
     if: inputs.restore_drill == true && inputs.storage_selftest != true

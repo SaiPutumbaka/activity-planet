@@ -29,7 +29,7 @@
 --     policies, triggers and jobs compared field by field), nine new secrets
 --     and the history; a job saved as switched off comes back switched off; a
 --     second run does nothing. The repaired copy is marked: its row is not
---     rewritten either (not days later, and not by a call without the word
+--     rewritten either (not years later, and not by a call without the word
 --     true), so a table fewer than saved stays a problem and keeps the copy
 --     from becoming production, until a person accepts the copy as it is (the
 --     row is rewritten, the mark stays). Before the repair that word rewrites
@@ -37,17 +37,22 @@
 --   4 What exists is left alone: a policy with the saved name and another
 --     definition is not replaced, nor a job with another schedule; with one
 --     secret gone, that one is made and the other eight keep their values;
---     with all nine gone and nothing else amiss the nine are made and the
---     database is not marked as a restored copy; with all nine gone and one
---     thing more that a restore leaves behind (a policy, a trigger, a
---     privilege, a job, a recorded migration) it is, whichever that thing is.
+--     with one of the nine left the database is not unrepaired; with all nine
+--     gone and nothing else amiss the nine are made and the database is not
+--     marked as a restored copy; with all nine gone and one thing more that a
+--     restore leaves behind (a policy, a trigger, a privilege, a job, a
+--     recorded migration) it is, whichever that thing is; a history that
+--     cannot be written is reported, stops nothing else and marks nothing;
+--     secrets the vault refuses are named, stop nothing else and do not decide
+--     the mark either way.
 --   5 An object that cannot be made, privileges that cannot be set and a job
 --     that cannot be scheduled are named, kept as pending and tried again on
 --     the next run; while one is pending the row is not rewritten, with or
 --     without the word true; an object whose table is not here is one of
 --     them, and the check names it as a problem; a copy whose first repair
 --     leaves such an object waiting is marked all the same, and stays marked
---     once the object is made.
+--     once the object is made; so is a copy whose only restore work is a job
+--     that cannot be scheduled.
 --   6 Lists that must follow the code: every *_secret a function reads from
 --     the vault is one the repair makes; the image columns set_project_url
 --     moves are exactly the ones with the image guard's trigger.
@@ -58,8 +63,10 @@
 --   8 Which project is production: one row of meta names it and no function
 --     does; the functions that asked by name follow the row; a malformed or
 --     missing name is no production; become_production takes only this
---     project's own name, a hosted address and a database the check passes,
---     and after it this database acts as production and the check says so;
+--     project's own name, a hosted address and a database the check passes
+--     (its refusal counts the problems and holds the first 300 characters of
+--     their list), and after it this database acts as production and the
+--     check says so;
 --     success releases a restored copy's row, also when the row of meta
 --     named this project before. (A refused call is rolled back as a
 --     statement, so no test can see what it wrote first.)
@@ -480,7 +487,9 @@ declare
 begin
   select count(*) filter (where o ->> 'kind' = 'policy'), count(*) filter (where o ->> 'kind' = 'trigger')
     into n_pol, n_trg from jsonb_array_elements(v_objects) o;
-  select made_at into v_made from private.restore_extras where id = 1;
+  -- (The row's time is put a day back first, as section 2 does: all of this is one transaction
+  -- with one clock, and a row written again at that time could not be told from one left alone.)
+  update private.restore_extras set made_at = made_at - interval '1 day' where id = 1 returning made_at into v_made;
 
   -- What a restore into a new project does to the privileges: everything in public is created
   -- again under the new project's defaults, which give the three client roles all of it, and
@@ -575,16 +584,17 @@ begin
     raise exception 'FAIL 3 the repair reports other numbers than what was taken away (% privileges, % policies, % triggers, % migrations, % jobs): %',
       n_acl, n_pol, n_trg, n_hist, n_jobs, v_r - 'saved_at';
   end if;
-  -- The copy is marked as a restored one, and the check says that its row is held. (The mark is
-  -- then moved three days back: everything here is one transaction with one clock, and a later
-  -- step that set it anew could not be told from one that left it. Days, because the hold has
-  -- no end of its own: the nightly statement below must still be refused.)
-  update private.restore_extras set restored_at = restored_at - interval '3 days' where id = 1 returning restored_at into v_mark;
-  if v_mark is null or v_mark is distinct from now() - interval '3 days'
+  -- The copy is marked as a restored one, and the check says that its row is held, in these
+  -- words and no more. (The mark is then moved thirty years back: everything here is one
+  -- transaction with one clock, and a later step that set it anew could not be told from one
+  -- that left it. Years, because the hold has no end of its own: the nightly statement below
+  -- must still be refused, however old the mark.)
+  update private.restore_extras set restored_at = restored_at - interval '30 years' where id = 1 returning restored_at into v_mark;
+  if v_mark is null or v_mark is distinct from now() - interval '30 years'
      or pg_temp.b(private.restore_check(), 'held') is not true
      or not exists (select 1 from jsonb_array_elements_text(private.restore_check() -> 'notes') x
-                     where x like 'this is a restored copy: the saved row stays as its backup made it until private.become\_production%') then
-    raise exception 'FAIL 3 the repair did not mark the restored copy, or the check does not say so';
+                     where x = 'this is a restored copy: the saved row stays as its backup made it until private.become_production') then
+    raise exception 'FAIL 3 the repair did not mark the restored copy, or the check does not say so in its own words';
   end if;
   -- Every job is scheduled again as it was: name, schedule, command, state, owner and database.
   if pg_temp.jobs(false) <> v_jobs then
@@ -714,10 +724,13 @@ begin
   -- The repaired copy keeps the row its backup made, and a second repair leaves the mark. What
   -- the copy lacks and no repair makes (here: one table fewer than saved) is known from the row
   -- alone: the nightly rewrite must not erase it, or the check would compare the copy with itself.
+  -- (The row's migrations are emptied with it: accepting the copy below must write every column.)
   if (select restored_at from private.restore_extras where id = 1) is distinct from v_mark then
     raise exception 'FAIL 3 a second repair changed the mark of a restored copy';
   end if;
-  update private.restore_extras set expect = jsonb_set(expect, '{tables}', to_jsonb((expect ->> 'tables')::integer + 1)) where id = 1;
+  update private.restore_extras
+     set expect = jsonb_set(expect, '{tables}', to_jsonb((expect ->> 'tables')::integer + 1)), migrations = '[]'::jsonb
+   where id = 1;
   v_r := private.restore_extras_refresh();
   if pg_temp.b(v_r, 'kept') is not true or v_r ->> 'why' is distinct from 'restored_copy'
      or (select made_at from private.restore_extras where id = 1) is distinct from v_made
@@ -747,7 +760,9 @@ begin
   if pg_temp.b(v_r, 'kept') is not false or (select objects from private.restore_extras where id = 1) is distinct from v_objects
      or (select jobs from private.restore_extras where id = 1) is distinct from (select v from rs_state where k = 'jobs')
      or (select acls from private.restore_extras where id = 1) is distinct from (select v from rs_state where k = 'acls')
+     or (select migrations from private.restore_extras where id = 1) is distinct from (select v from rs_state where k = 'migrations')
      or (select restored_at from private.restore_extras where id = 1) is distinct from v_mark
+     or (select made_at from private.restore_extras where id = 1) is distinct from now()
      or not pg_temp.b(private.restore_check(), 'ok') or pg_temp.b(private.restore_check(), 'held') is not true then
     raise exception 'FAIL 3 the row is not rewritten (or differs, or lost its mark) when the copy is accepted: %', v_r;
   end if;
@@ -778,6 +793,8 @@ declare
   v_kind    text;
   v_t       jsonb;
   v_field   text;
+  v_ver     text;
+  v_def     text;
 begin
   select o into v_o from jsonb_array_elements(v_objects) o
    where o ->> 'kind' = 'policy' and o ->> 'name' = 'avatars_insert_own_folder';
@@ -846,14 +863,24 @@ begin
   -- All nine gone from a database that is otherwise whole: every privilege, object, job and
   -- recorded migration of the row is here, so this was no restore. Until the repair has run it
   -- counts as unrepaired and its row is kept. The repair makes the nine and finds nothing else
-  -- to do: it marks nothing, and the nightly statement rewrites the row again.
+  -- to do: it marks nothing, and the nightly statement rewrites the row again. (Unrepaired means
+  -- none of the nine: with one of them left the database is not. And an entry of the row for an
+  -- object that is not here is nothing to set, so it is no restore work either.)
+  delete from vault.secrets s
+   where s.name in (select g.name from private.restore_generated_secrets() g) and s.name <> 'scorecard_secret';
+  if private.restore_is_unrepaired() then
+    raise exception 'FAIL 4 a database that still has one of the nine secrets counts as unrepaired';
+  end if;
   delete from vault.secrets s where s.name in (select g.name from private.restore_generated_secrets() g);
+  update private.restore_extras
+     set acls = acls || jsonb_build_array(jsonb_build_object('k', 'f', 'o', 'public.rs_no_such_function()', 'a', '{}'::jsonb))
+   where id = 1;
   if not private.restore_is_unrepaired() or private.restore_extras_refresh() ->> 'why' is distinct from 'not_repaired' then
     raise exception 'FAIL 4 a database without the nine secrets does not count as unrepaired';
   end if;
   v_r := private.restore_repair();
   if pg_temp.n(v_r, 'secrets_made') <> 9 or pg_temp.b(v_r, 'restored_copy') is not false
-     or pg_temp.n(v_r, 'privileges_set') <> 0 or pg_temp.n(v_r, 'privileges_not_here') <> 0
+     or pg_temp.n(v_r, 'privileges_set') <> 0 or pg_temp.n(v_r, 'privileges_not_here') <> 1
      or pg_temp.n(v_r, 'policies_made') <> 0 or pg_temp.n(v_r, 'triggers_made') <> 0
      or pg_temp.n(v_r, 'jobs_made') <> 0 or pg_temp.n(v_r, 'migrations_recorded') <> 0
      or jsonb_array_length(v_r -> 'not_made') <> 0 or v_r ->> 'history_error' is not null then
@@ -877,6 +904,9 @@ begin
                            else 'migrations_recorded' end;
     if v_kind = 'policy' then
       execute format('drop policy %I on %I.%I', v_o ->> 'name', v_o ->> 'schema', v_o ->> 'table');
+      -- (This one stands for the restore of a backup that a held copy made of itself: the row
+      -- comes with that copy's mark. It is an unrepaired copy like any other, and marked anew.)
+      update private.restore_extras set restored_at = now() - interval '1 year' where id = 1;
     elsif v_kind = 'trigger' then
       execute format('drop trigger %I on %I.%I', v_t ->> 'name', v_t ->> 'schema', v_t ->> 'table');
     elsif v_kind = 'privilege' then
@@ -897,7 +927,7 @@ begin
            + pg_temp.n(v_r, 'jobs_made') + pg_temp.n(v_r, 'migrations_recorded')) <> 1 then
       raise exception 'FAIL 4 setup: the one missing % was not the repair''s only work besides the secrets: %', v_kind, v_r - 'saved_at';
     end if;
-    if pg_temp.b(v_r, 'restored_copy') is not true or (select restored_at from private.restore_extras where id = 1) is null
+    if pg_temp.b(v_r, 'restored_copy') is not true or (select restored_at from private.restore_extras where id = 1) is distinct from now()
        or private.restore_extras_refresh() ->> 'why' is distinct from 'restored_copy' then
       raise exception 'FAIL 4 a copy without the nine secrets and without one % is not marked as a restored copy: %', v_kind, v_r - 'saved_at';
     end if;
@@ -907,6 +937,88 @@ begin
       raise exception 'FAIL 4 setup: not back to a healthy, unmarked database after the missing %', v_kind;
     end if;
   end loop;
+
+  -- A history that cannot be written is reported with the error's code and stops nothing else.
+  -- A version that was not recorded is no restore work done: with the nine gone and this alone
+  -- the database is not marked. (Here: a rule on the history table that refuses the one missing
+  -- version.) The check says that a saved version is not recorded, and with the rule gone again
+  -- the next run records it.
+  if to_regclass('supabase_migrations.schema_migrations') is not null
+     and jsonb_array_length((select migrations from private.restore_extras where id = 1)) > 0 then
+    execute 'select max(version) from supabase_migrations.schema_migrations' into v_ver;
+    execute 'delete from supabase_migrations.schema_migrations where version = $1' using v_ver;
+    execute format('alter table supabase_migrations.schema_migrations add constraint rs_no_history check (version <> %L) not valid', v_ver);
+    delete from vault.secrets s where s.name in (select g.name from private.restore_generated_secrets() g);
+    v_r := private.restore_repair();
+    if v_r ->> 'history_error' is distinct from '23514' or pg_temp.n(v_r, 'migrations_recorded') <> 0
+       or pg_temp.n(v_r, 'secrets_made') <> 9 or jsonb_array_length(v_r -> 'secrets_failed') <> 0
+       or jsonb_array_length(v_r -> 'not_made') <> 0
+       or (pg_temp.n(v_r, 'policies_made') + pg_temp.n(v_r, 'triggers_made') + pg_temp.n(v_r, 'privileges_set')
+           + pg_temp.n(v_r, 'jobs_made')) <> 0 then
+      raise exception 'FAIL 4 a history that cannot be written is not reported with its code, or stopped the rest: %', v_r - 'saved_at';
+    end if;
+    if pg_temp.b(v_r, 'restored_copy') is not false or (select restored_at from private.restore_extras where id = 1) is not null then
+      raise exception 'FAIL 4 a version that could not be recorded marked the database as a restored copy: %', v_r - 'saved_at';
+    end if;
+    v_r := private.restore_check();
+    if pg_temp.b(v_r, 'ok') or jsonb_array_length(v_r -> 'problems') <> 1
+       or not pg_temp.has_problem(v_r, '1 saved migration versions are not recorded here') then
+      raise exception 'FAIL 4 the check does not say that one saved version is not recorded: %', v_r -> 'problems';
+    end if;
+    execute 'alter table supabase_migrations.schema_migrations drop constraint rs_no_history';
+    v_r := private.restore_repair();
+    if pg_temp.n(v_r, 'migrations_recorded') <> 1 or v_r ->> 'history_error' is not null
+       or pg_temp.b(v_r, 'restored_copy') is not false or not pg_temp.b(private.restore_check(), 'ok')
+       or pg_temp.b(private.restore_extras_refresh(), 'kept') is not false
+       or pg_temp.fp() <> (select v from rs_state where k = 'fp') then
+      raise exception 'FAIL 4 the version was not recorded once the history took it: %', v_r - 'saved_at';
+    end if;
+  end if;
+
+  -- Secrets that cannot be made are named with the error's code and stop nothing else, and the
+  -- mark does not hang on them: it asks what the restore left to do, not whether the vault took
+  -- the nine. (The vault refuses a secret without a description. For the two runs below the
+  -- list of the nine gives the same names and no descriptions: the function is written again
+  -- in place, which keeps its owner and its privileges, and put back word for word before
+  -- anything else is asked. Nothing else of the repair is changed.)
+  v_def := pg_catalog.pg_get_functiondef('private.restore_generated_secrets()'::regprocedure);
+  execute format('create or replace function private.restore_generated_secrets() returns table (name text, note text) '
+                 || 'language sql immutable set search_path = '''' as %L',
+                 (select 'values ' || string_agg(format('(%L, null::text)', g.name), ', ')
+                    from private.restore_generated_secrets() g));
+  delete from vault.secrets s where s.name in (select g.name from private.restore_generated_secrets() g);
+  -- With nothing else amiss: the nine are named, none is made, and the database is not marked.
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'secrets_made') <> 0 or jsonb_array_length(v_r -> 'secrets_failed') <> 9
+     or exists (select 1 from jsonb_array_elements_text(v_r -> 'secrets_failed') x where x !~ '^[a-z_]+_secret: [0-9A-Z]{5}$') then
+    raise exception 'FAIL 4 setup: the vault took a secret without a description, or the repair does not name the nine it could not make: %', v_r - 'saved_at';
+  end if;
+  if pg_temp.b(v_r, 'restored_copy') is not false or (select restored_at from private.restore_extras where id = 1) is not null
+     or jsonb_array_length(v_r -> 'not_made') <> 0 then
+    raise exception 'FAIL 4 secrets that could not be made marked the database as a restored copy: %', v_r - 'saved_at';
+  end if;
+  -- With one thing more that a restore leaves behind (here one the repair cannot do either, a
+  -- job with a schedule pg_cron does not take): marked, although no secret was made.
+  update private.restore_extras
+     set jobs = jobs || jsonb_build_array(jsonb_build_object('name', 'rs-no-such-schedule', 'schedule', 'every now and then',
+                                                             'command', 'select 1', 'active', true))
+   where id = 1;
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'secrets_made') <> 0 or jsonb_array_length(v_r -> 'secrets_failed') <> 9
+     or jsonb_array_length(v_r -> 'not_made') <> 1
+     or pg_temp.b(v_r, 'restored_copy') is not true or (select restored_at from private.restore_extras where id = 1) is null then
+    raise exception 'FAIL 4 a copy on which no secret could be made is not marked as a restored copy: %', v_r - 'saved_at';
+  end if;
+  -- The list as it is again, the job out of the row, the mark off: the next run makes the nine.
+  execute v_def;
+  update private.restore_extras set jobs = (select v from rs_state where k = 'jobs'), restored_at = null where id = 1;
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'secrets_made') <> 9 or jsonb_array_length(v_r -> 'secrets_failed') <> 0
+     or jsonb_array_length(v_r -> 'not_made') <> 0 or pg_temp.b(v_r, 'restored_copy') is not false
+     or not pg_temp.b(private.restore_check(), 'ok') or pg_temp.b(private.restore_extras_refresh(), 'kept') is not false
+     or pg_temp.fp() <> (select v from rs_state where k = 'fp') then
+    raise exception 'FAIL 4 not back to a healthy database after the secrets that could not be made: %', v_r - 'saved_at';
+  end if;
   insert into rs_lines (line) values ('4 what exists is left alone: ok');
 end $$;
 
@@ -1007,6 +1119,36 @@ begin
   v_r := private.restore_extras_refresh();
   if pg_temp.b(v_r, 'kept') is not false or (private.restore_check() ->> 'ok')::boolean is not true then
     raise exception 'FAIL 5 not back to a healthy database';
+  end if;
+
+  -- What cannot be made is restore work whatever the reason, not only for want of a table: a
+  -- copy that was never repaired and whose one saved job cannot be scheduled is marked too.
+  -- (The job leaves the row again by hand, and the mark with it; the next run then has nothing
+  -- waiting, and the row is rewritten.)
+  update private.restore_extras
+     set jobs = jobs || jsonb_build_array(jsonb_build_object('name', 'rs-no-such-schedule', 'schedule', 'every now and then',
+                                                             'command', 'select 1', 'active', true))
+   where id = 1;
+  delete from vault.secrets s where s.name in (select g.name from private.restore_generated_secrets() g);
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'tables_missing') <> 0 or jsonb_array_length(v_r -> 'not_made') <> 1
+     or not exists (select 1 from jsonb_array_elements_text(v_r -> 'not_made') x
+                     where x ~ '^job rs-no-such-schedule: [0-9A-Z]{5}$')
+     or pg_temp.n(v_r, 'secrets_made') <> 9
+     or (pg_temp.n(v_r, 'policies_made') + pg_temp.n(v_r, 'triggers_made') + pg_temp.n(v_r, 'privileges_set')
+         + pg_temp.n(v_r, 'jobs_made') + pg_temp.n(v_r, 'migrations_recorded')) <> 0 then
+    raise exception 'FAIL 5 setup: the job that cannot be scheduled was not the repair''s only work besides the secrets: %', v_r - 'saved_at';
+  end if;
+  if pg_temp.b(v_r, 'restored_copy') is not true or (select restored_at from private.restore_extras where id = 1) is null then
+    raise exception 'FAIL 5 a copy whose only restore work is a job that cannot be scheduled is not marked: %', v_r - 'saved_at';
+  end if;
+  update private.restore_extras set jobs = (select v from rs_state where k = 'jobs'), restored_at = null where id = 1;
+  v_r := private.restore_repair();
+  if jsonb_array_length(v_r -> 'not_made') <> 0 or pg_temp.b(v_r, 'restored_copy') is not false
+     or (select jsonb_array_length(pending) from private.restore_extras where id = 1) is distinct from 0
+     or pg_temp.b(private.restore_extras_refresh(), 'kept') is not false
+     or (private.restore_check() ->> 'ok')::boolean is not true then
+    raise exception 'FAIL 5 not back to a healthy database after the job that cannot be scheduled: %', v_r - 'saved_at';
   end if;
 
   -- A missing table alone holds the row and fails the check: nothing else is wrong here, the
@@ -1232,6 +1374,8 @@ declare
   v_r     jsonb;
   v_n     integer;
   n_bad   integer;
+  v_jobs  jsonb;
+  v_list  text;
   v_t     text;
   v_state text;
 begin
@@ -1338,12 +1482,21 @@ begin
   update public.meta set value = v_url where key = 'project_url';
   -- (A restored copy, as the repair marks it: the row is held until this project is production.)
   update private.restore_extras set restored_at = now() where id = 1;
-  -- Not whole: one scheduled job gone. The check then has more than one problem (the job, and
-  -- one job fewer than saved), and the refusal says how many, for its text holds only the
-  -- beginning of the list.
+  -- Not whole: one scheduled job gone, and a saved one with a very long name that was never
+  -- here. The check then has more than one problem (the two jobs, and one job fewer than saved)
+  -- and a list of more than 300 characters. The refusal says how many problems there are and
+  -- holds the first 300 characters of the list, no more and no fewer.
+  select jobs into v_jobs from private.restore_extras where id = 1;
+  update private.restore_extras
+     set jobs = jobs || jsonb_build_array(jsonb_build_object('name', 'rs-' || repeat('long-name-', 40), 'schedule', '5 4 * * *',
+                                                             'command', 'select 1', 'active', true))
+   where id = 1;
   perform cron.unschedule('restore-extras-refresh');
   n_bad := jsonb_array_length(private.restore_check() -> 'problems');
-  if n_bad < 2 then raise exception 'setup: a missing job is % problems, not several', n_bad; end if;
+  v_list := private.restore_check() ->> 'problems';
+  if n_bad < 2 or length(v_list) <= 300 then
+    raise exception 'setup: the missing jobs are % problems in % characters, not several in more than 300', n_bad, length(v_list);
+  end if;
   begin
     perform private.become_production(v_here);
     raise exception 'FAIL 8 become_production ran on a database the check faults';
@@ -1351,6 +1504,11 @@ begin
     if sqlerrm like 'FAIL %' then raise; end if;
     if sqlerrm not like format('private.restore\_check() is not ok here: %s problems (select jsonb\_pretty(private.restore\_check()) shows the whole list): %%scheduled jobs%%', n_bad) then
       raise exception 'FAIL 8 become_production refused for another reason, or without the count and the way to the whole list: %', sqlerrm;
+    end if;
+    if substring(sqlerrm from position('shows the whole list): ' in sqlerrm) + length('shows the whole list): '))
+       is distinct from left(v_list, 300) then
+      raise exception 'FAIL 8 the refusal does not hold the first 300 characters of the list: % characters follow its fixed words',
+        length(substring(sqlerrm from position('shows the whole list): ' in sqlerrm) + length('shows the whole list): ')));
     end if;
   end;
   -- (PostgreSQL rolls a refused call back as a statement, here with the block that caught it:
@@ -1361,6 +1519,8 @@ begin
      or private.restore_extras_refresh() ->> 'why' is distinct from 'restored_copy' then
     raise exception 'FAIL 8 setup: after the refusal the name or the held row is not what this section set';
   end if;
+  -- (The long-named job leaves the row again: it was never one of this database's.)
+  update private.restore_extras set jobs = v_jobs where id = 1;
   v_r := private.restore_repair();
   if pg_temp.n(v_r, 'jobs_made') <> 1 or not pg_temp.b(private.restore_check(), 'ok') then
     raise exception 'FAIL 8 the job did not come back: %', v_r - 'saved_at';
@@ -1389,11 +1549,15 @@ begin
   if pg_temp.b(v_r, 'changed') or v_r ->> 'was' is distinct from v_here then
     raise exception 'FAIL 8 a second become_production changed something: %', v_r;
   end if;
-  -- A restored copy that the row of meta already names (a restore into the same project): the
-  -- call changes no name, and releases the row all the same.
-  update private.restore_extras set restored_at = now() - interval '3 days' where id = 1;
-  if private.restore_extras_refresh() ->> 'why' is distinct from 'restored_copy' then
-    raise exception 'FAIL 8 setup: the copy is not held';
+  -- A restored copy that the row of meta already names (a restore into the same project): it is
+  -- held like any other until the call, however old its mark, and the check says so; the call
+  -- changes no name, and releases the row all the same.
+  update private.restore_extras set restored_at = '-infinity' where id = 1;
+  if private.restore_extras_refresh() ->> 'why' is distinct from 'restored_copy'
+     or pg_temp.b(private.restore_check(), 'held') is not true
+     or not exists (select 1 from jsonb_array_elements_text(private.restore_check() -> 'notes') x
+                     where x = 'this is a restored copy: the saved row stays as its backup made it until private.become_production') then
+    raise exception 'FAIL 8 a copy that production_ref already names is not held, or the check does not say so';
   end if;
   v_r := private.become_production(v_here);
   if pg_temp.b(v_r, 'changed') or (select restored_at from private.restore_extras where id = 1) is not null

@@ -113,29 +113,33 @@ ap_dump_internal() {
 # or two unpacked into one folder), and the second number is the one a litter file cannot fake.
 # The counts go by bytes, one a file, so that a name with a line break in it is one file.
 ap_copy_buckets() {
-  local dir="$1" b before after got neat first lo hi versions these
+  local dir="$1" b before after got neat first lo hi versions these cur
   mkdir -p "$dir"
   : > "$dir/file-counts.txt"
   # A bucket that keeps older versions of its objects has more than one file a name. The copy
   # below brings the current one only, and restore-files.py refuses a backup whose records show
-  # versions. No bucket of this app keeps any; one that is switched to it is said here.
+  # versions. No bucket of this app keeps any; one that is switched to it is said here. The
+  # counts below are of current objects (no older version, no deletion kept as a record), so
+  # that such a bucket's current files are still backed up and the run ends red after its upload.
+  cur="to_jsonb(o) ->> 'archived_at' is null and coalesce(to_jsonb(o) ->> 'is_delete_marker', 'false') <> 'true'"
   # shellcheck disable=SC2086 # one word a bucket
   these=$(printf "'%s', " $AP_BUCKETS)
   versions=$(ap_q "select 'APQ:' || coalesce(string_agg(b.id, ',' order by b.id), '-') as v from storage.buckets b where b.id in (${these%, }) and coalesce(to_jsonb(b) ->> 'versioning_status', 'DISABLED') <> 'DISABLED'") || versions=
+  [ -n "$versions" ] || echo "::warning::could not ask whether a bucket keeps older versions of its objects"
   if [ -n "$versions" ] && [ "$versions" != - ]; then
     echo "::warning::These buckets keep older versions of their objects: $versions. The backup holds the current file of each name only."
     echo "these buckets keep older versions of their objects: $versions. The backup holds the current file of each name only, and the restore guide's file step refuses a backup whose records show versions (docs/ops/backup-restore.md, \"What a backup cannot bring back\")." >> "$AP_AFTER"
   fi
   for b in $AP_BUCKETS; do
-    before=$(ap_q "select 'APQ:' || count(*) as v from storage.objects where bucket_id = '$b' and exists (select 1 from storage.buckets where id = '$b')") || before=
+    before=$(ap_q "select 'APQ:' || count(*) as v from storage.objects o where o.bucket_id = '$b' and $cur and exists (select 1 from storage.buckets where id = '$b')") || before=
     [ -n "$before" ] || { echo "::error::could not count the objects of bucket $b"; return 1; }
     mkdir -p "$dir/$b"
     if [ "$before" = 0 ]; then printf '%s\t0\t0\n' "$b" >> "$dir/file-counts.txt"; echo "bucket $b: empty"; continue; fi
-    first=$(ap_q "select 'APQ:' || encode(convert_to(min(name), 'utf8'), 'hex') as v from storage.objects where bucket_id = '$b'") || first=
+    first=$(ap_q "select 'APQ:' || encode(convert_to(min(o.name), 'utf8'), 'hex') as v from storage.objects o where o.bucket_id = '$b' and $cur") || first=
     # The destination is the parent, which exists: the CLI then writes <dir>/<bucket>/<object name>.
     supabase --experimental storage cp -r "ss:///$b" "$dir" --linked > /dev/null 2>&1 \
       || { echo "::error::could not copy bucket $b"; return 1; }
-    after=$(ap_q "select 'APQ:' || count(*) as v from storage.objects where bucket_id = '$b'") || after=$before
+    after=$(ap_q "select 'APQ:' || count(*) as v from storage.objects o where o.bucket_id = '$b' and $cur") || after=$before
     got=$(find "$dir/$b" -type f -printf x | wc -c | tr -d ' ')
     neat=$(find "$dir/$b" -type f ! -name .DS_Store ! -name Thumbs.db ! -name desktop.ini ! -name '._*' -printf x | wc -c | tr -d ' ')
     lo=$(( before < after ? before : after )); hi=$(( before > after ? before : after ))
@@ -144,7 +148,7 @@ ap_copy_buckets() {
     fi
     if [ -n "$first" ] && [ ! -f "$dir/$b/$(_ap_unhex "$first")" ]; then
       # Still there after the copy? Then the files are not laid out as <bucket>/<object name>.
-      if [ "$(ap_q "select 'APQ:' || count(*) as v from storage.objects where bucket_id = '$b' and encode(convert_to(name, 'utf8'), 'hex') = '$first'")" = 1 ]; then
+      if [ "$(ap_q "select 'APQ:' || count(*) as v from storage.objects o where o.bucket_id = '$b' and $cur and encode(convert_to(o.name, 'utf8'), 'hex') = '$first'")" = 1 ]; then
         echo "::error::bucket $b was copied in another layout than <bucket>/<object name>"; return 1
       fi
     fi
@@ -419,8 +423,10 @@ ap_restore_check() (
   # a photo while the files are being placed). An upload cannot be told to write only where a
   # record is, so that file is stored again. The script must see it by the record itself (another
   # id, made since the run began, no uploader), say so, list it, send no such file on a second
-  # run, and be done once the file is out of the bucket again. "A backup" of two files of this
-  # case's own; the delete comes from a stand-in in front of the CLI, which then runs the real one.
+  # run, and be done once the file is out of the bucket again. The second run gets no list: a run
+  # that was stopped leaves none, and the record's id, which is not the one the data file has,
+  # must be enough. "A backup" of two files of this case's own; the delete comes from a stand-in
+  # in front of the CLI, which then runs the real one.
   cas="$work/again"; mkdir -p "$cas/storage/chat-images/ap-restore-check" "$work/again-files" "$work/wrap"
   printf '\xff\xd8\xff\xe0%s' "a file whose record goes" > "$cas/storage/chat-images/ap-restore-check/again.jpg"
   printf '\xff\xd8\xff\xe0%s' "a file whose record stays" > "$cas/storage/chat-images/ap-restore-check/stays.jpg"
@@ -438,13 +444,14 @@ WRAP
   about_again() { _ap_local "select concat_ws(' ', o.id, o.updated_at, (to_jsonb(o) ->> 'owner_id' is null and to_jsonb(o) ->> 'owner' is null)::int) from storage.objects o where o.bucket_id = 'chat-images' and o.name = 'ap-restore-check/again.jpg'" || true; }
   again_run() { python3 "$repo/.github/scripts/restore-files.py" --buckets chat-images --work "$work/again-files" "$cas" "$AP_LOCAL_URL" --local 2> /dev/null; }
   if _ap_local "insert into storage.objects (bucket_id, name, metadata) values ('chat-images', 'ap-restore-check/again.jpg', jsonb_build_object('mimetype', 'image/jpeg', 'size', $size_a, 'cacheControl', 'no-cache')), ('chat-images', 'ap-restore-check/stays.jpg', jsonb_build_object('mimetype', 'image/jpeg', 'size', $size_s, 'cacheControl', 'no-cache'))" > /dev/null \
-     && rows=$(_ap_local "\\copy (select o.bucket_id, o.name, to_jsonb(o) ->> 'owner_id', o.metadata from storage.objects o where o.bucket_id = 'chat-images' and o.name in ('ap-restore-check/again.jpg', 'ap-restore-check/stays.jpg') order by o.name) to stdout") \
-     && [ "$(printf '%s\n' "$rows" | grep -c . || true)" = 2 ] && printf 'COPY "storage"."objects" ("bucket_id", "name", "owner_id", "metadata") FROM stdin;\n%s\n\\.\n' "$rows" > "$cas/data.sql"; then
+     && rows=$(_ap_local "\\copy (select o.id, o.bucket_id, o.name, to_jsonb(o) ->> 'owner_id', o.metadata from storage.objects o where o.bucket_id = 'chat-images' and o.name in ('ap-restore-check/again.jpg', 'ap-restore-check/stays.jpg') order by o.name) to stdout") \
+     && [ "$(printf '%s\n' "$rows" | grep -c . || true)" = 2 ] && printf 'COPY "storage"."objects" ("id", "bucket_id", "name", "owner_id", "metadata") FROM stdin;\n%s\n\\.\n' "$rows" > "$cas/data.sql"; then
     was=$(about_again); real=$(command -v supabase)
     first=$(AP_LOCAL_URL="$AP_LOCAL_URL" AP_REAL_CLI="$real" PATH="$work/wrap:$PATH" again_run) && first_code=0 || first_code=$?
     now=$(about_again); listed=$(cut -f1,2 "$work/again-files/stored-again.txt" 2> /dev/null | tr '\t' ' ' || true); listed_id=$(cut -f3 "$work/again-files/stored-again.txt" 2> /dev/null || true)
+    rm -f "$work/again-files/stored-again.txt"
     second=$(again_run) && second_code=0 || second_code=$?
-    still=$(about_again)
+    still=$(about_again); relisted_id=$(cut -f3 "$work/again-files/stored-again.txt" 2> /dev/null || true)
     _ap_local "begin; set local storage.allow_delete_query = 'true'; delete from storage.objects where bucket_id = 'chat-images' and name = 'ap-restore-check/again.jpg'; commit" > /dev/null || true
     third=$(again_run) && third_code=0 || third_code=$?
     said=ok
@@ -452,12 +459,13 @@ WRAP
     [ "$first_code" = 1 ] || said="the first run ended with $first_code"
     [ -n "$was" ] && [ -n "$now" ] && [ "${was%% *}" != "${now%% *}" ] && [ "${now##* }" = 1 ] || said="the upload did not make a record of its own, without an uploader"
     [ "$listed" = "chat-images ap-restore-check/again.jpg" ] && [ "$listed_id" = "${now%% *}" ] || said="the file is not listed with its record"
-    case "$second" in *"1 that an earlier run stored again are still in the bucket"*"FILES: NOT DONE: 1 files are in their bucket"*) ;; *) said="a second run did not say it again" ;; esac
+    case "$second" in *"1 that were stored again before this run are still in the bucket"*"FILES: NOT DONE: 1 files are in their bucket"*) ;; *) said="a second run did not say it again" ;; esac
     [ "$second_code" = 1 ] && [ "$still" = "$now" ] || said="a second run sent the file again, or ended with $second_code"
+    [ -n "$relisted_id" ] && [ "$relisted_id" = "${now%% *}" ] || said="a second run without the first one's list did not list the file again"
     case "$third" in *"FILES: ALL PLACED (1 files in 1 groups"*"1 records are no longer in the copy"*) ;; *) said="with the file out of the bucket the run was not done" ;; esac
     [ "$third_code" = 0 ] && [ ! -e "$work/again-files/stored-again.txt" ] || said="with the file out of the bucket the run ended with $third_code, or the list stayed"
     if [ "$said" = ok ]; then
-      echo "FILES: a file whose record is deleted just before its upload is stored again, and the script says so, lists it, leaves it on a second run and is done once it is out of the bucket"
+      echo "FILES: a file whose record is deleted just before its upload is stored again, and the script says so, lists it, knows it on a second run by its record alone and leaves it, and is done once it is out of the bucket"
     else
       fail "FILES: the case of a record deleted just before its file's upload: $said"
     fi

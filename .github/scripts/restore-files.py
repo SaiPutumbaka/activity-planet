@@ -31,7 +31,9 @@ is not held against its row.)
 
 Before anything is uploaded:
 - the copy must call itself the project named (public.project_url()), so the files cannot go to
-  another project than the one whose database is asked;
+  another project than the one whose database is asked; and a database address that itself names
+  a hosted project (the pooler's user name postgres.<ref>, or the host db.<ref>.supabase.co) must
+  name that one, whatever the copy calls itself;
 - the folder must hold as many files a bucket as the backup wrote (file-counts.txt in the
   storage folder, when the backup has one: how many files, and how many of them are not named
   like the litter a computer leaves in a folder that is looked at; that second number must fit
@@ -49,12 +51,20 @@ counted. So is a row the copy has and the data file does not (an upload since th
 after a restore there is none, unless this is not the backup that was restored). The rows are
 looked up again before every call of the CLI. An upload cannot be told to write only where a row
 is, so a file whose row is deleted in the moment between that look and its upload is stored
-again, under a row of its own. The script sees that afterwards (the row under the name is not
-the one it saw, is younger than the run and has no uploader), counts it, writes bucket, name and
-the new row's id to stored-again.txt in the folder it works in and ends with NOT DONE: such a
-file is to be removed from its bucket again. Every later run reads that list, sends no file it
-names and says NOT DONE as long as one of those rows is there; the list goes when none is. A
-file without a row in the data file is left out (it was uploaded while the backup was made, and
+again, under a row of its own. The script sees that afterwards (the row under the name is not the
+one it saw, is younger than the run and has no uploader), counts it, writes bucket, name and the
+new row's id to stored-again.txt in the folder it works in and ends with NOT DONE: such a file is
+to be removed from its bucket again. A later run does not need that list to know such a row: the
+data file has every row's id, a restore keeps the ids and so does an upload over a row, so a row
+under one of the backup's names that has another id was made since the restore. No file is sent
+over such a row. One without an uploader is taken for a file stored again (by a run of this
+script, also one that was stopped before its end or that worked in another folder): the run lists
+it and says NOT DONE as long as it is there, and the list goes when none is. (The row alone
+cannot tell such a file from one a person put back by hand without an uploader, as the dashboard
+does; the script says so and names it all the same.) One with an uploader is somebody's own
+upload under the same name: it is counted with the rows the backup does not have. (A data file
+without the id column: then the list of an earlier run is all that tells such a row.) A file
+without a row in the data file is left out (it was uploaded while the backup was made, and
 nothing in the data points at it); a row without a file is counted and said. A file whose name
 the CLI cannot send as it is (it puts the name into the address unchanged: ? # % or a backslash,
 a control character, a space at the end) is left out and counted. A file counts as placed when
@@ -118,7 +128,7 @@ AGAIN = "stored-again.txt"
 COLOURS = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # Files a computer puts into a folder that is looked at: no object of the backup unless a row
 # names one.
-LITTER = re.compile(r"(?:^|/)(?:\.DS_Store|Thumbs\.db|desktop\.ini|\._[^/]*)$")
+LITTER = re.compile(r"(?:^|/)(?:\.DS_Store|Thumbs\.db|desktop\.ini|\._[^/]*)\Z")
 # A data file as `supabase db dump --data-only --use-copy` writes it: a block a table, one row a
 # line, a tab between fields, a line of \. at the end.
 BLOCK = re.compile(rb'^COPY "((?:[^"]|"")+)"\."((?:[^"]|"")+)" \((.*)\) FROM stdin;\n$')
@@ -198,9 +208,10 @@ def said(meta, key):
 
 
 def backed_up(path):
-    """({bucket: {name: (type, cache setting, size, uploader)}} as the backup's data file has the
-    rows of storage.objects, and {bucket: how many rows of older versions and the like}, which
-    are in no bucket's names); (None, {}) when it has no block of the table."""
+    """({bucket: {name: (type, cache setting, size, uploader, id)}} as the backup's data file has
+    the rows of storage.objects, the id None when the block has no such column, and {bucket: how
+    many rows of older versions and the like}, which are in no bucket's names); (None, {}) when
+    it has no block of the table."""
     found, kept = None, {}
     with open(path, "rb") as f:
         for line in f:
@@ -243,7 +254,8 @@ def backed_up(path):
                     stop(UNREADABLE, 1)
                 owners = (plain(fields[at[c]]) for c in ("owner_id", "owner") if c in at)
                 owner = next((v for v in owners if v is not None), "")
-                found.setdefault(bucket or "", {})[name or ""] = (said(meta, "mimetype"), said(meta, "cacheControl"), said(meta, "size"), owner)
+                ident = plain(fields[at["id"]]) if "id" in at else None
+                found.setdefault(bucket or "", {})[name or ""] = (said(meta, "mimetype"), said(meta, "cacheControl"), said(meta, "size"), owner, ident)
             if not ended:
                 stop(UNREADABLE, 1)
     return found, kept
@@ -264,6 +276,22 @@ def target_of(where):
         ref = other[len("--project-ref=") :] if other.startswith("--project-ref=") else None
     if ref is not None and re.fullmatch(r"[a-z0-9]{10,40}", ref):
         return ref, ["--linked", "--project-ref", ref]
+    return None
+
+
+def ref_in(address):
+    """The hosted project a database address names by itself: the pooler's user name
+    (postgres.<ref>) or the direct host (db.<ref>.supabase.co), in an address or in psql's
+    key=value words; None for an address that names none (a local one, a service name)."""
+    for form in (
+        r"//postgres\.([a-z0-9]+)[:@]",
+        r"(?:^|[\s?&])user=postgres\.([a-z0-9]+)(?:[\s&]|$)",
+        r"[/@]db\.([a-z0-9]+)\.supabase\.co(?:[:/?]|$)",
+        r"(?:^|[\s?&])host=db\.([a-z0-9]+)\.supabase\.co(?:[\s&]|$)",
+    ):
+        found = re.search(form, address)
+        if found:
+            return found.group(1)
     return None
 
 
@@ -310,6 +338,15 @@ def listed_again(path):
     except FileNotFoundError:
         pass
     return found
+
+
+def list_again(path, rows):
+    """Writes the list (see AGAIN); takes it away when there is nothing to list."""
+    if rows:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("".join("%s\t%s\t%s\n" % (key[0], key[1], row) for key, row in sorted(rows.items())))
+    elif os.path.lexists(path):
+        os.remove(path)
 
 
 def one_letter(root):
@@ -511,7 +548,11 @@ def main():
     if not os.path.isdir(work):
         stop("FILES: the folder given with --work is not there")
 
-    # The database that is asked and the project the CLI uploads to must be one and the same.
+    # The database that is asked and the project the CLI uploads to must be one and the same: by
+    # the address's own words where it has some, and by what the database calls itself.
+    named = ref_in(url)
+    if project != "local" and named is not None and named != project:
+        stop("FILES: the database address names the project %s, and the files would go to the project %s. Nothing was uploaded: the address and the ref must be the same project's." % (named, project))
     called = ask(
         url,
         "select encode(convert_to(coalesce(public.project_url(), ''), 'utf8'), 'hex')",
@@ -543,7 +584,12 @@ def main():
     if versions:
         stop("FILES: NOTHING PLACED: a bucket keeps older versions of its objects, or deletions as records: %s. The backup holds one file a name, and neither it nor this script puts versions back." % "; ".join(versions), 1)
     wrote = counts_of(root)
-    earlier = listed_again(os.path.join(work, AGAIN))
+    # What an earlier run listed as stored again, as far as it is still so: the row is there, with
+    # that id. The list is put right at once, so that a run that stops below leaves no stale one.
+    noted = listed_again(os.path.join(work, AGAIN))
+    earlier = dict((key, row) for key, row in noted.items() if key[1] in live.get(key[0], {}) and live[key[0]][key[1]].id == row)
+    if earlier != noted:
+        list_again(os.path.join(work, AGAIN), earlier)
     plan, groups, no_file, no_record, odd, gone, beyond, kept, unlike, unlisted = {}, {}, {}, {}, {}, {}, {}, {}, [], []
     for bucket in buckets:
         known = backed.get(bucket, {})
@@ -566,12 +612,17 @@ def main():
         if wrote is not None and bucket not in wrote and known:
             unlisted.append("%s has %d records and is not among the buckets whose files the backup copied" % (shown(bucket), len(known)))
         both, there = have & set(known), set(live.get(bucket, {}))
-        # A file an earlier run stored again (see above), whose row is still there: not sent.
-        kept[bucket] = set(n for n in both & there if earlier.get((bucket, n)) == live[bucket][n].id)
-        plan[bucket] = sorted(n for n in (both & there) - kept[bucket] if sendable(n) and carried(known[n][0]) and carried(known[n][1]))
-        odd[bucket] = len(both & there) - len(kept[bucket]) - len(plan[bucket])
-        gone[bucket] = len(both - there)
-        beyond[bucket] = len(there - set(known))
+        # A row under one of the backup's names that is not the backup's own (see above): it has
+        # another id than the data file's row. No file is sent over it. Without an uploader it is
+        # a file stored again, and so is what an earlier run's list names; with one it is
+        # somebody's upload, which the backup does not have, in the place of a row it had.
+        swapped = set(n for n in both & there if known[n][4] is not None and live[bucket][n].id != known[n][4])
+        kept[bucket] = dict((n, live[bucket][n].id) for n in both & there if earlier.get((bucket, n)) == live[bucket][n].id or (n in swapped and not live[bucket][n].record[3]))
+        theirs = swapped - set(kept[bucket])
+        plan[bucket] = sorted(n for n in (both & there) - set(kept[bucket]) - theirs if sendable(n) and carried(known[n][0]) and carried(known[n][1]))
+        odd[bucket] = len(both & there) - len(kept[bucket]) - len(theirs) - len(plan[bucket])
+        gone[bucket] = len(both - there) + len(theirs)
+        beyond[bucket] = len(there - set(known)) + len(theirs)
         no_file[bucket] = len(set(known) - have)
         no_record[bucket] = len(have - set(known))
         for name in plan[bucket]:
@@ -628,12 +679,12 @@ def main():
         lost = set(n for n in sent if n not in now)
         other = set(n for n in sent if n in now and now[n].id != ident[n][0])
         again = set(n for n in other if now[n].made and not now[n].record[3])
-        still = set(n for n in kept[bucket] if n in now and now[n].id == earlier[(bucket, n)])
+        still = set(n for n in kept[bucket] if n in now and now[n].id == kept[bucket][n])
         want = sent - lost - other
         got = set(n for n in want if now[n].written and now[n].version != ident[n][1])
         total += len(want)
         sets.update((bucket,) + known[name][:2] for name in want)
-        gone[bucket] += len(lost) + len(kept[bucket] - still)
+        gone[bucket] += len(lost) + len(set(kept[bucket]) - still)
         back.update(((bucket, name), now[name].id) for name in again | still)
         if want:
             line = "FILES %s: %d of %d placed" % (shown(bucket), len(got), len(want))
@@ -675,7 +726,7 @@ def main():
         if again:
             line += "; %d were stored again although their record was deleted in the copy while this ran" % len(again)
         if still:
-            line += "; %d that an earlier run stored again are still in the bucket" % len(still)
+            line += "; %d that were stored again before this run are still in the bucket" % len(still)
         if beyond[bucket]:
             line += "; %d records of the copy are not in the backup's data file" % beyond[bucket]
         if odd[bucket]:
@@ -685,13 +736,9 @@ def main():
     # The list of such files: this run's buckets as they are now, another bucket's lines as they were.
     keep = dict((key, row) for key, row in earlier.items() if key[0] not in buckets)
     keep.update(back)
-    if keep:
-        with open(os.path.join(work, AGAIN), "w", encoding="utf-8") as f:
-            f.write("".join("%s\t%s\t%s\n" % (key[0], key[1], row) for key, row in sorted(keep.items())))
-    elif earlier:
-        os.remove(os.path.join(work, AGAIN))
+    list_again(os.path.join(work, AGAIN), keep)
     if back:
-        problems.append("%d files are in their bucket although their record was deleted in the copy while this script ran: remove them from the bucket and run this again (%s, in the folder this script works in, lists them)" % (len(back), AGAIN))
+        problems.append("%d files are in their bucket although their record was deleted in the copy: an upload without an uploader stored them again since, under a record of its own. An upload of this script does that when it comes right after the deletion, in this run or an earlier one: then remove them from the bucket and run this again. A file that somebody put back by hand since the restore is right as it is, and is named here all the same. (%s, in the folder this script works in, lists them)" % (len(back), AGAIN))
     if turned:
         problems.append("%d files were refused by the project (the lines above say why; running again does not change that)" % turned)
     if late:
