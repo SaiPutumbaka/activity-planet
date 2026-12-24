@@ -614,10 +614,13 @@ def main():
         both, there = have & set(known), set(live.get(bucket, {}))
         # A row under one of the backup's names that is not the backup's own (see above): it has
         # another id than the data file's row. No file is sent over it. Without an uploader it is
-        # a file stored again, and so is what an earlier run's list names; with one it is
-        # somebody's upload, which the backup does not have, in the place of a row it had.
+        # a file stored again; with one it is somebody's upload, which the backup does not have,
+        # in the place of a row it had. An earlier run's list is asked only where the data file
+        # has no id: a list left by the run of another backup must not speak against this one's
+        # own rows.
         swapped = set(n for n in both & there if known[n][4] is not None and live[bucket][n].id != known[n][4])
-        kept[bucket] = dict((n, live[bucket][n].id) for n in both & there if earlier.get((bucket, n)) == live[bucket][n].id or (n in swapped and not live[bucket][n].record[3]))
+        told = set(n for n in both & there if known[n][4] is None and earlier.get((bucket, n)) == live[bucket][n].id)
+        kept[bucket] = dict((n, live[bucket][n].id) for n in told | set(n for n in swapped if not live[bucket][n].record[3]))
         theirs = swapped - set(kept[bucket])
         plan[bucket] = sorted(n for n in (both & there) - set(kept[bucket]) - theirs if sendable(n) and carried(known[n][0]) and carried(known[n][1]))
         odd[bucket] = len(both & there) - len(kept[bucket]) - len(theirs) - len(plan[bucket])

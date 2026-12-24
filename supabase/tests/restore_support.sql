@@ -52,7 +52,8 @@
 --     them, and the check names it as a problem; a copy whose first repair
 --     leaves such an object waiting is marked all the same, and stays marked
 --     once the object is made; so is a copy whose only restore work is a job
---     that cannot be scheduled.
+--     that cannot be scheduled, a privilege that cannot be given or a policy
+--     whose statement fails.
 --   6 Lists that must follow the code: every *_secret a function reads from
 --     the vault is one the repair makes; the image columns set_project_url
 --     moves are exactly the ones with the image guard's trigger.
@@ -724,12 +725,14 @@ begin
   -- The repaired copy keeps the row its backup made, and a second repair leaves the mark. What
   -- the copy lacks and no repair makes (here: one table fewer than saved) is known from the row
   -- alone: the nightly rewrite must not erase it, or the check would compare the copy with itself.
-  -- (The row's migrations are emptied with it: accepting the copy below must write every column.)
+  -- (The row's four lists are emptied with it, which the check has nothing against: accepting
+  -- the copy below must write every column.)
   if (select restored_at from private.restore_extras where id = 1) is distinct from v_mark then
     raise exception 'FAIL 3 a second repair changed the mark of a restored copy';
   end if;
   update private.restore_extras
-     set expect = jsonb_set(expect, '{tables}', to_jsonb((expect ->> 'tables')::integer + 1)), migrations = '[]'::jsonb
+     set expect = jsonb_set(expect, '{tables}', to_jsonb((expect ->> 'tables')::integer + 1)),
+         objects = '[]'::jsonb, acls = '[]'::jsonb, jobs = '[]'::jsonb, migrations = '[]'::jsonb
    where id = 1;
   v_r := private.restore_extras_refresh();
   if pg_temp.b(v_r, 'kept') is not true or v_r ->> 'why' is distinct from 'restored_copy'
@@ -965,6 +968,14 @@ begin
        or not pg_temp.has_problem(v_r, '1 saved migration versions are not recorded here') then
       raise exception 'FAIL 4 the check does not say that one saved version is not recorded: %', v_r -> 'problems';
     end if;
+    -- (The jobs come after the history: with one of them gone too, the next run makes it.)
+    if to_regclass('cron.job') is not null then
+      perform cron.unschedule('restore-extras-refresh');
+      v_r := private.restore_repair();
+      if v_r ->> 'history_error' is distinct from '23514' or pg_temp.n(v_r, 'jobs_made') <> 1 then
+        raise exception 'FAIL 4 a history that cannot be written kept a job from being made: %', v_r - 'saved_at';
+      end if;
+    end if;
     execute 'alter table supabase_migrations.schema_migrations drop constraint rs_no_history';
     v_r := private.restore_repair();
     if pg_temp.n(v_r, 'migrations_recorded') <> 1 or v_r ->> 'history_error' is not null
@@ -1009,6 +1020,15 @@ begin
      or pg_temp.b(v_r, 'restored_copy') is not true or (select restored_at from private.restore_extras where id = 1) is null then
     raise exception 'FAIL 4 a copy on which no secret could be made is not marked as a restored copy: %', v_r - 'saved_at';
   end if;
+  -- (The history comes after the secrets: a version gone from it is recorded all the same. In a
+  -- run of its own, for a recorded version marks the copy too and would hide the case above.)
+  if v_ver is not null then
+    execute 'delete from supabase_migrations.schema_migrations where version = $1' using v_ver;
+    v_r := private.restore_repair();
+    if pg_temp.n(v_r, 'migrations_recorded') <> 1 or jsonb_array_length(v_r -> 'secrets_failed') <> 9 then
+      raise exception 'FAIL 4 secrets that could not be made kept a version from being recorded: %', v_r - 'saved_at';
+    end if;
+  end if;
   -- The list as it is again, the job out of the row, the mark off: the next run makes the nine.
   execute v_def;
   update private.restore_extras set jobs = (select v from rs_state where k = 'jobs'), restored_at = null where id = 1;
@@ -1031,6 +1051,7 @@ declare
   v_broken  jsonb;
   v_o       jsonb;
   v_r       jsonb;
+  v_kind    text;
 begin
   select o into v_o from jsonb_array_elements(v_objects) o
    where o ->> 'kind' = 'policy' and o ->> 'name' = 'chat_images_insert';
@@ -1122,34 +1143,49 @@ begin
   end if;
 
   -- What cannot be made is restore work whatever the reason, not only for want of a table: a
-  -- copy that was never repaired and whose one saved job cannot be scheduled is marked too.
-  -- (The job leaves the row again by hand, and the mark with it; the next run then has nothing
+  -- copy that was never repaired is marked too when its one piece of restore work is a job that
+  -- cannot be scheduled, a privilege that cannot be given or a policy whose statement fails.
+  -- (The entry leaves the row again by hand, and the mark with it; the next run then has nothing
   -- waiting, and the row is rewritten.)
-  update private.restore_extras
-     set jobs = jobs || jsonb_build_array(jsonb_build_object('name', 'rs-no-such-schedule', 'schedule', 'every now and then',
-                                                             'command', 'select 1', 'active', true))
-   where id = 1;
-  delete from vault.secrets s where s.name in (select g.name from private.restore_generated_secrets() g);
-  v_r := private.restore_repair();
-  if pg_temp.n(v_r, 'tables_missing') <> 0 or jsonb_array_length(v_r -> 'not_made') <> 1
-     or not exists (select 1 from jsonb_array_elements_text(v_r -> 'not_made') x
-                     where x ~ '^job rs-no-such-schedule: [0-9A-Z]{5}$')
-     or pg_temp.n(v_r, 'secrets_made') <> 9
-     or (pg_temp.n(v_r, 'policies_made') + pg_temp.n(v_r, 'triggers_made') + pg_temp.n(v_r, 'privileges_set')
-         + pg_temp.n(v_r, 'jobs_made') + pg_temp.n(v_r, 'migrations_recorded')) <> 0 then
-    raise exception 'FAIL 5 setup: the job that cannot be scheduled was not the repair''s only work besides the secrets: %', v_r - 'saved_at';
-  end if;
-  if pg_temp.b(v_r, 'restored_copy') is not true or (select restored_at from private.restore_extras where id = 1) is null then
-    raise exception 'FAIL 5 a copy whose only restore work is a job that cannot be scheduled is not marked: %', v_r - 'saved_at';
-  end if;
-  update private.restore_extras set jobs = (select v from rs_state where k = 'jobs'), restored_at = null where id = 1;
-  v_r := private.restore_repair();
-  if jsonb_array_length(v_r -> 'not_made') <> 0 or pg_temp.b(v_r, 'restored_copy') is not false
-     or (select jsonb_array_length(pending) from private.restore_extras where id = 1) is distinct from 0
-     or pg_temp.b(private.restore_extras_refresh(), 'kept') is not false
-     or (private.restore_check() ->> 'ok')::boolean is not true then
-    raise exception 'FAIL 5 not back to a healthy database after the job that cannot be scheduled: %', v_r - 'saved_at';
-  end if;
+  foreach v_kind in array array['job', 'privileges', 'policy'] loop
+    update private.restore_extras
+       set jobs = jobs || case when v_kind <> 'job' then '[]'::jsonb else jsonb_build_array(
+             jsonb_build_object('name', 'rs-no-such-schedule', 'schedule', 'every now and then',
+                                'command', 'select 1', 'active', true)) end,
+           acls = acls || case when v_kind <> 'privileges' then '[]'::jsonb else jsonb_build_array(
+             jsonb_build_object('k', 'f', 'o', 'public.set_project_url(text)',
+                                'a', jsonb_build_object('rs_no_such_role', 'EXECUTE'))) end,
+           objects = objects || case when v_kind <> 'policy' then '[]'::jsonb else jsonb_build_array(
+             jsonb_build_object('kind', 'policy', 'schema', 'storage', 'table', 'objects', 'name', 'rs_p',
+                                'sql', 'create policy rs_p on storage.objects for select to public using (rs_no_such_schema.nope())')) end
+     where id = 1;
+    delete from vault.secrets s where s.name in (select g.name from private.restore_generated_secrets() g);
+    v_r := private.restore_repair();
+    if pg_temp.n(v_r, 'tables_missing') <> 0 or jsonb_array_length(v_r -> 'not_made') <> 1
+       or not exists (select 1 from jsonb_array_elements_text(v_r -> 'not_made') x
+                       where x like v_kind || ' %'
+                         and x ~ '^(job rs-no-such-schedule: [0-9A-Z]{5}|privileges of f public[.]set_project_url[(]text[)]: 42704|policy rs_p on storage[.]objects: 3F000)$')
+       or pg_temp.n(v_r, 'secrets_made') <> 9
+       or (pg_temp.n(v_r, 'policies_made') + pg_temp.n(v_r, 'triggers_made') + pg_temp.n(v_r, 'privileges_set')
+           + pg_temp.n(v_r, 'jobs_made') + pg_temp.n(v_r, 'migrations_recorded')) <> 0 then
+      raise exception 'FAIL 5 setup: the % that cannot be made was not the repair''s only work besides the secrets: %', v_kind, v_r - 'saved_at';
+    end if;
+    if pg_temp.b(v_r, 'restored_copy') is not true or (select restored_at from private.restore_extras where id = 1) is null then
+      raise exception 'FAIL 5 a copy whose only restore work is a % that cannot be made is not marked: %', v_kind, v_r - 'saved_at';
+    end if;
+    update private.restore_extras
+       set jobs = (select v from rs_state where k = 'jobs'), acls = (select v from rs_state where k = 'acls'),
+           objects = v_objects, restored_at = null
+     where id = 1;
+    v_r := private.restore_repair();
+    if jsonb_array_length(v_r -> 'not_made') <> 0 or pg_temp.b(v_r, 'restored_copy') is not false
+       or (select jsonb_array_length(pending) from private.restore_extras where id = 1) is distinct from 0
+       or pg_temp.b(private.restore_extras_refresh(), 'kept') is not false
+       or (private.restore_check() ->> 'ok')::boolean is not true
+       or pg_temp.fp() <> (select v from rs_state where k = 'fp') then
+      raise exception 'FAIL 5 not back to a healthy database after the % that cannot be made: %', v_kind, v_r - 'saved_at';
+    end if;
+  end loop;
 
   -- A missing table alone holds the row and fails the check: nothing else is wrong here, the
   -- saved statement must outlive the nightly run, and the object is made once its table is.
