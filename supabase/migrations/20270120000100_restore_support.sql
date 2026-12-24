@@ -577,14 +577,17 @@ begin
     end if;
   end loop;
 
-  -- 1. Triggers and policies: only the missing ones, each by the statement saved for it. An
-  --    object whose table is not in this database is counted and left (a local stack started
-  --    without Realtime has no realtime.messages); on a hosted project that count must be 0. One
-  --    that cannot be made is kept in pending with the error's code, and the rest go on.
+  -- 1. Triggers and policies: only the missing ones, each by the statement saved for it. One
+  --    that cannot be made is kept in pending with the error's code, and the rest go on. So is
+  --    one whose table is not in this database (counted in tables_missing too): a service of
+  --    the platform makes its own tables a little after it starts (Realtime and
+  --    realtime.messages), and until the object is made the row must not be rewritten from the
+  --    catalogs, or the saved statement would be gone with the next nightly run.
   for v_o in select x.value from jsonb_array_elements(v_row.objects) x loop
     v_rel := to_regclass(format('%I.%I', v_o ->> 'schema', v_o ->> 'table'));
     if v_rel is null then
       v_wait := v_wait + 1;
+      v_bad := v_bad || jsonb_build_array(v_o || jsonb_build_object('error', 'no table'));
     elsif v_o ->> 'kind' = 'policy' and (v_o ->> 'sql') ~ '^create policy ' then
       if not exists (select 1 from pg_catalog.pg_policy p
                       where p.polrelid = v_rel and p.polname = v_o ->> 'name') then
@@ -709,7 +712,7 @@ begin
     'jobs_made', v_jobs, 'cron_jobs', v_cron);
 end $$;
 comment on function private.restore_repair() is
-  'Migration 87, migration owner only, run right after a restore, in the same transaction (docs/ops/backup-restore.md): sets the privileges on everything in public and private back to the saved ones, makes the triggers and policies of private.restore_extras that are missing, the generated vault secrets that are missing or unreadable, records the saved migration versions as applied and schedules the saved pg_cron jobs that are not here. Makes nothing that exists. Returns counts and names, never a secret: {restored_copy, saved_at, privileges_set, privileges_not_here, policies_made, triggers_made, tables_missing, not_made, secrets_made, secrets_failed, migrations_recorded, history_error, jobs_made, cron_jobs}. What it could not make or set is named in not_made with the error''s code and kept in pending for the next run; a secret or the history that could not be written is named in secrets_failed or history_error and the rest still goes on. Then run private.restore_check().';
+  'Migration 87, migration owner only, run right after a restore, in the same transaction (docs/ops/backup-restore.md): sets the privileges on everything in public and private back to the saved ones, makes the triggers and policies of private.restore_extras that are missing, the generated vault secrets that are missing or unreadable, records the saved migration versions as applied and schedules the saved pg_cron jobs that are not here. Makes nothing that exists. Returns counts and names, never a secret: {restored_copy, saved_at, privileges_set, privileges_not_here, policies_made, triggers_made, tables_missing, not_made, secrets_made, secrets_failed, migrations_recorded, history_error, jobs_made, cron_jobs}. What it could not make or set is named in not_made with the error''s code (no table: its table is not in this database yet) and kept in pending for the next run; a secret or the history that could not be written is named in secrets_failed or history_error and the rest still goes on. Then run private.restore_check().';
 
 -- Does this database have everything the saved row describes? problems names what it lacks:
 -- privileges that differ, objects, secrets and jobs (by name), unrecorded migrations (a number)
@@ -762,8 +765,10 @@ begin
   for v_o in select x.value from jsonb_array_elements(v_row.objects) x loop
     v_rel := to_regclass(format('%I.%I', v_o ->> 'schema', v_o ->> 'table'));
     if v_rel is null then
-      v_note := v_note || format('no table %s.%s here, so %s %s was not made', v_o ->> 'schema', v_o ->> 'table',
-                                 v_o ->> 'kind', v_o ->> 'name');
+      -- A problem, not a note: the object is not there, whatever the reason. The repair makes it
+      -- on its next run, once the table is.
+      v_bad := v_bad || format('no table %s.%s here, so %s %s is not made (private.restore_repair() again once the table is there)',
+                               v_o ->> 'schema', v_o ->> 'table', v_o ->> 'kind', v_o ->> 'name');
     elsif v_o ->> 'kind' = 'policy' then
       if not exists (select 1 from pg_catalog.pg_policy p where p.polrelid = v_rel and p.polname = v_o ->> 'name') then
         v_bad := v_bad || format('missing policy %s on %s.%s', v_o ->> 'name', v_o ->> 'schema', v_o ->> 'table');
@@ -874,7 +879,7 @@ begin
                             'pending', jsonb_array_length(v_row.pending));
 end $$;
 comment on function private.restore_check() is
-  'Migration 87, migration owner only: compares this database with private.restore_extras. Returns {ok, problems, notes, saved_at, unrepaired, pending}: problems names the number of objects whose privileges differ from the saved ones (and the first five), each missing trigger, policy, generated vault secret or extension, the number of scheduled jobs that are missing or differ (and the first five), the number of unrecorded migrations and each count that is lower than saved; notes lists each count that is higher, what could not be made because its table is not in this database, what a person gives again (import_feed_url, the GitHub token, Eventbrite connections), the address in meta.project_url and, when this database is not production, which project is. Names and counts only.';
+  'Migration 87, migration owner only: compares this database with private.restore_extras. Returns {ok, problems, notes, saved_at, unrepaired, pending}: problems names the number of objects whose privileges differ from the saved ones (and the first five), each missing trigger, policy, generated vault secret or extension, each saved trigger or policy whose table is not here, the number of scheduled jobs that are missing or differ (and the first five), the number of unrecorded migrations and each count that is lower than saved; notes lists each count that is higher, what a person gives again (import_feed_url, the GitHub token, Eventbrite connections), the address in meta.project_url and, when this database is not production, which project is. Names and counts only.';
 
 -- ---------------------------------------------------------------------------
 -- 3. Image links move with the project address

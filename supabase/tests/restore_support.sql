@@ -35,7 +35,8 @@
 --   5 An object that cannot be made, privileges that cannot be set and a job
 --     that cannot be scheduled are named, kept as pending and tried again on
 --     the next run; while one is pending the row is not rewritten; an object
---     whose table is not here is counted, not failed.
+--     whose table is not here is one of them, and the check names it as a
+--     problem.
 --   6 Lists that must follow the code: every *_secret a function reads from
 --     the vault is one the repair makes; the image columns set_project_url
 --     moves are exactly the ones with the image guard's trigger.
@@ -805,7 +806,9 @@ begin
   v_r := private.restore_repair();
   if pg_temp.n(v_r, 'policies_made') <> 0 or pg_temp.n(v_r, 'tables_missing') <> 1
      or pg_temp.n(v_r, 'privileges_set') <> 0 or pg_temp.n(v_r, 'privileges_not_here') <> 1
-     or pg_temp.n(v_r, 'jobs_made') <> 0 or jsonb_array_length(v_r -> 'not_made') <> 4
+     or pg_temp.n(v_r, 'jobs_made') <> 0 or jsonb_array_length(v_r -> 'not_made') <> 5
+     or not exists (select 1 from jsonb_array_elements_text(v_r -> 'not_made') x
+                     where x = 'policy rs_p on storage.rs_no_such_table: no table')
      or not exists (select 1 from jsonb_array_elements_text(v_r -> 'not_made') x
                      where x ~ '^job rs-no-such-schedule: [0-9A-Z]{5}$')
      or exists (select 1 from cron.job j where j.jobname = 'rs-no-such-schedule')
@@ -815,7 +818,7 @@ begin
                      where x = 'view rs_view on storage.objects: not a policy or a trigger')
      or not exists (select 1 from jsonb_array_elements_text(v_r -> 'not_made') x
                      where x = 'privileges of f public.set_project_url(text): 42704')
-     or (select jsonb_array_length(pending) from private.restore_extras where id = 1) is distinct from 4 then
+     or (select jsonb_array_length(pending) from private.restore_extras where id = 1) is distinct from 5 then
     raise exception 'FAIL 5 what cannot be made or set is not reported and kept: %', v_r - 'saved_at';
   end if;
   -- The grant that could be given went with the one that could not: all of an object or none.
@@ -828,14 +831,14 @@ begin
     raise exception 'FAIL 5 the row was rewritten while an object is pending: %', v_r;
   end if;
   v_r := private.restore_check();
-  if pg_temp.b(v_r, 'ok') is not false or pg_temp.n(v_r, 'pending') <> 4
+  if pg_temp.b(v_r, 'ok') is not false or pg_temp.n(v_r, 'pending') <> 5
      or not pg_temp.has_problem(v_r, '1 scheduled jobs are missing or differ from the saved ones (rs-no-such-schedule)')
      or not pg_temp.has_problem(v_r, 'privileges differ from the saved ones on 1 objects (f public.set_project_url(text))')
      or not exists (select 1 from jsonb_array_elements_text(v_r -> 'notes') x
                      where x = '1 objects the row holds privileges for are not here')
      or not pg_temp.has_problem(v_r, 'missing policy chat_images_insert on storage.objects')
-     or not exists (select 1 from jsonb_array_elements_text(v_r -> 'notes') x
-                     where x = 'no table storage.rs_no_such_table here, so policy rs_p was not made') then
+     or not pg_temp.has_problem(v_r, 'no table storage.rs_no_such_table here, so policy rs_p is not made (private.restore_repair() again once the table is there)')
+     or exists (select 1 from jsonb_array_elements_text(v_r -> 'notes') x where x like 'no table %') then
     raise exception 'FAIL 5 the check does not show the pending object and the missing table';
   end if;
 
@@ -853,6 +856,55 @@ begin
   v_r := private.restore_extras_refresh();
   if pg_temp.b(v_r, 'kept') is not false or (private.restore_check() ->> 'ok')::boolean is not true then
     raise exception 'FAIL 5 not back to a healthy database';
+  end if;
+
+  -- A missing table alone holds the row and fails the check: nothing else is wrong here, the
+  -- saved statement must outlive the nightly run, and the object is made once its table is.
+  update private.restore_extras
+     set objects = objects || jsonb_build_array(
+           jsonb_build_object('kind', 'policy', 'schema', 'storage', 'table', 'rs_late_table', 'name', 'rs_late',
+                              'sql', 'create policy rs_late on storage.rs_late_table for select to public using (true)'))
+   where id = 1;
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'policies_made') <> 0 or pg_temp.n(v_r, 'tables_missing') <> 1
+     or (v_r -> 'not_made') is distinct from '["policy rs_late on storage.rs_late_table: no table"]'::jsonb
+     or (select jsonb_array_length(pending) from private.restore_extras where id = 1) is distinct from 1 then
+    raise exception 'FAIL 5 a missing table alone is not kept as pending: %', v_r - 'saved_at';
+  end if;
+  v_r := private.restore_extras_refresh();
+  if pg_temp.b(v_r, 'kept') is not true or v_r ->> 'why' is distinct from 'pending'
+     or not exists (select 1 from private.restore_extras e, jsonb_array_elements(e.objects) o
+                     where e.id = 1 and o ->> 'name' = 'rs_late') then
+    raise exception 'FAIL 5 the row forgot an object whose table is not here yet: %', v_r;
+  end if;
+  v_r := private.restore_check();
+  if pg_temp.b(v_r, 'ok') is not false or jsonb_array_length(v_r -> 'problems') <> 1
+     or not pg_temp.has_problem(v_r, 'no table storage.rs_late_table here, so policy rs_late is not made (private.restore_repair() again once the table is there)') then
+    raise exception 'FAIL 5 a missing table alone does not fail the check: %', v_r -> 'problems';
+  end if;
+  begin
+    perform private.become_production(substring(public.project_url() from '^https://([a-z0-9]{20})[.]supabase[.]co$'));
+    raise exception 'FAIL 5 a copy that still waits for a table became production';
+  exception when others then
+    if sqlerrm not like 'private.restore_check() is not ok here:%' then raise; end if;
+  end;
+  -- The table arrives (as the platform's service would make it): the next run makes the object.
+  create table storage.rs_late_table (id integer);
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'policies_made') <> 1 or pg_temp.n(v_r, 'tables_missing') <> 0
+     or jsonb_array_length(v_r -> 'not_made') <> 0
+     or (select jsonb_array_length(pending) from private.restore_extras where id = 1) is distinct from 0
+     or not exists (select 1 from pg_catalog.pg_policy p where p.polrelid = 'storage.rs_late_table'::regclass and p.polname = 'rs_late')
+     or (private.restore_check() ->> 'ok')::boolean is not true then
+    raise exception 'FAIL 5 the object was not made once its table was there: %', v_r - 'saved_at';
+  end if;
+  -- The test's table goes again, and with it its policy: the row is rewritten from the catalogs.
+  drop table storage.rs_late_table;
+  v_r := private.restore_extras_refresh();
+  if pg_temp.b(v_r, 'kept') is not false or (private.restore_check() ->> 'ok')::boolean is not true
+     or exists (select 1 from private.restore_extras e, jsonb_array_elements(e.objects) o
+                 where e.id = 1 and o ->> 'name' = 'rs_late') then
+    raise exception 'FAIL 5 not back to a healthy database after the late table';
   end if;
   insert into rs_lines (line) values ('5 an object that cannot be made: ok');
 end $$;
