@@ -22,7 +22,7 @@ _ap_unhex() { python3 -c 'import binascii, sys; sys.stdout.write(binascii.unhexl
 # dump carries (private.restore_extras, migration 87) is rewritten from the catalogs, so the
 # backup knows the policies, triggers and privileges of this very night.
 ap_dump() {
-  local dir="$1" kept f n
+  local dir="$1" kept f n ro left
   kept=$(ap_q "select 'APQ:' || coalesce(private.restore_extras_refresh() ->> 'kept', 'none') as v") || kept=failed
   case "$kept" in
     false) echo "restore notes rewritten (private.restore_extras)" ;;
@@ -41,11 +41,28 @@ ap_dump() {
   # left out: a new project has them, and none is this repository's.
   n=$(grep -cE '^(GRANT|REVOKE) .* ON PARAMETER ' "$dir/roles.sql" || true)
   sed -i -E 's/^(GRANT|REVOKE) .* ON PARAMETER /-- &/' "$dir/roles.sql"
+  # The data file also holds a COPY for platform tables this project's own role may read and
+  # not write. A restore runs as that role, and such a COPY stops it even with no rows (seen on
+  # Dec 24, 2026, in the third rehearsal: storage.buckets_vectors and storage.vector_indexes,
+  # both empty). A new project gives its role the same rights, so what this project's postgres
+  # role (the one a restore runs as) may not write is left out of the file; rows lost that way
+  # are counted, and warned about.
+  ro=$(ap_q "select 'APQ:' || coalesce(string_agg(n.nspname || '.' || c.relname, ',' order by n.nspname, c.relname), '-') as v from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('auth', 'storage') and case when c.relkind in ('r', 'p') then not has_table_privilege('postgres', c.oid, 'insert') else false end") || ro=
+  [ -n "$ro" ] || { echo "::error::could not list the platform tables this project's role may not write"; return 1; }
+  left=none
+  if [ "$ro" != - ]; then
+    if ! { left=$(python3 .github/scripts/data-file-fit.py drop "$dir/data.sql" "$dir/data.sql.fit" "$ro" 2>&1) && mv "$dir/data.sql.fit" "$dir/data.sql"; }; then
+      echo "::error::could not take the unwritable platform tables out of data.sql: $(printf '%s' "$left" | tail -1 | cut -c1-200)"; return 1
+    fi
+    if printf '%s' "$left" | grep -qE '\(table, [1-9]'; then
+      echo "::warning::data.sql: rows of platform tables that no project role may write are not in the backup: $left"
+    fi
+  fi
   # What a restore depends on: without this row in the data the repair has nothing to work from.
   grep -q '^COPY "private"."restore_extras" ' "$dir/data.sql" \
     || { echo "::error::data.sql does not hold private.restore_extras (migration 87)"; return 1; }
   # Which schemas' rows the data file holds (names and numbers of tables only).
-  echo "Dumps written: $(du -sh "$dir" | cut -f1); roles.sql: $n platform parameter grants left out; data.sql holds rows of $(grep -o '^COPY "[a-z_0-9]*"' "$dir/data.sql" | sort | uniq -c | awk '{printf "%s%s %s tables", sep, $3, $1; sep = ", "}' | tr -d '"')"
+  echo "Dumps written: $(du -sh "$dir" | cut -f1); roles.sql: $n platform parameter grants left out; data.sql: left out as not writable by a project role: $left; it holds rows of $(grep -o '^COPY "[a-z_0-9]*"' "$dir/data.sql" | sort | uniq -c | awk '{printf "%s%s %s tables", sep, $3, $1; sep = ", "}' | tr -d '"')"
 }
 
 # ap_dump_internal <file>: the schema of auth, storage and realtime as the linked project has it.
@@ -131,11 +148,12 @@ ap_restore_check() (
   # then have a table or a column the local ones lack, and the data file's COPY of it would stop
   # the restore. Those tables are the platform's; a new project is never older than the one a
   # backup came from. So for this check only, the platform's tables in the data file are fitted
-  # to what the local stack has (restore-local-data.py), and what was left out is named.
-  _ap_local "select 'c', n.nspname, c.relname, a.attname from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('auth', 'storage') and c.relkind in ('r', 'p') and a.attnum > 0 and not a.attisdropped union all select 's', n.nspname, c.relname, '' from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('auth', 'storage') and c.relkind = 'S'" \
+  # to what the local stack has and its role may write (data-file-fit.py), and what was left
+  # out is named.
+  _ap_local "select 'c', n.nspname, c.relname, a.attname from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('auth', 'storage') and c.relkind in ('r', 'p') and a.attnum > 0 and not a.attisdropped and a.attgenerated = '' and has_table_privilege(c.oid, 'insert') union all select 's', n.nspname, c.relname, '' from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('auth', 'storage') and c.relkind = 'S'" \
     | tr '|' '\t' > "$work/local.tsv"
-  if skew=$(python3 "$repo/.github/scripts/restore-local-data.py" "$dir/data.sql" "$work/data.sql" "$work/local.tsv" 2>&1); then
-    [ "$skew" = none ] || echo "::notice::The local stack is older than the project. Left out of this check, in the platform's own schemas: $skew"
+  if skew=$(python3 "$repo/.github/scripts/data-file-fit.py" have "$dir/data.sql" "$work/data.sql" "$work/local.tsv" 2>&1); then
+    [ "$skew" = none ] || echo "::notice::The local stack is older than the project (or its role may write less). Left out of this check, in the platform's own schemas: $skew"
   else
     echo "::error::RESTORE FAIL (the data file could not be fitted to the local stack: $(printf '%s' "$skew" | tail -1 | cut -c1-200))"
     supabase stop --no-backup > /dev/null 2>&1
