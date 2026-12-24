@@ -119,8 +119,10 @@ jobs:
       # --cache-control ... --linked --project-ref <ref>`, and downloads a backup with the same
       # command the other way. The restore check runs both against a local stack only. Here they
       # run against a hosted project, from an empty folder as on a person's computer: what is
-      # stored must carry the type and the cache setting that were sent (one file reads as a PNG
-      # by its first bytes and is sent as a JPEG), and the download must bring the same bytes.
+      # stored must carry the type and the cache setting that were sent, and the download must
+      # bring the same bytes. One file reads as a PNG by its first bytes, a type this bucket
+      # refuses (migration 80 allows application/octet-stream and text/plain): it is stored only
+      # because the type that was sent counts, not the one the CLI would read from the bytes.
       - name: The restore guide's file commands against a hosted project
         env:
           STAGING_TOKEN: ${{ secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN }}
@@ -145,24 +147,26 @@ jobs:
               | jq -r --arg n "$2" '.[] | select(.name == $n) | "\(.metadata.mimetype) \(.metadata.cacheControl) \(.metadata.size)"' || true
           }
           result=pass
+          # The CLI's own words are kept for a failure: they name these two test files only.
+          said="$RUNNER_TEMP/cli-said"
           (cd "$here" && supabase --experimental storage cp -r "$up/$BACKUP_BUCKET" ss:/// \
-            --content-type image/jpeg --cache-control no-cache --linked --project-ref "$STAGING_PROJECT_REF" > /dev/null 2>&1) \
-            || result="the upload failed"
+            --content-type application/octet-stream --cache-control no-cache --linked --project-ref "$STAGING_PROJECT_REF" > "$said" 2>&1) \
+            || result="the upload failed: $(grep -v '^Uploading: ' "$said" | tail -2 | tr '\n' ' ' | cut -c1-300)"
           if [ "$result" = pass ]; then
             one=$(about "selftest/$tag/a folder/" one.bin); two=$(about "selftest/$tag/" two.bin)
-            [ "$one" = "image/jpeg no-cache 520" ] && [ "$two" = "image/jpeg no-cache 1024" ] \
-              || result="a file is not stored with the type, cache setting and size it was sent with"
+            [ "$one" = "application/octet-stream no-cache 520" ] && [ "$two" = "application/octet-stream no-cache 1024" ] \
+              || result="a file is not stored with the type, cache setting and size it was sent with (stored: ${one:-nothing}; ${two:-nothing})"
           fi
           if [ "$result" = pass ]; then
             (cd "$here" && supabase --experimental storage cp -r "ss:///$BACKUP_BUCKET/selftest/$tag" "$back" \
-              --linked --project-ref "$STAGING_PROJECT_REF" > /dev/null 2>&1) \
+              --linked --project-ref "$STAGING_PROJECT_REF" > "$said" 2>&1) \
               && cmp -s "$up/$BACKUP_BUCKET/selftest/$tag/two.bin" "$back/$tag/two.bin" \
               && cmp -s "$up/$BACKUP_BUCKET/selftest/$tag/a folder/one.bin" "$back/$tag/a folder/one.bin" \
               || result="the download failed or did not bring the same bytes"
           fi
           remove_paths "selftest/$tag/a folder/one.bin" "selftest/$tag/two.bin" || true
           left=$({ list_names "selftest/$tag/" || true; } | grep -c . || true)
-          rm -rf "$up" "$back" "$here"
+          rm -rf "$up" "$back" "$here" "$said"
           [ "$result" = pass ] && [ "$left" = 0 ] || { echo "::error::SELFTEST CLI FAIL: $result (objects left under its folder: $left)"; exit 1; }
           echo "SELFTEST CLI PASS: a folder uploaded with a type and a cache setting, read back as sent, downloaded byte for byte and removed"
 
