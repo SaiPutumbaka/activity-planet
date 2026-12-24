@@ -46,7 +46,10 @@ name: Back up production
 #                     (`supabase storage cp -r ... --linked --project-ref`), which the restore
 #                     check can only run against a local stack: two small files of random bytes
 #                     go up under selftest/ with a type and a cache setting, are read back,
-#                     downloaded and removed.
+#                     downloaded and removed. Last it runs the guide's file script itself
+#                     (restore-files.py) against staging, with staging's database address and
+#                     ref, on two such files: the one part of a restore's file step that the
+#                     local check cannot show.
 #   restore_drill     the whole restore check above with STAGING as the source: dumps staging and
 #                     copies its buckets onto the runner, restores, repairs and compares. Nothing
 #                     is encrypted or uploaded, and the runner's copy is deleted at the end. It is
@@ -63,7 +66,7 @@ on:
         type: boolean
         default: false
       storage_selftest:
-        description: "Only check the staging bucket target and the restore guide's file commands with random bytes (any branch; no production access)"
+        description: "Only check the staging bucket target and the restore guide's file commands and file script with random bytes (any branch; no production access)"
         type: boolean
         default: false
       restore_drill:
@@ -123,6 +126,9 @@ jobs:
       # bring the same bytes. One file reads as a PNG by its first bytes, a type this bucket
       # refuses (migration 80 allows application/octet-stream and text/plain): it is stored only
       # because the type that was sent counts, not the one the CLI would read from the bytes.
+      # The cache setting is one neither side falls back to (the CLI sends max-age=3600 when it
+      # is given none, Storage stores no-cache when it gets none), written as --name=value, the
+      # form restore-files.py uses so that a value can never be read as an option.
       - name: The restore guide's file commands against a hosted project
         env:
           STAGING_TOKEN: ${{ secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN }}
@@ -150,11 +156,11 @@ jobs:
           # The CLI's own words are kept for a failure: they name these two test files only.
           said="$RUNNER_TEMP/cli-said"
           (cd "$here" && supabase --experimental storage cp -r "$up/$BACKUP_BUCKET" ss:/// \
-            --content-type application/octet-stream --cache-control no-cache --linked --project-ref "$STAGING_PROJECT_REF" > "$said" 2>&1) \
-            || result="the upload failed: $(grep -v '^Uploading: ' "$said" | tail -2 | tr '\n' ' ' | cut -c1-300)"
+            --content-type=application/octet-stream --cache-control=max-age=31536000 --linked --project-ref "$STAGING_PROJECT_REF" > "$said" 2>&1) \
+            || result="the upload failed: $({ grep -v '^Uploading: ' "$said" || true; } | tail -2 | tr '\n' ' ' | cut -c1-300)"
           if [ "$result" = pass ]; then
             one=$(about "selftest/$tag/a folder/" one.bin); two=$(about "selftest/$tag/" two.bin)
-            [ "$one" = "application/octet-stream no-cache 520" ] && [ "$two" = "application/octet-stream no-cache 1024" ] \
+            [ "$one" = "application/octet-stream max-age=31536000 520" ] && [ "$two" = "application/octet-stream max-age=31536000 1024" ] \
               || result="a file is not stored with the type, cache setting and size it was sent with (stored: ${one:-nothing}; ${two:-nothing})"
           fi
           if [ "$result" = pass ]; then
@@ -165,10 +171,72 @@ jobs:
               || result="the download failed or did not bring the same bytes"
           fi
           remove_paths "selftest/$tag/a folder/one.bin" "selftest/$tag/two.bin" || true
-          left=$({ list_names "selftest/$tag/" || true; } | grep -c . || true)
+          # A listing that fails is not an empty one.
+          if names=$(list_names "selftest/$tag/"); then left=$(printf '%s' "$names" | grep -c . || true); else left=unknown; fi
           rm -rf "$up" "$back" "$here" "$said"
           [ "$result" = pass ] && [ "$left" = 0 ] || { echo "::error::SELFTEST CLI FAIL: $result (objects left under its folder: $left)"; exit 1; }
           echo "SELFTEST CLI PASS: a folder uploaded with a type and a cache setting, read back as sent, downloaded byte for byte and removed"
+      # Step 6 of the restore guide as a whole, against a hosted project: restore-files.py with
+      # the project's database address and `--linked --project-ref`, from an empty folder, on two
+      # files it finds records of (uploaded first, each with a cache setting of its own, so they
+      # are two groups). It must find that the database and the ref are one project, list the
+      # buckets, send each group, see both files as written in the records and read each as it
+      # was before. Without the database password of staging the step says so and passes.
+      - name: The restore guide's file script against a hosted project
+        env:
+          STAGING_TOKEN: ${{ secrets.SUPABASE_STAGING_ACCESS_TOKEN || secrets.SUPABASE_ACCESS_TOKEN }}
+          STAGING_DB_PASSWORD: ${{ secrets.SUPABASE_STAGING_DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          source .github/scripts/backup-staging.sh
+          staging_key
+          if [ -z "${STAGING_DB_PASSWORD:-}" ]; then echo "::warning::SELFTEST SCRIPT not run: no SUPABASE_STAGING_DB_PASSWORD"; exit 0; fi
+          export SUPABASE_ACCESS_TOKEN="$STAGING_TOKEN" SUPABASE_DB_PASSWORD="$STAGING_DB_PASSWORD"
+          # The address of the database, as `supabase link` notes it (no password in it).
+          supabase link --project-ref "$STAGING_PROJECT_REF" > /dev/null 2>&1 || { echo "::error::SELFTEST SCRIPT FAIL: could not link to staging"; exit 1; }
+          url=$(cat supabase/.temp/pooler-url 2> /dev/null || true)
+          [ -n "$url" ] || { echo "::error::SELFTEST SCRIPT FAIL: the link noted no database address"; exit 1; }
+          export PGPASSWORD="$STAGING_DB_PASSWORD"
+          tag="script-$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM"
+          one="$RUNNER_TEMP/script-one"; two="$RUNNER_TEMP/script-two"; all="$RUNNER_TEMP/script-backup"; here="$RUNNER_TEMP/script-here"
+          mkdir -p "$one/$BACKUP_BUCKET/selftest/$tag/a folder" "$two/$BACKUP_BUCKET/selftest/$tag" "$all/storage" "$here"
+          { printf '\x89PNG\r\n\x1a\n'; head -c 700 /dev/urandom; } > "$one/$BACKUP_BUCKET/selftest/$tag/a folder/one.bin"
+          head -c 300 /dev/urandom > "$two/$BACKUP_BUCKET/selftest/$tag/two.bin"
+          cp -R "$one/$BACKUP_BUCKET" "$all/storage/" && cp -R "$two/$BACKUP_BUCKET" "$all/storage/"
+          # first <folder> <cache setting>: the folder's file and its record, as a member's upload left them.
+          first() {
+            (cd "$here" && supabase --experimental storage cp -r "$1/$BACKUP_BUCKET" ss:/// \
+              --content-type=application/octet-stream "--cache-control=$2" --linked --project-ref "$STAGING_PROJECT_REF" > /dev/null 2>&1)
+          }
+          result=pass
+          first "$one" max-age=31536000 && first "$two" no-cache || result="the two files could not be uploaded first"
+          out=""
+          if [ "$result" = pass ]; then
+            # Counts and the bucket's name only; what psql or the CLI say is never shown.
+            out=$(cd "$here" && python3 "$GITHUB_WORKSPACE/.github/scripts/restore-files.py" --buckets "$BACKUP_BUCKET" "$all/storage" "$url" \
+              --linked --project-ref "$STAGING_PROJECT_REF" 2> /dev/null) || result="the script did not end with exit 0"
+            printf '%s\n' "$out" | cut -c1-300
+            case "$out" in
+              *"FILES: ALL PLACED (2 files in 2 groups"*) ;;
+              *) [ "$result" != pass ] || result="the script did not place the 2 files in 2 groups" ;;
+            esac
+          fi
+          if [ "$result" = pass ]; then
+            # The same call with another ref (one that is no project) must upload nothing: the
+            # script stops before it calls the CLI.
+            wrong=$(cd "$here" && python3 "$GITHUB_WORKSPACE/.github/scripts/restore-files.py" --buckets "$BACKUP_BUCKET" "$all/storage" "$url" \
+              --linked --project-ref aaaaaaaaaaaaaaaaaaaa 2> /dev/null) && result="the script ran with another project's ref" || true
+            case "$wrong" in
+              *"does not call itself the project"*"Nothing was uploaded"*) ;;
+              *) [ "$result" != pass ] || result="the script did not refuse another project's ref" ;;
+            esac
+          fi
+          remove_paths "selftest/$tag/a folder/one.bin" "selftest/$tag/two.bin" || true
+          if names=$(list_names "selftest/$tag/"); then left=$(printf '%s' "$names" | grep -c . || true); else left=unknown; fi
+          rm -rf "$one" "$two" "$all" "$here" supabase/.temp
+          [ "$result" = pass ] && [ "$left" = 0 ] || { echo "::error::SELFTEST SCRIPT FAIL: $result (objects left under its folder: $left)"; exit 1; }
+          echo "SELFTEST SCRIPT PASS: restore-files.py placed 2 files in 2 groups in a hosted project, each as its record said, and refused another project's ref"
 
   restore-drill:
     if: inputs.restore_drill == true && inputs.storage_selftest != true

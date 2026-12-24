@@ -91,15 +91,18 @@ ap_dump_internal() {
 # ap_copy_buckets <dir>: every bucket's files as <dir>/<bucket>/<object name>. Storage files are
 # not in a database dump. The number of files must be the number of objects the database lists
 # (counted before and after, since people keep uploading), and one known object must be where the
-# restore guide's upload command expects it. An empty bucket is not an error.
+# restore guide's upload command expects it. An empty bucket is not an error. <dir>/file-counts.txt
+# lists how many files each bucket has here: restore-files.py refuses a folder that holds another
+# number (a backup that was not unpacked completely, or two unpacked into one folder).
 ap_copy_buckets() {
   local dir="$1" b before after got first lo hi
   mkdir -p "$dir"
+  : > "$dir/file-counts.txt"
   for b in $AP_BUCKETS; do
     before=$(ap_q "select 'APQ:' || count(*) as v from storage.objects where bucket_id = '$b' and exists (select 1 from storage.buckets where id = '$b')") || before=
     [ -n "$before" ] || { echo "::error::could not count the objects of bucket $b"; return 1; }
     mkdir -p "$dir/$b"
-    if [ "$before" = 0 ]; then echo "bucket $b: empty"; continue; fi
+    if [ "$before" = 0 ]; then printf '%s\t0\n' "$b" >> "$dir/file-counts.txt"; echo "bucket $b: empty"; continue; fi
     first=$(ap_q "select 'APQ:' || encode(convert_to(min(name), 'utf8'), 'hex') as v from storage.objects where bucket_id = '$b'") || first=
     # The destination is the parent, which exists: the CLI then writes <dir>/<bucket>/<object name>.
     supabase --experimental storage cp -r "ss:///$b" "$dir" --linked > /dev/null 2>&1 \
@@ -116,6 +119,7 @@ ap_copy_buckets() {
         echo "::error::bucket $b was copied in another layout than <bucket>/<object name>"; return 1
       fi
     fi
+    printf '%s\t%s\n' "$b" "$got" >> "$dir/file-counts.txt"
     echo "bucket $b: $got files"
   done
 }
@@ -294,13 +298,25 @@ ap_restore_check() (
   _ap_local "create table private.ap_objects_before as select o.bucket_id, o.name, to_jsonb(o) ->> 'owner' as owner, to_jsonb(o) ->> 'owner_id' as owner_id, o.metadata ->> 'mimetype' as type, o.metadata ->> 'size' as size, o.metadata ->> 'cacheControl' as cache from storage.objects o" > /dev/null \
     || fail "FILES: the copy's object records could not be noted before the upload"
   t0=$(_ap_local "select now()")
-  if placed=$(python3 "$repo/.github/scripts/restore-files.py" --buckets "${AP_BUCKETS// /,}" "$dir/storage" "$AP_LOCAL_URL" --local 2> /dev/null); then
+  # Its note and its links go to a folder of the check's own: $dir is what a backup run encrypts
+  # next.
+  mkdir -p "$work/files" "$work/odd-files"
+  if placed=$(python3 "$repo/.github/scripts/restore-files.py" --buckets "${AP_BUCKETS// /,}" --work "$work/files" "$dir/storage" "$AP_LOCAL_URL" --local 2> /dev/null); then
     printf '%s\n' "$placed"
     # A file uploaded or removed while the backup was being made shows here; the same counts on
     # every run would mean the names of files and records do not meet.
     case "$placed" in
       *"have no file"* | *"have no record"*) echo "::warning::FILES: the backup's files and the data file's records are not the same set (the FILES lines)" ;;
     esac
+    # A second run is what the guide asks for after an upload that stopped. It compares with the
+    # note the first run made, and must say the same.
+    again=$(python3 "$repo/.github/scripts/restore-files.py" --buckets "${AP_BUCKETS// /,}" --work "$work/files" "$dir/storage" "$AP_LOCAL_URL" --local 2> /dev/null) || true
+    if [ "$again" = "$placed" ]; then
+      echo "FILES: a second run says the same"
+    else
+      printf '%s\n' "$again" | cut -c1-300
+      fail "FILES: a second run does not say what the first did (the lines above)"
+    fi
   else
     printf '%s\n' "$placed" | cut -c1-300
     fail "FILES: not every file was placed (the lines above)"
@@ -321,15 +337,22 @@ ap_restore_check() (
   printf '\x89PNG\r\n\x1a\n%s' "not what its record says" > "$odd/odd.jpg"
   size=$(wc -c < "$odd/odd.jpg" | tr -d ' ')
   if _ap_local "insert into storage.objects (bucket_id, name, metadata) values ('chat-images', 'ap-restore-check/odd.jpg', jsonb_build_object('mimetype', 'image/jpeg', 'size', $size, 'cacheControl', 'no-cache'))" > /dev/null; then
+    # The control: the CLI alone must be refused, and for the type. Its words name this test file
+    # only and are not shown.
     alone=accepted
-    supabase --experimental storage cp "$odd/odd.jpg" ss:///chat-images/ap-restore-check/alone.jpg --local > /dev/null 2>&1 || alone=refused
+    said=$(supabase --experimental storage cp "$odd/odd.jpg" ss:///chat-images/ap-restore-check/alone.jpg --local 2>&1) || {
+      case "$said" in *[Mm]ime* | *"not supported"*) alone=refused ;; *) alone="failed another way" ;; esac
+    }
     t1=$(_ap_local "select clock_timestamp()")
-    python3 "$repo/.github/scripts/restore-files.py" --buckets chat-images "$work/odd" "$AP_LOCAL_URL" --local > /dev/null 2>&1 || true
+    python3 "$repo/.github/scripts/restore-files.py" --buckets chat-images --work "$work/odd-files" "$work/odd" "$AP_LOCAL_URL" --local > /dev/null 2>&1 || true
     got=$(_ap_local "select concat_ws(' ', metadata ->> 'mimetype', metadata ->> 'cacheControl', metadata ->> 'size', (updated_at >= '$t1')::text) from storage.objects where bucket_id = 'chat-images' and name = 'ap-restore-check/odd.jpg'" || true)
-    if [ "$got" = "image/jpeg no-cache $size true" ]; then
-      echo "FILES: a file stored as a type its bytes are not goes back as recorded (the CLI alone: $alone)"
-    else
+    if [ "$got" != "image/jpeg no-cache $size true" ]; then
       fail "FILES: a file stored as a type its bytes are not did not go back as recorded (the CLI alone: $alone)"
+    elif [ "$alone" = accepted ]; then
+      fail "FILES: the copy's bucket took a file of a type it does not allow: the bucket's allowed types did not come back"
+    else
+      echo "FILES: a file stored as a type its bytes are not goes back as recorded (the CLI alone: $alone)"
+      [ "$alone" = refused ] || echo "::warning::FILES: the CLI alone was not refused for the file's type but failed another way, so that half of the case proves nothing this time"
     fi
   else
     echo "::warning::FILES: the case of a file stored as a type its bytes are not could not be set up in the local stack; not tested"
