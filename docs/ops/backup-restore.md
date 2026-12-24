@@ -118,6 +118,7 @@ Every backup gets a folder of its own, named by its stamp, so two backups never 
 cd ~/ap-restore
 STAMP=<stamp>                           # for example 20261224T0341Z
 B="$HOME/ap-restore/$STAMP/ap-backup"   # where step 2 unpacks it
+mkdir -p "$STAMP"
 ```
 
 1. Download the backup into `~/ap-restore/$STAMP`:

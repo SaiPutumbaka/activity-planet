@@ -119,16 +119,16 @@ def records_of(rows):
 
 
 def project_of(where):
-    """'local', or the ref of the hosted project <where> sends the CLI to; None for neither."""
-    ref = None
-    for i, word in enumerate(where):
-        if word == "--project-ref" and i + 1 < len(where):
-            ref = where[i + 1]
-        elif word.startswith("--project-ref="):
-            ref = word.split("=", 1)[1]
+    """'local', or the ref of the hosted project <where> sends the CLI to; None when it does not
+    say so in the one plain way (--local alone, or --linked with one --project-ref)."""
+    refs = [where[i + 1] for i, word in enumerate(where[:-1]) if word == "--project-ref"]
+    refs += [word.split("=", 1)[1] for word in where if word.startswith("--project-ref=")]
+    named = sum(1 for word in where if word == "--project-ref" or word.startswith("--project-ref="))
+    if named != len(refs) or len(refs) > 1 or any(word == "--" or word.startswith(("--local=", "--linked=")) for word in where):
+        return None
     if "--local" in where:
-        return None if ref is not None or "--linked" in where else "local"
-    return ref if ref is not None and "--linked" in where and re.fullmatch(r"[a-z0-9]{10,40}", ref) else None
+        return None if refs or "--linked" in where else "local"
+    return refs[0] if refs and "--linked" in where and re.fullmatch(r"[a-z0-9]{10,40}", refs[0]) else None
 
 
 def files_of(folder):
