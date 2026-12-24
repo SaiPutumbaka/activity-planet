@@ -25,3 +25,17 @@ deno.lock
 packages/collector/.cache/
 __pycache__/
 e2e-output/
+
+# A decrypted backup, the private key that opens it, and what a restore writes next to them
+# (docs/ops/backup-restore.md). A restore is done in a folder outside this checkout; these
+# lines are the second lock, because this repository is public.
+ap-backup/
+ap-local/
+ap-restore/
+*.age
+*.key
+part-[0-9][0-9][0-9]
+SHA256SUMS
+20[0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9]Z/
+target.tsv
+data.fit.sql
