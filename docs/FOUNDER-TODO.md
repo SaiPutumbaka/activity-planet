@@ -28,6 +28,7 @@ How to use it: in the Claude that drives your browser, say "Open `https://github
    - Claude opens `https://github.com/SaiPutumbaka/activity-planet/settings/variables/actions`, New repository variable, name `BACKUP_AGE_RECIPIENT`.
    - You paste: the `age1...` value (it is public, not a secret).
    - Tell Claude here: Claude runs the first backup with the restore check and reports the result.
+   - While the password manager is open: if you still have the VAPID key pair (web push, set up Nov 8), save it there too. It is the one key no provider can issue again; without it a restored project means every member turns notifications on again (`docs/ops/backup-restore.md`).
 3. **A GitHub token so jobs start on time** (10 minutes).
    - Claude opens `https://github.com/settings/personal-access-tokens/new`: name `activity-planet jobs`, the longest expiry offered, "Only select repositories" with `activity-planet`, Repository permissions, Actions: Read and write. Nothing else. Generate.
    - You enter: your GitHub password or passkey if asked, then copy the token.

@@ -21,7 +21,7 @@ All go to every active moderator and admin (`user_roles`), in the app inbox, by 
 ## 2. Incident or outage
 
 1. Check: the site's `/api/health`, the app, the Supabase dashboard (Project status, Logs: logs on the Free plan last one day, so look now), Vercel deployments, GitHub Actions.
-2. A bad deploy: in Vercel, Deployments, promote the previous deployment (instant rollback). A bad migration: never edit it; write a fix-forward migration and push it through `migrate.yml` (staging first). If data was damaged, restore from backup into a new project (`backup-restore.md`) and copy back only the damaged rows.
+2. A bad deploy: in Vercel, Deployments, promote the previous deployment (instant rollback). A bad migration: never edit it; write a fix-forward migration and push it through `migrate.yml` (staging first). If data was damaged, restore the newest good backup on your own computer (`backup-restore.md`, "Read a backup on your own computer") and copy back only the damaged rows; a new project is for a production project that is lost.
 3. Supabase paused the project (7 idle days on Free): Dashboard, Restore project. `keepalive.yml` should prevent it; check it is still scheduled (section 8).
 4. Tell members if it lasts over an hour or touched their data: a status line on the site's home page, and email only if personal data was affected (section 7).
 5. Write down what happened, when and what you changed, in a dated note in `docs/ops/`.

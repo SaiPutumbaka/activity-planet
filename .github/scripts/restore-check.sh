@@ -7,6 +7,11 @@
 
 AP_BUCKETS="avatars chat-images chat-evidence legal-hold"
 
+# The cache time the app gives the files of a bucket when it uploads them (apps/app/src/lib:
+# one year for the public profile and coach photos, the platform's hour for the rest). The
+# restore guide's upload command gives the same, and so does the check.
+ap_cache_age() { if [ "$1" = avatars ]; then echo 31536000; else echo 3600; fi; }
+
 # ap_q <sql that returns one text value starting with APQ:>: prints what follows the marker, from
 # the linked project.
 ap_q() {
@@ -282,26 +287,34 @@ ap_restore_check() (
   fi
 
   # 5. The files, with the guide's upload command. The copy's storage.objects rows came with the
-  #    data; the upload must fill exactly those (no new object names), and a file read back
-  #    through the public address must be the file that was backed up.
+  #    data; the upload must fill exactly those (no new object names) and leave what each row
+  #    says about its file as the source had it (the type it is served as, its size, and who
+  #    uploaded it; the upload writes the row again). A file read back through the public
+  #    address must be the file that was backed up.
   for _ in $(seq 1 30); do
     [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:54321/storage/v1/status || true)" = 200 ] && break
     sleep 2
   done
+  _ap_local "create table private.ap_objects_before as select o.bucket_id, o.name, to_jsonb(o) ->> 'owner' as owner, to_jsonb(o) ->> 'owner_id' as owner_id, o.metadata ->> 'mimetype' as type, o.metadata ->> 'size' as size, o.metadata ->> 'cacheControl' as cache from storage.objects o" > /dev/null \
+    || fail "FILES: the copy's object records could not be noted before the upload"
   for b in $AP_BUCKETS; do
     files=$(find "$dir/storage/$b" -type f 2> /dev/null | wc -l)
     rows=$(_ap_local "select count(*) from storage.objects where bucket_id = '$b'")
     if [ "$files" = 0 ]; then echo "FILES $b: none to place ($rows objects in the copy)"; continue; fi
     t0=$(_ap_local "select now()")
-    if ! supabase --experimental storage cp -r "$dir/storage/$b" ss:/// --local > /dev/null 2>&1; then
+    if ! supabase --experimental storage cp -r "$dir/storage/$b" ss:/// --cache-control "max-age=$(ap_cache_age "$b")" --local > /dev/null 2>&1; then
       fail "FILES $b: the upload failed"; continue
     fi
     rows2=$(_ap_local "select count(*) from storage.objects where bucket_id = '$b'")
     fresh=$(_ap_local "select count(*) from storage.objects where bucket_id = '$b' and updated_at >= '$t0'")
-    if [ "$rows2" = "$rows" ] && [ "$fresh" = "$files" ]; then
-      echo "FILES $b: $files placed on the $rows objects of the copy"
+    # Of the objects the upload wrote: how many it found in the data file's records, and on how
+    # many of those the type, the size, the uploader or the cache time now reads differently.
+    same=$(_ap_local "select count(*) || ' ' || count(*) filter (where b.type is distinct from o.metadata ->> 'mimetype') || ' ' || count(*) filter (where b.size is distinct from o.metadata ->> 'size') || ' ' || count(*) filter (where b.owner is distinct from to_jsonb(o) ->> 'owner' or b.owner_id is distinct from to_jsonb(o) ->> 'owner_id') || ' ' || count(*) filter (where b.cache is distinct from o.metadata ->> 'cacheControl') from private.ap_objects_before b join storage.objects o on o.bucket_id = b.bucket_id and o.name = b.name where b.bucket_id = '$b' and o.updated_at >= '$t0'" || true)
+    read -r known d_type d_size d_owner d_cache <<< "${same:-? ? ? ? ?}"
+    if [ "$rows2" = "$rows" ] && [ "$fresh" = "$files" ] && [ "$known" = "$files" ] && [ "$d_type" = 0 ] && [ "$d_size" = 0 ] && [ "$d_owner" = 0 ]; then
+      echo "FILES $b: $files placed on the $rows objects of the copy; type, size and uploader of each as recorded; cache time differs on $d_cache"
     else
-      fail "FILES $b: $files files, $fresh objects written, $rows objects before and $rows2 after"
+      fail "FILES $b: $files files, $fresh objects written ($known of them in the data file's records), $rows objects before and $rows2 after; the upload changed the type of $d_type, the size of $d_size, the uploader of $d_owner, the cache time of $d_cache"
     fi
   done
   pre="http://127.0.0.1:54321/storage/v1/object/public/avatars/"
