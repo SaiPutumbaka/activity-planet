@@ -159,6 +159,8 @@ export function pick(obj: unknown, path: string): unknown {
 // is a word of its own (not the end of "saxophone"), and a date, a season ("2026/27") or a time
 // range ("0900-1700") after or without one is none. "Jazz @ Eddies. Doors at 8" names a place: an
 // @ with spaces around it is an address only before a whole domain ("info @ example.de").
+// Line breaks are spaces by now, so a date, a time or a price may follow a number directly
+// ("030 1234567 19:30"): those are set aside first and put back as they were.
 //
 // Only the first SCRUB_MAX characters are read and given back: the callers cut to 280 at most, and
 // one feed with a picture written into its text must not hold up the run. For the same reason a
@@ -188,6 +190,8 @@ const PHONE_LABELLED = new RegExp(
 const PHONE_INTL = /(?:\+|\b00)\d{1,3}[\s./-]?(?:\(0?\d{1,5}\)[\s./-]?)?\d[\d\s./-]{4,}\d/g;
 const PHONE_US = /(?:\(\d{3}\)\s?|\b\d{3}[.-])\d{3}[.-]\d{4}\b/g;
 const PHONE_NATIONAL = /\b0\d{2,5}(?:\s?\/\s?|[\s-])\d{3,}(?:[\s-]\d{1,6})*\b/g;
+/** Five pairs, as in France: 01 23 45 67 89. */
+const PHONE_PAIRS = /\b0[1-9](?:[\s.-]\d{2}){4}\b/g;
 
 const YEAR = "(?:19|20)\\d{2}";
 const DAY = "(?:0?[1-9]|[12]\\d|3[01])";
@@ -199,6 +203,27 @@ const DATE_LIKE = new RegExp(
 );
 
 const digits = (s: string) => s.replace(/\D/g, "").length;
+
+/** Stands for a date, a time or a price while numbers are looked for (a private-use character). */
+const MARK = "\uE000";
+const MARKS = /\uE000/g;
+const HOUR = "(?:[01]?\\d|2[0-4])(?:[:.][0-5]\\d)?";
+const MONTH_NAME =
+  "(?:jan|feb|m[aä]r|mrz|apr|ma[iy]|jun|jul|aug|sep|okt|oct|nov|de[cz])(?:\\p{L}{0,7})(?!\\p{L})";
+const NOT_PHONE = new RegExp(
+  `(?<![\\p{L}\\d+./:-])(?:${[
+    `${YEAR}-${MONTH}-${DAY}(?!\\d)`,
+    `(?:${DAY}[./]${MONTH}|${MONTH}/${DAY})[./](?:${YEAR}|\\d{2})(?![./-]?\\d)`,
+    `${DAY}\\.${MONTH}\\.(?!\\d)`,
+    `${YEAR}\\s?[/-]\\s?(?:${YEAR}|\\d{2})(?![./-]?\\d)`,
+    `${CLOCK}\\s?-\\s?${CLOCK}(?![./-]?\\d)`,
+    `(?:${HOUR}\\s?[-–]\\s?)?${HOUR}\\s?(?:uhr|h|[ap]\\.?m\\.?)(?![\\p{L}\\d])`,
+    "(?:[01]?\\d|2[0-4]):[0-5]\\d(?!\\d)",
+    `${DAY}\\.?\\s${MONTH_NAME}`,
+    "\\d{1,3}(?:[.,]\\d{2})?\\s?(?:[€£$](?!\\d)|(?:eur|euro|usd|gbp)(?!\\p{L}))",
+  ].join("|")})`,
+  "giu",
+);
 
 /**
  * The start of a text (SCRUB_MAX characters, cut at a space where one is close) with email
@@ -217,18 +242,30 @@ export function scrubContacts(whole: string): string {
     return n >= min && n <= 16 && !DATE_LIKE.test(s.trim());
   };
   const phone = (min: number) => (m: string) => (isPhone(m, min) ? " " : m);
-  const out = text
+  const aside: string[] = [];
+  const marked = text
+    .replace(MARKS, "")
     .replace(EMAIL, " ")
     .replace(EMAIL_SPELLED, " ")
     .replace(EMAIL_SPACED, " ")
+    .replace(NOT_PHONE, (m) => {
+      aside.push(m);
+      return MARK;
+    });
+  const back = (s: string) => {
+    let i = 0;
+    return s.replace(MARKS, () => aside[i++] ?? "");
+  };
+  const out = marked
     .replace(PHONE_LABELLED, (m: string, _label: string, number: string) =>
       isPhone(number, 6) ? " " : m,
     )
     .replace(PHONE_INTL, phone(8))
     .replace(PHONE_US, phone(10))
-    .replace(PHONE_NATIONAL, phone(7));
-  if (out === text) return text;
-  return out
+    .replace(PHONE_NATIONAL, phone(7))
+    .replace(PHONE_PAIRS, phone(10));
+  if (back(out) === text) return text;
+  const tidy = out
     .replace(/[ \t]+/g, " ")
     .replace(/\s+([,.;:!?)])/g, "$1")
     .replace(/(?:\(\s*\)|\[\s*\])/g, "")
@@ -239,4 +276,5 @@ export function scrubContacts(whole: string): string {
     .replace(/ *\n */g, "\n")
     .replace(/^[\s,.;:/–—-]+$/, "")
     .trim();
+  return back(tidy);
 }

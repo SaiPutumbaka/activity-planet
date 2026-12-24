@@ -370,7 +370,19 @@ describe("linear-time scans of hostile input", () => {
   });
 
   it("excerpts full of half addresses and numbers", () => {
-    for (const unit of ["a", "a.", "a@", "1 ", "0123 ", "tel ", "+1 ", "a (at) ", "a @ "]) {
+    const halves = ["a", "a.", "a@", "1 ", "0123 ", "tel ", "+1 ", "a (at) ", "a @ "];
+    const dates = [
+      "1.1.",
+      "1/1/",
+      "2026-",
+      "2026/27 ",
+      "0900-",
+      "7:30-",
+      "5-",
+      "5 €",
+      "24 dezember",
+    ];
+    for (const unit of [...halves, ...dates, "\uE000", "01 "]) {
       const text = repeat(unit, 300_000);
       expect(
         time(() => scrubContacts(text)),

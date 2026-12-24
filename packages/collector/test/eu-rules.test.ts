@@ -352,6 +352,52 @@ describe("condition 5: private people", () => {
       expect(scrubContacts(text), text).toBe(text);
   });
 
+  it("a date, a time or a price next to a phone number or an address stays whole", () => {
+    const contacts = [
+      "0151/2345678",
+      "030/123 45 67",
+      "Tel.: 030 1234567",
+      "+49 (0)30 123 45 67",
+      "0049 30 1234567",
+      "+44 20 7946 0958",
+      "+353 1 234 5678",
+      "+1 404 555 0123",
+      "(678) 555-0199",
+      "+33 1.23.45.67.89",
+      "01 23 45 67 89",
+      "info@example.org",
+    ];
+    const kept = [
+      "12.11.2026",
+      "12.11.",
+      "12/5/26",
+      "2026-12-05",
+      "7:30",
+      "10:00-12:00",
+      "19.30 Uhr",
+      "20 Uhr",
+      "5-7 pm",
+      "8 p.m.",
+      "0900-1700",
+      "2026/27",
+      "24. Dezember",
+      "15 €",
+      "15,50 €",
+      "€15",
+      "$15",
+      "Room 101",
+    ];
+    const letters = (s: string) => s.replace(/[^\p{L}\d@]/gu, "");
+    for (const c of contacts)
+      for (const k of kept)
+        for (const text of [`Info ${c} ${k} Doors`, `Info ${k} ${c} Doors`])
+          expect(letters(scrubContacts(text)), text).toBe(letters(`Info ${k} Doors`));
+  });
+
+  it("the character that stands for a date while numbers are looked for cannot be sent in", () => {
+    expect(scrubContacts("Doors \uE000 7:30 030 1234567 \uE000 9 pm")).toBe("Doors 7:30 9 pm");
+  });
+
   it("removes what stands after a label, and the label with it", () => {
     const cases: [string, string][] = [
       ["Tickets at the door. Tel. 0341 1234567", "Tickets at the door."],
