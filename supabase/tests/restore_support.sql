@@ -16,8 +16,8 @@
 -- pass/fail lines only.
 --
 --   1 Static: version; no client role (and not the service role) may run the
---     new functions, set_project_url or read private.restore_extras; the
---     nightly schedule.
+--     new functions, the five rebuilt ones, set_project_url or read
+--     private.restore_extras; the nightly schedule.
 --   2 A healthy database: the row equals what the catalogs hold and lists the
 --     sign-up triggers and the storage and realtime policies, every name with
 --     its schema, the privileges of every table, column and function, and
@@ -43,6 +43,11 @@
 --     the new one and back unchanged (a hub cover whatever its path); a blocked
 --     image's link is cleared, not moved; a bad address is refused; the same
 --     address again moves nothing.
+--   8 Which project is production: one row of meta names it and no function
+--     does; the functions that asked by name follow the row; a malformed or
+--     missing name is no production; become_production takes only this
+--     project's own name, a hosted address and a database the check passes,
+--     and after it this database acts as production and the check says so.
 -- ============================================================================
 begin;
 
@@ -194,7 +199,9 @@ begin
     'private.restore_acl_statements(text, text, text, jsonb, jsonb)',
     'private.restore_is_unrepaired()', 'private.restore_extras_refresh()', 'private.restore_repair()',
     'private.restore_check()', 'private.moved_image_url(text, text, text, boolean)', 'public.set_project_url(text)',
-    'public.clear_foreign_image_urls()'] loop
+    'public.clear_foreign_image_urls()', 'private.is_production()', 'private.become_production(text)',
+    'private.ops_github_dispatch(text, text, jsonb)', 'private.ops_job_start(text)',
+    'public.collector_first_night_dispatch()', 'private.ops_uptime_check()', 'private.ops_starts_status()'] loop
     foreach v_role in array array['anon', 'authenticated', 'service_role'] loop
       if has_function_privilege(v_role, v_fn, 'execute') then
         raise exception 'FAIL 1 % may run %', v_role, v_fn;
@@ -984,6 +991,160 @@ begin
     raise exception 'FAIL 7 the links did not come back unchanged: %', v_r;
   end if;
   insert into rs_lines (line) values ('7 image links move with the address: ok');
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 8. Which project is production
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  v_url   text := public.project_url();
+  v_here  text := substring(public.project_url() from '^https://([a-z0-9]{20})[.]supabase[.]co$');
+  v_ref   text := (select value from public.meta where key = 'production_ref');
+  v_other text := 'zzzzzzzzzzzzzzzzzzzz';
+  v_r     jsonb;
+  v_n     integer;
+  v_t     text;
+  v_state text;
+begin
+  if v_ref is null or v_ref !~ '^[a-z0-9]{20}$' then
+    raise exception 'FAIL 8 meta.production_ref does not name a project';
+  end if;
+  if v_here is null then
+    raise exception 'FAIL 8 this test needs a hosted address in meta.project_url';
+  end if;
+
+  -- The question has one place: no function names a project in its body. (A later migration
+  -- that compares the address with a project's name again fails here.)
+  select count(*) into v_n
+    from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+   where n.nspname in ('public', 'private')
+     and (p.prosrc like '%' || v_ref || '%' or p.prosrc like '%' || v_here || '%');
+  if v_n > 0 then
+    raise exception 'FAIL 8 % functions name a project in their body; they must ask private.is_production()', v_n;
+  end if;
+
+  -- The answer follows the two rows and nothing else.
+  if private.is_production() is distinct from (v_here = v_ref) then
+    raise exception 'FAIL 8 is_production() is wrong for this database';
+  end if;
+  update public.meta set value = v_other where key = 'production_ref';
+  if private.is_production() then
+    raise exception 'FAIL 8 production although another project is named';
+  end if;
+  update public.meta set value = 'https://' || v_other || '.supabase.co' where key = 'project_url';
+  if not private.is_production() then
+    raise exception 'FAIL 8 the named project is not production';
+  end if;
+  -- The functions that asked by name now follow the row: under the other name they take the
+  -- production side (the uptime check gets as far as its own switch, the start as far as its
+  -- argument check), and with the address back they do not.
+  insert into public.meta (key, value) values ('ops_uptime_check', 'off')
+    on conflict (key) do update set value = excluded.value;
+  if private.ops_uptime_check() is distinct from 'off' then
+    raise exception 'FAIL 8 the uptime check does not follow meta.production_ref';
+  end if;
+  begin
+    perform private.ops_github_dispatch('rs_test', 'not a workflow', '{}'::jsonb);
+    raise exception 'FAIL 8 the start did not reach its argument check on production';
+  exception when invalid_parameter_value then null;
+  end;
+  if private.ops_starts_status() ->> 'state' = 'not_production' then
+    raise exception 'FAIL 8 the starts panel does not follow meta.production_ref';
+  end if;
+  update public.meta set value = v_url where key = 'project_url';
+  if private.is_production() or private.ops_uptime_check() is distinct from 'not_production'
+     or private.ops_github_dispatch('rs_test', 'not a workflow', '{}'::jsonb) is not null
+     or private.ops_job_start('verify') is not null or public.collector_first_night_dispatch() is not null
+     or private.ops_starts_status() ->> 'state' is distinct from 'not_production' then
+    raise exception 'FAIL 8 a database that is not production acts as production';
+  end if;
+  -- Malformed or missing: not production, even when the address says the same thing.
+  update public.meta set value = 'Not-A-Project' where key = 'production_ref';
+  update public.meta set value = 'https://Not-A-Project.supabase.co' where key = 'project_url';
+  if private.is_production() then
+    raise exception 'FAIL 8 a malformed name counts';
+  end if;
+  update public.meta set value = v_url where key = 'project_url';
+  delete from public.meta where key = 'production_ref';
+  if private.is_production() then
+    raise exception 'FAIL 8 production with no name saved';
+  end if;
+  if not exists (select 1 from jsonb_array_elements_text(private.restore_check() -> 'notes') x
+                  where x like 'this database is not production (meta.production_ref names no project)%') then
+    raise exception 'FAIL 8 the check does not say that no project is named';
+  end if;
+  insert into public.meta (key, value) values ('production_ref', v_other);
+  if not exists (select 1 from jsonb_array_elements_text(private.restore_check() -> 'notes') x
+                  where x like 'this database is not production (production is the project ' || v_other || ')%') then
+    raise exception 'FAIL 8 the check does not say which project is production';
+  end if;
+
+  -- become_production: only for this project, by name, with a hosted address, and whole.
+  foreach v_t in array array[v_other, v_ref || 'x', ''] loop
+    begin
+      perform private.become_production(v_t);
+      raise exception 'FAIL 8 become_production took the name of another project';
+    exception when raise_exception then
+      if sqlerrm like 'FAIL %' then raise; end if;
+    end;
+  end loop;
+  begin
+    perform private.become_production(null);
+    raise exception 'FAIL 8 become_production took no name';
+  exception when raise_exception then
+    if sqlerrm like 'FAIL %' then raise; end if;
+  end;
+  update public.meta set value = 'http://127.0.0.1:54321' where key = 'project_url';
+  foreach v_t in array array[v_here, null] loop
+    begin
+      perform private.become_production(v_t);
+      raise exception 'FAIL 8 become_production ran without a hosted address';
+    exception when raise_exception then
+      if sqlerrm like 'FAIL %' then raise; end if;
+    end;
+  end loop;
+  if (select value from public.meta where key = 'production_ref') is distinct from v_other then
+    raise exception 'FAIL 8 become_production without a hosted address changed the name';
+  end if;
+  update public.meta set value = v_url where key = 'project_url';
+  -- Not whole: one scheduled job gone.
+  perform cron.unschedule('restore-extras-refresh');
+  begin
+    perform private.become_production(v_here);
+    raise exception 'FAIL 8 become_production ran on a database the check faults';
+  exception when raise_exception then
+    if sqlerrm like 'FAIL %' then raise; end if;
+    if sqlerrm not like 'private.restore_check() is not ok here:%scheduled jobs%' then
+      raise exception 'FAIL 8 become_production refused for another reason: %', sqlerrm;
+    end if;
+  end;
+  if (select value from public.meta where key = 'production_ref') is distinct from v_other then
+    raise exception 'FAIL 8 a refused become_production changed the name';
+  end if;
+  v_r := private.restore_repair();
+  if pg_temp.n(v_r, 'jobs_made') <> 1 or not pg_temp.b(private.restore_check(), 'ok') then
+    raise exception 'FAIL 8 the job did not come back: %', v_r - 'saved_at';
+  end if;
+  -- Whole, named, hosted: this project is production from here on.
+  v_r := private.become_production(v_here);
+  if v_r ->> 'production' is distinct from v_here or v_r ->> 'was' is distinct from v_other
+     or not pg_temp.b(v_r, 'changed') or not private.is_production() then
+    raise exception 'FAIL 8 become_production did not make this project production: %', v_r;
+  end if;
+  if exists (select 1 from jsonb_array_elements_text(private.restore_check() -> 'notes') x
+              where x like 'this database is not production%') then
+    raise exception 'FAIL 8 the check still says this database is not production';
+  end if;
+  v_state := private.ops_starts_status() ->> 'state';
+  if v_state = 'not_production' or private.ops_uptime_check() is distinct from 'off' then
+    raise exception 'FAIL 8 production does not act as production (starts: %)', v_state;
+  end if;
+  v_r := private.become_production(v_here);
+  if pg_temp.b(v_r, 'changed') or v_r ->> 'was' is distinct from v_here then
+    raise exception 'FAIL 8 a second become_production changed something: %', v_r;
+  end if;
+  insert into rs_lines (line) values ('8 one row says which project is production: ok');
 end $$;
 
 select line as restore_support from (

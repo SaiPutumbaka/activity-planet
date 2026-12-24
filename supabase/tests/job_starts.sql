@@ -276,14 +276,15 @@ do $$
 declare
   v_q0   bigint := pg_temp.queued();
   v_real text := public.project_url();
-  v_prod text := 'https://gtesfiqxqontescqpllo.supabase.co';
+  -- Migration 87: production is the project meta.production_ref names.
+  v_prod text := 'https://' || (select value from public.meta where key = 'production_ref') || '.supabase.co';
   v_s    jsonb;
   -- Written as bytes, so this file stays plain text and runs on a database of any encoding.
   v_bom  text := convert_from('\xefbbbf'::bytea, 'UTF8');
   v_zwsp text := convert_from('\xe2808b'::bytea, 'UTF8');
   v_nbsp text := convert_from('\xc2a0'::bytea, 'UTF8');
 begin
-  if coalesce(v_real, '') like '%gtesfiqxqontescqpllo%' then
+  if private.is_production() then
     raise exception 'FAIL 2 this check is written for staging; project_url is production''s';
   end if;
   -- a. Not production, no token.
@@ -299,7 +300,7 @@ begin
   -- b. As production (nothing here is committed), still no token: no job start.
   insert into public.meta (key, value) values ('project_url', v_prod)
     on conflict (key) do update set value = excluded.value;
-  if coalesce(public.project_url(), '') not like '%gtesfiqxqontescqpllo%' then
+  if not private.is_production() then
     raise exception 'FAIL 2 project_url could not be set for the checks';
   end if;
   if private.ops_job_start('ingest') is not null or private.ops_job_start('verify') is not null
@@ -939,8 +940,10 @@ begin
   if v_s ->> 'state' <> 'not_production' or (v_s #>> '{uptime,stuck}')::boolean then
     raise exception 'FAIL 5 the uptime part says stuck off production: %', v_s;
   end if;
-  update public.meta set value = 'https://gtesfiqxqontescqpllo.supabase.co' where key = 'project_url';
-  if coalesce(public.project_url(), '') not like '%gtesfiqxqontescqpllo%' then
+  update public.meta
+     set value = 'https://' || (select m.value from public.meta m where m.key = 'production_ref') || '.supabase.co'
+   where key = 'project_url';
+  if not private.is_production() then
     raise exception 'FAIL 5 project_url could not be set back for the checks';
   end if;
   -- One answer, even a failed one, shows the sender works.

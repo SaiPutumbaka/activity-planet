@@ -152,7 +152,7 @@ begin
               where extensions.ST_DWithin(pg_temp.pt((x ->> 'lng')::float8, (x ->> 'lat')::float8), v_home, 1000)) then
     raise exception 'FAIL a collected region is still listed as new';
   end if;
-  if public.project_url() not like '%gtesfiqxqontescqpllo%' and public.collector_first_night_dispatch() is not null then
+  if not private.is_production() and public.collector_first_night_dispatch() is not null then
     raise exception 'FAIL first-night dispatch sent a request off production';
   end if;
 end $$;

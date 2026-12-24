@@ -33,15 +33,27 @@
 -- object has and no REVOKE for a role that has none, because it assumes the
 -- object is created with nobody but its owner on it. Restored into a new
 -- project, every function and table of public is created under the new
--- project's defaults and keeps them: read on staging on Dec 23, 2026, 438 of the
--- 463 functions in public (397 of them security definer) would have been open to
--- anonymous callers, and all 112 tables open at table level to anon and
--- authenticated, with only row level security left and the column grants void.
+-- project's defaults and keeps them. Measured on Dec 24, 2026, in the first
+-- rehearsal that got that far (backup.yml, restore_drill: staging's dump
+-- restored into an empty local stack): all 463 functions in public were open to
+-- anonymous callers, 413 of them security definer, and all 112 tables were open
+-- at table level to anon and authenticated, with only row level security left
+-- and the column grants void. The source has 25 functions open to anonymous
+-- callers (16 security definer) and no table they may write.
 --
--- One more thing went wrong after the restore itself: public.set_project_url
+-- Two more things went wrong after the restore itself. public.set_project_url
 -- (run for the new project by the guide and by migrate.yml) cleared every
 -- stored image link, because each one still started with the address of the
--- project the copy came from.
+-- project the copy came from. And five functions knew production by its
+-- project name, so a copy of production in a new project would never have
+-- started a job, checked the site or sent the first-night run again.
+--
+-- (The same rehearsals found faults in the files themselves, put right where
+-- the backup is made, .github/scripts/restore-check.sh: the roles file held a
+-- parameter grant no project role may repeat, so the restore stopped at its
+-- first file; the data file held platform tables the project's role may not
+-- write; and the CLI deleted every line of the schema file that starts with
+-- two dashes.)
 --
 --   1. private.restore_extras: one row that holds, as text, how to make each of
 --      those triggers and policies, who holds which privilege on every table,
@@ -69,7 +81,11 @@
 --   4. public.set_project_url (rebuilt from migration 22): image links under
 --      the address this database had before move to the new address, and only
 --      what is still foreign after that is cleared.
---   5. meta.schema_version 2.83.
+--   5. meta.production_ref (the production project's name), with
+--      private.is_production() for the five functions that asked (rebuilt from
+--      migration 86, one line each) and private.become_production(ref), which a
+--      person runs once on the copy that replaces production.
+--   6. meta.schema_version 2.83.
 --
 -- Not brought back, by choice: the values of the old secrets. The generated
 -- ones are made anew (both sides read them from the vault, so nothing else
@@ -847,12 +863,18 @@ begin
 
   v_note := v_note || format('this database calls itself %s (public.set_project_url)',
                              coalesce((select m.value from public.meta m where m.key = 'project_url'), 'nothing'));
+  if not private.is_production() then
+    v_note := v_note || coalesce(
+      (select format('this database is not production (production is the project %s): private.become_production makes it so', m.value)
+         from public.meta m where m.key = 'production_ref'),
+      'this database is not production (meta.production_ref names no project): private.become_production makes it so');
+  end if;
   return jsonb_build_object('ok', cardinality(v_bad) = 0, 'problems', to_jsonb(v_bad), 'notes', to_jsonb(v_note),
                             'saved_at', v_row.made_at, 'unrepaired', private.restore_is_unrepaired(),
                             'pending', jsonb_array_length(v_row.pending));
 end $$;
 comment on function private.restore_check() is
-  'Migration 87, migration owner only: compares this database with private.restore_extras. Returns {ok, problems, notes, saved_at, unrepaired, pending}: problems names the number of objects whose privileges differ from the saved ones (and the first five), each missing trigger, policy, generated vault secret or extension, the number of scheduled jobs that are missing or differ (and the first five), the number of unrecorded migrations and each count that is lower than saved; notes lists each count that is higher, what could not be made because its table is not in this database, what a person gives again (import_feed_url, the GitHub token, Eventbrite connections) and the address in meta.project_url. Names and counts only.';
+  'Migration 87, migration owner only: compares this database with private.restore_extras. Returns {ok, problems, notes, saved_at, unrepaired, pending}: problems names the number of objects whose privileges differ from the saved ones (and the first five), each missing trigger, policy, generated vault secret or extension, the number of scheduled jobs that are missing or differ (and the first five), the number of unrecorded migrations and each count that is lower than saved; notes lists each count that is higher, what could not be made because its table is not in this database, what a person gives again (import_feed_url, the GitHub token, Eventbrite connections), the address in meta.project_url and, when this database is not production, which project is. Names and counts only.';
 
 -- ---------------------------------------------------------------------------
 -- 3. Image links move with the project address
@@ -959,7 +981,341 @@ comment on function public.set_project_url(text) is
   'Migration owner only (migrate.yml). Stores this project''s base URL in meta.project_url, the root of the only image URLs accepted. Migration 87: image links under the address stored before (a copy restored into another project) move to the new one; then stored image URLs outside it are cleared. Returns the cleared row counts per table and moved, the number of links moved.';
 
 -- ---------------------------------------------------------------------------
--- 4. Schedule, first write, privileges and version stamp
+-- 4. Which project is production
+-- ---------------------------------------------------------------------------
+-- Five functions asked "is this production?" by looking for the production project's name
+-- (gtesfiqxqontescqpllo) in this database's address. A copy of production restored into a new
+-- project has another name, so it would never have started a job, checked the site or sent the
+-- first-night run again, and the only way to change that was a new migration that rebuilt all
+-- five. The name is now one row of meta, and one function answers the question.
+insert into public.meta (key, value) values ('production_ref', 'gtesfiqxqontescqpllo')
+  on conflict (key) do nothing;
+
+create or replace function private.is_production()
+returns boolean language sql stable set search_path = '' as $$
+  select coalesce(
+    (select public.project_url() = 'https://' || m.value || '.supabase.co'
+       from public.meta m
+      where m.key = 'production_ref' and m.value ~ '^[a-z0-9]{20}$'),
+    false);
+$$;
+comment on function private.is_production() is
+  'Migration 87, internal: true when this database''s address (meta.project_url) is the project meta.production_ref names. False when either is missing or malformed. A copy restored into another project is therefore not production until private.become_production says so.';
+
+-- Makes this project production: for the copy that replaces production after a restore
+-- (docs/ops/backup-restore.md). The caller names the project, and it must be this one, so the
+-- call cannot land on another database by mistake; and the copy must be whole.
+create or replace function private.become_production(p_ref text)
+returns jsonb language plpgsql set search_path = '' as $$
+declare
+  v_here  text := substring(public.project_url() from '^https://([a-z0-9]{20})[.]supabase[.]co$');
+  v_was   text;
+  v_check jsonb;
+begin
+  if v_here is null then
+    raise exception 'this database has no hosted project address (public.set_project_url comes first)';
+  end if;
+  if p_ref is distinct from v_here then
+    raise exception 'this database is the project %, not %', v_here, coalesce(p_ref, 'null');
+  end if;
+  v_check := private.restore_check();
+  if (v_check ->> 'ok') is distinct from 'true' then
+    raise exception 'private.restore_check() is not ok here: %', left(v_check ->> 'problems', 300);
+  end if;
+  select m.value into v_was from public.meta m where m.key = 'production_ref';
+  insert into public.meta (key, value) values ('production_ref', v_here)
+    on conflict (key) do update set value = excluded.value, updated_at = now();
+  return jsonb_build_object('production', v_here, 'was', v_was, 'changed', v_was is distinct from v_here);
+end $$;
+comment on function private.become_production(text) is
+  'Migration 87, migration owner only, by hand (docs/ops/backup-restore.md): select private.become_production(''<this project''s ref>'') writes this project''s name into meta.production_ref, after which private.is_production() is true here: the database starts the jobs, checks the site and may ask for the first-night run. Refused when p_ref is not the project in meta.project_url, when there is no hosted address, or when private.restore_check() is not ok. Returns {production, was, changed}. The project that was production before must be paused or deleted: it still calls itself production.';
+
+-- The five functions, each from its latest body (migration 86) with that one line changed.
+create or replace function private.ops_github_dispatch(p_job text, p_workflow text, p_inputs jsonb default '{}'::jsonb)
+returns bigint language plpgsql security definer set search_path = '' as $$
+declare
+  v_token text;
+  v_saved timestamptz;
+  v_repo  text;
+  v_id    bigint;
+begin
+  -- Production only: on staging a run of main would act on production.
+  if not private.is_production() then  -- Migration 87: was a comparison with the production project's name
+    return null;
+  end if;
+  if p_job is null or p_job !~ '^[a-z][a-z0-9_]{0,39}$'
+     or p_workflow is null or p_workflow !~ '^[a-z0-9][a-z0-9-]{0,60}\.yml$'
+     or jsonb_typeof(coalesce(p_inputs, '{}'::jsonb)) <> 'object' then
+    raise exception 'ops_github_dispatch: bad job, workflow or inputs' using errcode = '22023';
+  end if;
+  if to_regclass('vault.decrypted_secrets') is null
+     or to_regprocedure('net.http_post(text,jsonb,jsonb,jsonb,integer)') is null then
+    return null;
+  end if;
+  select ds.decrypted_secret, ds.updated_at into v_token, v_saved
+    from vault.decrypted_secrets ds where ds.name = 'github_actions_token' limit 1;
+  -- Spaces, line ends and invisible characters around a pasted token are dropped; anything
+  -- inside it that is not a plain printable character means there is no usable token
+  -- (ops_token_clean; the health page then says bad_token).
+  v_token := private.ops_token_clean(v_token);
+  if v_token is null then
+    return null;
+  end if;
+  if private.ops_github_refused(v_saved) then
+    return null;
+  end if;
+  -- Nothing is queued while pg_net answers nothing: it would only go out late, all at once.
+  if private.ops_sender_stuck() then
+    return null;
+  end if;
+  v_repo := coalesce((select m.value from public.meta m where m.key = 'github_repo'), 'SaiPutumbaka/activity-planet');
+  if v_repo !~ '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' then
+    return null;
+  end if;
+  v_id := net.http_post(
+    url := 'https://api.github.com/repos/' || v_repo || '/actions/workflows/' || p_workflow || '/dispatches',
+    body := jsonb_build_object('ref', 'main', 'inputs', coalesce(p_inputs, '{}'::jsonb)),
+    headers := jsonb_build_object(
+      'Accept', 'application/vnd.github+json',
+      'Authorization', 'Bearer ' || v_token,
+      'X-GitHub-Api-Version', '2022-11-28',
+      'User-Agent', 'activity-planet-database',
+      'Content-Type', 'application/json'),
+    timeout_milliseconds := 10000);
+  insert into private.ops_requests (kind, target, request_id) values ('job_start', p_job, v_id);
+  return v_id;
+end $$;
+
+create or replace function private.ops_job_start(p_job text)
+returns bigint language plpgsql security definer set search_path = '' as $$
+declare
+  v_plan    jsonb;
+  v_good    timestamptz;
+  v_since   integer;
+  v_latest  timestamptz;
+begin
+  -- pg_cron and the SQL editor only. Never a member.
+  if (select auth.uid()) is not null then
+    raise exception 'forbidden' using errcode = '42501';
+  end if;
+  v_plan := private.ops_job_plan(p_job);
+  if v_plan is null then
+    raise exception 'ops_job_start: unknown job' using errcode = '22023';
+  end if;
+  if not private.is_production() then  -- Migration 87: was a comparison with the production project's name
+    return null;
+  end if;
+  if coalesce((select m.value from public.meta m where m.key = 'ops_job_starts'), 'on') = 'off'
+     or coalesce((select m.value from public.meta m where m.key = 'ops_job_start_' || p_job), 'on') = 'off' then
+    return null;
+  end if;
+  perform private.ops_requests_settle();
+  if not coalesce((v_plan ->> 'due')::boolean, false) then
+    return null;
+  end if;
+  -- One start per job in 5 minutes; a job GitHub did not accept (no such workflow, bad inputs)
+  -- waits 24 hours.
+  if private.ops_job_held(p_job) then
+    return null;
+  end if;
+  -- Starts that change nothing are spaced out: when the job's 3 latest accepted starts all came
+  -- after its last good recorded run, the next waits 6 hours. A daily job is never held back by
+  -- this; a broken half-hourly one is not started 48 times a day.
+  select max(j.finished_at) into v_good
+    from public.collector_job_runs j
+   where j.job = (v_plan ->> 'runs_as') and j.outcome in ('ok', 'partial');
+  select count(*)::integer, max(t.requested_at) into v_since, v_latest
+    from private.ops_requests t
+   where t.kind = 'job_start' and t.target = p_job and t.outcome = 'ok'
+     and t.requested_at > coalesce(v_good, '-infinity'::timestamptz);
+  if v_since >= 3 and v_latest > now() - interval '6 hours' then
+    return null;
+  end if;
+  return private.ops_github_dispatch(p_job, v_plan ->> 'workflow', v_plan -> 'inputs');
+end $$;
+
+create or replace function public.collector_first_night_dispatch()
+returns bigint
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_last  timestamptz;
+  v_id    bigint;   -- Migration 86
+begin
+  -- Production only: on staging a run of main would collect production's regions.
+  if not private.is_production() then  -- Migration 87: was a comparison with the production project's name
+    return null;
+  end if;
+  -- Migration 86: the same switches as the timed starts, and the same wait after GitHub did
+  -- not accept a start (404 or 422), judged on the answers that are in by now.
+  if coalesce((select m.value from public.meta m where m.key = 'ops_job_starts'), 'on') = 'off'
+     or coalesce((select m.value from public.meta m where m.key = 'ops_job_start_first_night'), 'on') = 'off' then
+    return null;
+  end if;
+  perform private.ops_requests_settle();
+  if private.ops_job_held('first_night') then
+    return null;
+  end if;
+  -- At most one dispatch every 5 minutes: one run collects every new region.
+  select nullif(m.value, '')::timestamptz into v_last from public.meta m where m.key = 'first_night_dispatched_at';
+  if v_last is not null and v_last > now() - interval '5 minutes' then
+    return null;
+  end if;
+  v_id := private.ops_github_dispatch('first_night', 'collector-ingest.yml',
+                                      jsonb_build_object('region', 'new', 'region_limit', '5'));
+  if v_id is not null then
+    insert into public.meta (key, value) values ('first_night_dispatched_at', now()::text)
+      on conflict (key) do update set value = excluded.value, updated_at = now();
+  end if;
+  return v_id;
+end $$;
+
+create or replace function private.ops_uptime_check()
+returns text language plpgsql security definer set search_path = '' as $$
+declare
+  v_round   timestamptz;
+  v_t       record;
+  v_o1      text;
+  v_o2      text;
+  v_has1    boolean;
+  v_has2    boolean;
+  v_failed  integer := 0;
+  v_waiting integer := 0;
+  v_asked   integer := 0;
+  v_id      bigint;
+begin
+  if (select auth.uid()) is not null then
+    raise exception 'forbidden' using errcode = '42501';
+  end if;
+  -- Production only: one database watching the site is enough.
+  if not private.is_production() then  -- Migration 87: was a comparison with the production project's name
+    return 'not_production';
+  end if;
+  if coalesce((select m.value from public.meta m where m.key = 'ops_uptime_check'), 'on') = 'off' then
+    return 'off';
+  end if;
+  if to_regprocedure('net.http_get(text,jsonb,jsonb,integer)') is null then
+    return 'no_pg_net';
+  end if;
+  perform private.ops_requests_settle();
+  -- A round lasts 10 minutes at most; the schedule gives it four calls a minute apart.
+  select max(t.round_at) into v_round
+    from private.ops_requests t
+   where t.kind = 'uptime' and t.round_at > now() - interval '10 minutes';
+  if v_round is null then
+    v_round := now();
+    for v_t in select g.target, g.url from private.ops_uptime_targets() g loop
+      v_id := net.http_get(url := v_t.url,
+                           headers := jsonb_build_object('User-Agent', 'activity-planet-uptime/1'),
+                           timeout_milliseconds := 20000);
+      insert into private.ops_requests (kind, target, request_id, attempt, round_at)
+      values ('uptime', v_t.target, v_id, 1, v_round);
+    end loop;
+    return 'asked';
+  end if;
+  for v_t in select g.target, g.url from private.ops_uptime_targets() g loop
+    select true, t.outcome into v_has1, v_o1 from private.ops_requests t
+     where t.kind = 'uptime' and t.round_at = v_round and t.target = v_t.target and t.attempt = 1
+     order by t.id limit 1;
+    select true, t.outcome into v_has2, v_o2 from private.ops_requests t
+     where t.kind = 'uptime' and t.round_at = v_round and t.target = v_t.target and t.attempt = 2
+     order by t.id limit 1;
+    if v_has1 is not true then
+      null;                               -- not asked in this round: nothing to say about it
+    elsif v_o1 is null then
+      v_waiting := v_waiting + 1;         -- the first answer is not in yet
+    elsif v_o1 <> 'failed' then
+      null;                               -- answered 200 (or lost, which is not the site's doing)
+    elsif v_has2 is not true then
+      -- Failed once: ask again, so that one slow start is not an outage.
+      v_id := net.http_get(url := v_t.url,
+                           headers := jsonb_build_object('User-Agent', 'activity-planet-uptime/1'),
+                           timeout_milliseconds := 20000);
+      insert into private.ops_requests (kind, target, request_id, attempt, round_at)
+      values ('uptime', v_t.target, v_id, 2, v_round);
+      v_asked := v_asked + 1;
+    elsif v_o2 is null then
+      v_waiting := v_waiting + 1;
+    elsif v_o2 = 'failed' then
+      v_failed := v_failed + 1;
+    end if;
+  end loop;
+  if v_asked > 0 then
+    return 'asked_again';
+  end if;
+  if v_waiting > 0 then
+    return 'waiting';
+  end if;
+  if v_failed > 0 then
+    -- One notice per six hours however often this is reached (ops_uptime_alert's own key).
+    perform public.ops_uptime_alert(v_failed);
+    return 'down';
+  end if;
+  return 'ok';
+end $$;
+
+create or replace function private.ops_starts_status()
+returns jsonb language plpgsql stable security definer set search_path = '' as $$
+declare
+  v_prod  boolean := private.is_production();  -- Migration 87: was a comparison with the production project's name
+  v_has   boolean := false;
+  v_good  boolean := false;
+  v_saved timestamptz;
+  v_round timestamptz;
+  v_ok      integer := 0;
+  v_failed  integer := 0;
+  v_waiting integer := 0;
+  v_lost    integer := 0;
+begin
+  -- Whether a token is saved, when, and whether it can be used (ops_token_clean, the check the
+  -- sender makes). The value is read for that check only and is never returned.
+  if to_regclass('vault.decrypted_secrets') is not null then
+    begin
+      select true, ds.updated_at, private.ops_token_clean(ds.decrypted_secret) is not null
+        into v_has, v_saved, v_good
+        from vault.decrypted_secrets ds where ds.name = 'github_actions_token' limit 1;
+    exception when others then
+      -- A secret that cannot be read (a copy of the database under another key, for one) is a
+      -- token that cannot be used. The rest of the health page must still load, and the error
+      -- text goes nowhere.
+      v_has := true; v_good := false; v_saved := null;
+    end;
+  end if;
+  -- The latest uptime round: each target by its latest answer.
+  select max(t.round_at) into v_round from private.ops_requests t where t.kind = 'uptime';
+  select (count(*) filter (where x.outcome = 'ok'))::integer, (count(*) filter (where x.outcome = 'failed'))::integer,
+         (count(*) filter (where x.outcome is null))::integer, (count(*) filter (where x.outcome = 'lost'))::integer
+    into v_ok, v_failed, v_waiting, v_lost
+    from (select distinct on (t.target) t.outcome
+            from private.ops_requests t
+           where t.kind = 'uptime' and t.round_at = v_round
+           order by t.target, t.attempt desc, t.id desc) x;
+  return jsonb_build_object(
+    'state', case when not v_prod then 'not_production'
+                  when coalesce((select m.value from public.meta m where m.key = 'ops_job_starts'), 'on') = 'off' then 'off'
+                  when v_has is not true then 'no_token'
+                  when v_good is not true then 'bad_token'
+                  when private.ops_github_refused(v_saved) then 'refused'
+                  when private.ops_sender_stuck() then 'stuck'
+                  else 'on' end,
+    'last', (select jsonb_build_object('job', t.target, 'at', t.requested_at, 'outcome', t.outcome, 'status', t.status_code)
+               from private.ops_requests t
+              where t.kind = 'job_start'
+              order by t.requested_at desc, t.id desc limit 1),
+    'uptime', jsonb_build_object(
+      'state', case when not v_prod then 'not_production'
+                    when coalesce((select m.value from public.meta m where m.key = 'ops_uptime_check'), 'on') = 'off' then 'off'
+                    else 'on' end,
+      'at', v_round, 'ok', v_ok, 'failed', v_failed, 'waiting', v_waiting, 'lost', v_lost,
+      -- Said here whatever the starter's state (which says no_token first): while no tracked
+      -- call gets an answer the uptime check sees nothing, and its latest round only "waits".
+      'stuck', v_prod and private.ops_sender_stuck()));
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 5. Schedule, first write, privileges and version stamp
 -- ---------------------------------------------------------------------------
 -- Nightly, before the backup's nominal 03:41 UTC; backup.yml asks again right before it dumps.
 do $$
@@ -987,6 +1343,13 @@ revoke all on function private.restore_repair() from public, anon, authenticated
 revoke all on function private.restore_check() from public, anon, authenticated, service_role;
 revoke all on function private.moved_image_url(text, text, text, boolean) from public, anon, authenticated, service_role;
 revoke all on function public.set_project_url(text) from public, anon, authenticated, service_role;
+revoke all on function private.is_production() from public, anon, authenticated, service_role;
+revoke all on function private.become_production(text) from public, anon, authenticated, service_role;
+revoke all on function private.ops_github_dispatch(text, text, jsonb) from public, anon, authenticated, service_role;
+revoke all on function private.ops_job_start(text) from public, anon, authenticated, service_role;
+revoke all on function public.collector_first_night_dispatch() from public, anon, authenticated, service_role;
+revoke all on function private.ops_uptime_check() from public, anon, authenticated, service_role;
+revoke all on function private.ops_starts_status() from public, anon, authenticated, service_role;
 
 -- The first row. After the schedule above, so the count of jobs it saves has this one.
 select private.restore_extras_refresh();

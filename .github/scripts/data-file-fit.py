@@ -2,10 +2,12 @@
 """Takes out of a data dump the rows of the platform's own tables that cannot be loaded.
 
 usage: data-file-fit.py drop <data.sql> <out.sql> <schema.table,schema.table,...>
-       data-file-fit.py have <data.sql> <out.sql> <local.tsv>
+       data-file-fit.py have <data.sql> <out.sql> <target.tsv>
+       data-file-fit.py sql
 
-Both uses are backup.yml's, and both touch COPY blocks of the auth and storage schemas only.
-Every other line, and so every row of this repository's own schemas, passes through unchanged.
+drop and have are backup.yml's, and both touch COPY blocks of the auth and storage schemas
+only. Every other line, and so every row of this repository's own schemas, passes through
+unchanged.
 
 drop, when the backup is made: the named tables are ones the project's own role may not write.
 A restore runs as that role, and a COPY into such a table stops it even when the block has no
@@ -16,12 +18,17 @@ have, in the restore check only: the check loads the dump into the Supabase CLI'
 The hosted platform is updated all the time and the CLI's images are the ones of its release,
 so the hosted schemas can have a table or a column the local ones do not have yet (seen on Dec
 23, 2026, at the second table of the file). A new hosted project is never older than the
-project a backup came from, so that is the check's problem only. A table the local stack does
-not have (or its role may not write) is left out, and a column it does not have is taken out of
-the block: COPY's text format has one row on a line and a tab between fields (a tab inside a
+project a backup came from, so a real restore normally needs none of this. A table the target
+does not have (or its role may not write) is left out, and a column it does not have is taken
+out of the block: COPY's text format has one row on a line and a tab between fields (a tab inside a
 value is written \\t), so fields split exactly. A setval of a sequence that is not there is
-left out too. <local.tsv> lists what the local stack has, one a line:
+left out too. <target.tsv> lists what the database to load into has, one a line:
 c<TAB>schema<TAB>table<TAB>column, or s<TAB>schema<TAB>sequence<TAB>.
+
+sql prints the query that makes that list, to be run on the database to load into as the role
+that will load (psql -At). It is there for the check, and for a real restore that stops in
+data.sql at one of the platform's tables because the platform changed one between the backup
+and the restore (docs/ops/backup-restore.md says when and how).
 
 Prints what was left out, "; " between the entries: the platform's table and column names and
 row counts, never a value. Prints "none" when nothing was.
@@ -29,6 +36,24 @@ row counts, never a value. Prints "none" when nothing was.
 import re
 import sys
 
+# One value a row, with tabs inside it, so psql -At prints the list as it is read here. Only
+# columns that can be loaded count: not generated ones, and only in tables the role may write.
+LIST_SQL = (
+    "select concat_ws(chr(9), 'c', n.nspname, c.relname, a.attname)"
+    " from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace"
+    " where n.nspname in ('auth', 'storage') and c.relkind in ('r', 'p') and a.attnum > 0 and not a.attisdropped"
+    " and a.attgenerated = '' and has_table_privilege(c.oid, 'insert')"
+    " union all"
+    " select concat_ws(chr(9), 's', n.nspname, c.relname, '')"
+    " from pg_class c join pg_namespace n on n.oid = c.relnamespace"
+    " where n.nspname in ('auth', 'storage') and c.relkind = 'S'"
+)
+
+if sys.argv[1:] == ["sql"]:
+    print(LIST_SQL)
+    sys.exit(0)
+if len(sys.argv) != 5:
+    sys.exit(__doc__.split("\n\n")[1])
 mode, src, dst, what = sys.argv[1:5]
 columns = {}
 sequences = set()
@@ -44,9 +69,9 @@ elif mode == "have":
             elif kind == "s":
                 sequences.add((schema, name))
     if not columns:
-        sys.exit("the list of the local stack's tables is empty")
+        sys.exit("the list of the target's tables is empty")
 else:
-    sys.exit("the first argument is drop or have")
+    sys.exit("the first argument is drop, have or sql")
 
 COPY = re.compile(rb'^COPY "(auth|storage)"\."((?:[^"]|"")+)" \((.*)\) FROM stdin;\n$')
 SETVAL = re.compile(rb"""^SELECT pg_catalog\.setval\('"(auth|storage)"\."((?:[^"]|"")+)"', """)

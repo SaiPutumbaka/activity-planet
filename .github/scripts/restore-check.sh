@@ -165,8 +165,7 @@ ap_restore_check() (
   # backup came from. So for this check only, the platform's tables in the data file are fitted
   # to what the local stack has and its role may write (data-file-fit.py), and what was left
   # out is named.
-  _ap_local "select 'c', n.nspname, c.relname, a.attname from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('auth', 'storage') and c.relkind in ('r', 'p') and a.attnum > 0 and not a.attisdropped and a.attgenerated = '' and has_table_privilege(c.oid, 'insert') union all select 's', n.nspname, c.relname, '' from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('auth', 'storage') and c.relkind = 'S'" \
-    | tr '|' '\t' > "$work/local.tsv"
+  _ap_local "$(python3 "$repo/.github/scripts/data-file-fit.py" sql)" > "$work/local.tsv"
   if skew=$(python3 "$repo/.github/scripts/data-file-fit.py" have "$dir/data.sql" "$work/data.sql" "$work/local.tsv" 2>&1); then
     [ "$skew" = none ] || echo "::notice::The local stack is older than the project (or its role may write less). Left out of this check, in the platform's own schemas: $skew"
   else
