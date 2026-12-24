@@ -26,8 +26,9 @@ name: Back up production
 # one transaction that ends with private.restore_repair() (migration 87: the privileges, triggers,
 # policies, secrets and migration history a dump does not hold), then the copy is proven:
 # private.restore_check(), its schema dumped again and compared line by line with the source's,
-# the address change, and the bucket files uploaded with the guide's command and read back
-# (.github/scripts/restore-check.sh). It prints pass or fail, counts, and names of schema objects.
+# the bodies of the functions byte for byte, the address change, and the bucket files uploaded
+# with the guide's command and read back (.github/scripts/restore-check.sh). It prints pass or
+# fail, counts, and names of schema objects.
 #
 # Fail-safe: the recipient is checked by encrypting a test string before anything is dumped; every
 # step runs with set -euo pipefail; the plaintext only ever exists in the runner's temporary disk

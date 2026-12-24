@@ -30,7 +30,11 @@ ap_dump() {
     *) echo "::warning::The restore notes could not be rewritten (private.restore_extras_refresh, migration 87); the backup carries the notes of the last nightly run." ;;
   esac
   supabase db dump --linked --role-only -f "$dir/roles.sql" > /dev/null 2>&1 || { echo "::error::the roles dump failed"; return 1; }
-  supabase db dump --linked -f "$dir/schema.sql" > /dev/null 2>&1 || { echo "::error::the schema dump failed"; return 1; }
+  # With its comment lines: without the switch the CLI deletes every line that starts with "--",
+  # and a line inside a function body or a text can start so. (None does today; a backup must
+  # not depend on that.) pg_dump's headers and the platform's statements the CLI comments out
+  # stay in the file as comments.
+  supabase db dump --linked --keep-comments -f "$dir/schema.sql" > /dev/null 2>&1 || { echo "::error::the schema dump failed"; return 1; }
   supabase db dump --linked --data-only --use-copy -f "$dir/data.sql" > /dev/null 2>&1 || { echo "::error::the data dump failed"; return 1; }
   for f in roles schema data; do
     test -s "$dir/$f.sql" || { echo "::error::$f dump is empty"; return 1; }
@@ -65,12 +69,23 @@ ap_dump() {
   echo "Dumps written: $(du -sh "$dir" | cut -f1); roles.sql: $n platform parameter grants left out; data.sql: left out as not writable by a project role: $left; it holds rows of $(grep -o '^COPY "[a-z_0-9]*"' "$dir/data.sql" | sort | uniq -c | awk '{printf "%s%s %s tables", sep, $3, $1; sep = ", "}' | tr -d '"')"
 }
 
+# The bodies of this repository's functions as one value, "<how many>:<hash>": each function's
+# schema, name, number of arguments and body, hashed, then the hashes in their own order hashed
+# again (so the value does not depend on a database's sorting rules). <prefix> is put first.
+_ap_bodies_sql() {
+  printf '%s' "select '$1' || count(*) || ':' || coalesce(md5(string_agg(x.h, '' order by x.h collate \"C\")), '-') as v from (select md5(n.nspname || '.' || p.proname || '/' || p.pronargs || chr(10) || p.prosrc) as h from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname in ('public', 'private') and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')) x"
+}
+
 # ap_dump_internal <file>: the schema of auth, storage and realtime as the linked project has it.
 # Not part of the backup (the platform owns those schemas); the restore check reads from it the
-# triggers and policies this repository put there, to compare them with the repaired copy.
+# triggers and policies this repository put there, to compare them with the repaired copy. Its
+# last line is a comment with the count and hash of the function bodies of the source.
 ap_dump_internal() {
+  local marks
   supabase db dump --linked --schema auth,storage,realtime -f "$1" > /dev/null 2>&1 && test -s "$1" \
     || { echo "::error::the dump of the auth, storage and realtime schemas failed"; return 1; }
+  marks=$(ap_q "$(_ap_bodies_sql APQ:)") || marks=
+  if [ -n "$marks" ]; then printf '%s\n' "-- APMARK:functions:$marks" >> "$1"; fi
 }
 
 # ap_copy_buckets <dir>: every bucket's files as <dir>/<bucket>/<object name>. Storage files are
@@ -210,18 +225,28 @@ ap_restore_check() (
 
   # 2. The schema of the copy, dumped the same way, against the source's: every table, column,
   #    default, constraint, index, function, policy, trigger, comment and privilege of our own
-  #    schemas. Compared as sorted lines, since a repaired list of privileges can come out in
-  #    another order.
-  if supabase db dump --local -f "$work/schema-copy.sql" > /dev/null 2>&1 && test -s "$work/schema-copy.sql"; then
-    d=$(diff <(LC_ALL=C sort "$dir/schema.sql") <(LC_ALL=C sort "$work/schema-copy.sql") | grep -E '^[<>]' || true)
-    if [ -z "$d" ]; then
-      echo "SCHEMA SAME ($(wc -l < "$dir/schema.sql") lines)"
+  #    schemas, line for line in any order (schema-same.py says what it passes over: blank and
+  #    comment lines, and the brackets PostgreSQL itself drops from an AND inside an AND).
+  if supabase db dump --local --keep-comments -f "$work/schema-copy.sql" > /dev/null 2>&1 && test -s "$work/schema-copy.sql"; then
+    if d=$(python3 "$repo/.github/scripts/schema-same.py" "$dir/schema.sql" "$work/schema-copy.sql" 2>&1); then
+      printf '%s\n' "$d" | cut -c1-1500
     else
-      fail "SCHEMA DIFFERENT: $(printf '%s\n' "$d" | grep -c .) lines (< the source, > the copy)"
-      printf '%s\n' "$d" | head -20 | cut -c1-220
+      fail "$(printf '%s\n' "$d" | head -1 | cut -c1-300)"
+      printf '%s\n' "$d" | tail -n +2 | head -24 | cut -c1-1500
     fi
   else
     fail "SCHEMA not compared: the copy could not be dumped"
+  fi
+  #    And the bodies of the functions, byte for byte: the lines above cannot tell a comment
+  #    line or a blank line inside a body from one outside.
+  mark=$(grep -m1 '^-- APMARK:functions:' "$internal" 2> /dev/null | cut -d: -f3- || true)
+  have=$(_ap_local "$(_ap_bodies_sql '')" || true)
+  if [ -z "$mark" ]; then
+    fail "FUNCTION BODIES not compared: the source's were not counted"
+  elif [ "$mark" = "$have" ]; then
+    echo "FUNCTION BODIES SAME (${mark%%:*})"
+  else
+    fail "FUNCTION BODIES DIFFERENT: ${mark%%:*} functions in the source, ${have%%:*} in the copy, or a body that reads differently"
   fi
 
   # 3. What this repository put into the platform's schemas: its triggers there and the policies.
