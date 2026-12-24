@@ -307,19 +307,29 @@ describe("collector regions (D-042 slice 6)", () => {
       { candidate_id: C4, outcome: "no_feed", items: 0, in_region: 0, errors: 2, complete: false },
     ]);
     expect(sourceResults({}, [collectorAtl], [])).toEqual([]);
-    // A site that answers 401/403 or a login page is blocked; robots.txt that cannot be read is
-    // a refusal (review fix: a live source must not stay on as a plain error forever).
+    // A clear no ends a source at once: a disallow, noindex, a rights reservation, a sign-in page.
+    // One refused or unreadable night does not: it is an error run, and the database pauses the
+    // source after three in a row (Dec 9: two city calendars were lost for 30 days to one lost
+    // robots.txt request; Dec 24: five sites refused one machine).
     const one = (errors: Record<string, number>) =>
       sourceResults(
         { sources: [entry(C1, "disc-a")] },
         [collectorAtl],
         [batch("disc-a", [], errors)],
       )[0]?.outcome;
-    expect(one({ "auth_required:403": 1 })).toBe("blocked");
-    expect(one({ auth_required: 2 })).toBe("blocked");
+    expect(one({ robots_disallowed: 1 })).toBe("robots");
+    expect(one({ tdm_reserved: 1 })).toBe("robots");
+    expect(one({ noindex: 1 })).toBe("noindex");
     expect(one({ login_page: 1 })).toBe("blocked");
-    expect(one({ robots_unavailable: 1 })).toBe("robots");
+    expect(one({ eu_aggregator: 1 })).toBe("blocked");
+    expect(one({ "auth_required:403": 1 })).toBe("error");
+    expect(one({ auth_required: 2 })).toBe("error");
+    expect(one({ robots_unavailable: 1 })).toBe("error");
+    expect(one({ tdm_unavailable: 1 })).toBe("error");
     expect(one({ http_error: 1 })).toBe("error");
+    // A clear no wins over a failure in the same run.
+    expect(one({ robots_unavailable: 1, robots_disallowed: 1 })).toBe("robots");
+    expect(one({ auth_required: 1, noindex: 1 })).toBe("noindex");
     // A sample of listing views is a whole read for the lifecycle unless a fetch left a gap.
     const sampled = (gap: boolean) =>
       ({

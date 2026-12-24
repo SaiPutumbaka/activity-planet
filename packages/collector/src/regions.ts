@@ -344,15 +344,19 @@ export function sourceResults(
     // EU source rules (no migration: the lifecycle's existing outcomes). A text and data mining
     // reservation is a machine-readable opt-out like robots.txt (rejected, retried in 30 days);
     // an aggregator is not ours to read (rejected at once, never retried automatically).
-    else if (has("tdm_reserved") || has("tdm_unavailable")) outcome = "robots";
+    else if (has("tdm_reserved")) outcome = "robots";
     else if (has("eu_aggregator")) outcome = "blocked";
-    // robots.txt that cannot be read is treated as a refusal, like a disallow.
-    else if (has("robots_disallowed") || has("robots_unavailable")) outcome = "robots";
+    else if (has("robots_disallowed")) outcome = "robots";
     else if (has("noindex")) outcome = "noindex";
-    // 401/403 or a login page: the site does not want us; the lifecycle rejects it at once.
-    else if (has("login_page") || has("auth_required")) outcome = "blocked";
+    // The page is a sign-in page now: not ours to read.
+    else if (has("login_page")) outcome = "blocked";
     else if (keys.length === 0) outcome = "empty";
     else if (keys.every((k) => k.startsWith("not_a_feed"))) outcome = "no_feed";
+    // The night failed. A 401/403 counts here too, and so does a robots.txt, tdmrep.json or
+    // ai.txt that could not be read: nothing is read from the site that night, but the source
+    // worked before, and a site that refuses one of the job's machines usually answers the next.
+    // Three such nights in a row pause it (then one try a week, rejected after 30 days). A probe
+    // of a site never read before still rejects it at the first refusal.
     else outcome = "error";
     out.push({
       candidate_id: o.candidate_id,
