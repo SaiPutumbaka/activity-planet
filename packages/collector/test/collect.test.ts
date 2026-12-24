@@ -363,6 +363,7 @@ describe("collect (fixtures, no network)", () => {
       "gh-9-1-staging",
     ]);
     expect(bodies.map((b) => b.complete)).toEqual([false, false, true]);
+    expect(bodies.map((b) => b.gap)).toEqual([false, false, false]);
     expect((bodies[2]!.seen as string[]).length).toBe(401);
     expect(bodies[2]!.seen).toContain("tm-0");
     expect(bodies[2]!.seen).toContain("tm-old");
@@ -371,6 +372,47 @@ describe("collect (fixtures, no network)", () => {
     expect(r.result).toMatchObject({ inserted: 450, chunks: 3 });
     expect(http.results).toHaveLength(1);
     expect(lines).toHaveLength(3);
+  });
+
+  it("says with every post whether part of the source could not be read, and nothing for a source synced without a read", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const fakeFetch = (async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return new Response(JSON.stringify({ enabled: true, total: 0 }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const http = new HttpIngest({
+      baseUrl: "https://abc.supabase.co/functions/v1/collector",
+      secret: "s".repeat(64),
+      runId: "gh-7-1",
+      enable: false,
+      fetch: fakeFetch,
+      out: () => {},
+    });
+    const batch = (over: Record<string, unknown>) =>
+      ({
+        sourceKey: "test-parks",
+        sourceName: "Parks",
+        attribution: "Parks",
+        regionId: "r1",
+        source: { slug: "test-parks" },
+        items: [],
+        seen: [],
+        skipped: {},
+        complete: false,
+        ...over,
+      }) as unknown as Parameters<HttpIngest["send"]>[0];
+    // A sampled listing that was read and had nothing coming up: not complete, and no gap.
+    await http.send(batch({}));
+    // A read that failed part of the way.
+    await http.send(batch({ gap: true }));
+    // A large batch with a gap: every chunk says so.
+    const items = Array.from({ length: 250 }, (_, i) => ({ external_id: `e-${i}` }));
+    await http.send(batch({ items, gap: true }));
+    // A seed that is off: its row is written without a read.
+    await http.sync({ slug: "test-off" } as unknown as Parameters<HttpIngest["sync"]>[0]);
+    expect(bodies.map((b) => b.gap)).toEqual([false, true, true, true, undefined]);
+    expect("gap" in bodies[4]!).toBe(false);
+    expect(bodies.map((b) => b.complete)).toEqual([false, false, false, false, true]);
   });
 
   it("refuses a base URL that is not a collector function, and a short secret", () => {

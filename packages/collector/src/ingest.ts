@@ -132,6 +132,9 @@ export class HttpIngest implements Ingest {
         batch.seen ?? [],
         batch.complete,
         batch.sourceKey,
+        this.opts.runId,
+        true,
+        batch.gap === true,
       );
     }
     const chunks: SourceBatch["items"][] = [];
@@ -154,6 +157,7 @@ export class HttpIngest implements Ingest {
         `${batch.sourceKey}#${k + 1}/${chunks.length}`,
         final ? this.opts.runId : `${this.opts.runId}-p${k + 1}`,
         false,
+        batch.gap === true,
       );
       last = r;
       if (r.error) break;
@@ -178,6 +182,7 @@ export class HttpIngest implements Ingest {
     key: string,
     runId: string = this.opts.runId,
     record = true,
+    gap?: boolean,
   ): Promise<IngestResult> {
     const f = this.opts.fetch ?? fetch;
     let status = 0;
@@ -200,6 +205,10 @@ export class HttpIngest implements Ingest {
             seen,
             complete,
             enable: this.opts.enable,
+            // Whether part of the source could not be read (collect.ts). With it the database
+            // tells a failed read from a calendar with nothing coming up (migration 85). A
+            // source synced without a read (sync) does not say.
+            ...(gap === undefined ? {} : { gap }),
           }),
         });
         status = res.status;
