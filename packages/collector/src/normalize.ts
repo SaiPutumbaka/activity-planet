@@ -67,6 +67,26 @@ export function hostFor(raw: Pick<RawEvent, "host" | "hostKind">, ctx: Normalize
 
 export type NormalizeResult = { ok: true; item: ImportItem } | { ok: false; reason: SkipReason };
 
+/**
+ * A calendar entry that only says something is not happening ("Club Closed", "NO DANCE: Happy
+ * Holidays!", "Holiday Closure: Christmas"). It is sent as cancelled, so the database never lists a
+ * new one and takes down one it already lists. Ticket sellers' titles (lane api) are names of shows
+ * and are never read this way. "Closed" counts only at the end of the title or before the words a
+ * notice goes on with, so "Behind Closed Doors", "Closed Captioned Screening" and "Closing
+ * Reception" stay.
+ */
+const CLOSURE_NOTICE = [
+  /\bclosed\b(?=\s*(?:$|[!.,:;()[\]\u2013\u2014-]|(?:in observance|to the public|for|on|due|today|all day|until|through)\b))/i,
+  /\bis clos(?:ed|ing early)\b/i,
+  /^\W*cancell?ed\b|\(\s*cancell?ed\s*\)/i,
+  /\b(?:holiday|office|offices|building|facility|school|campus|library|park|center|centre|museum|city hall)\s+closures?\b/i,
+  /(?:^|[:\u2013\u2014-]\s*)no\s+(?:dance|dancing|class|classes|practice|rehearsal|meeting|school|session|group run)\b(?=\s*(?:$|[!.,:;()\u2013\u2014-]|(?:today|tonight|this week|on|for|due)\b))/i,
+];
+
+export function closureNotice(title: string): boolean {
+  return CLOSURE_NOTICE.some((re) => re.test(title));
+}
+
 export function normalize(raw: RawEvent, ctx: NormalizeContext): NormalizeResult {
   if (raw.postponed) return { ok: false, reason: "postponed" };
 
@@ -134,7 +154,7 @@ export function normalize(raw: RawEvent, ctx: NormalizeContext): NormalizeResult
       categories,
       host_org: host ? clip(host, HOST_MAX) : null,
       open_to_public: null,
-      cancelled: raw.cancelled === true,
+      cancelled: raw.cancelled === true || (raw.lane !== "api" && closureNotice(title)),
       attribution: ctx.attribution,
       lane: raw.lane,
       raw: {
