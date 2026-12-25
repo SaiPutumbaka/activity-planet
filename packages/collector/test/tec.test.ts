@@ -10,6 +10,7 @@ import { loadCities } from "../src/config.ts";
 import { PoliteFetcher, type Transport } from "../src/net/fetcher.ts";
 import { discoverLinks, isListingView, scanHtml, tecListViewsFor } from "../src/parse/html.ts";
 import { Denylist } from "../src/policy/denylist.ts";
+import { sourceResults } from "../src/regions.ts";
 import type { CityFile, Seed } from "../src/types.ts";
 import { ATL, fakeClock, fakeTransport, fixture, NOW, type FakeResponse } from "./helpers.ts";
 
@@ -141,6 +142,54 @@ describe("The Events Calendar views", () => {
     const page = `<a class="tribe-events-calendar-list__event-title-link tribe-common-anchor-thin" href="/offstage/teen-acting-lab/">Teen Acting Lab</a><a href="/offstage/about/">About</a>`;
     const found = discoverLinks(scanHtml(page, `${ORIGIN}/offstage/`), () => true);
     expect(found.pages).toEqual([`${ORIGIN}/offstage/teen-acting-lab/`]);
+  });
+});
+
+describe("a night without events (the source lifecycle)", () => {
+  const EXPORT = `${ORIGIN}/events/?ical=1`;
+  const LIST = `${ORIGIN}/events/list/`;
+  const EXPORT_SEED: Seed = { ...PAGE_SEED, kind: "ics", url: EXPORT };
+  const NOINDEX = '<meta name="robots" content="noindex" />';
+  const nothing = html("<p>There are no upcoming events.</p>");
+  const outcome = async (routes: Record<string, FakeResponse>, seed: Seed) => {
+    const { result } = await run({ [`${ORIGIN}/robots.txt`]: { status: 404 }, ...routes }, seed);
+    const source = {
+      candidate_id: "aaaaaaaa-1111-4111-8111-111111111111",
+      region_id: ATL.id,
+      seed: { id: seed.id },
+    };
+    expect(result.batches[0]!.items).toEqual([]);
+    return sourceResults({ sources: [source] }, [{ ...ATL, collector: true }], result.batches)[0]
+      ?.outcome;
+  };
+
+  it("is empty when the calendar can be read, though its export or a past event says noindex", async () => {
+    // Five Atlanta venues that had worked for days were dropped for 30 days by such a night.
+    expect(await outcome({ [EXPORT]: NOINDEX_ICS, [LIST]: nothing }, EXPORT_SEED)).toBe("empty");
+    const calendar = html(
+      '<a href="/events/?ical=1">Subscribe</a><a href="/events/list/">List</a><a href="/event/past/">Past</a>',
+    );
+    const routes = {
+      [`${ORIGIN}/events/`]: calendar,
+      [EXPORT]: NOINDEX_ICS,
+      [LIST]: nothing,
+      [`${ORIGIN}/event/past/`]: html(NOINDEX),
+    };
+    expect(await outcome(routes, PAGE_SEED)).toBe("empty");
+  });
+
+  it("is a failed night when the list view read in the export's place does not answer", async () => {
+    const routes = { [EXPORT]: NOINDEX_ICS, [LIST]: { status: 503 } };
+    expect(await outcome(routes, EXPORT_SEED)).toBe("error");
+  });
+
+  it("is the site's own no when its page, its list view or its feed says noindex", async () => {
+    expect(await outcome({ [`${ORIGIN}/events/`]: html(NOINDEX) }, PAGE_SEED)).toBe("noindex");
+    expect(await outcome({ [EXPORT]: NOINDEX_ICS, [LIST]: html(NOINDEX) }, EXPORT_SEED)).toBe(
+      "noindex",
+    );
+    const feed = `${ORIGIN}/calendar.ics`;
+    expect(await outcome({ [feed]: NOINDEX_ICS }, { ...EXPORT_SEED, url: feed })).toBe("noindex");
   });
 });
 

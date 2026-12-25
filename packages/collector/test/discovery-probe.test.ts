@@ -474,6 +474,43 @@ describe("probe", () => {
     expect(log.filter((l) => l.url.startsWith(HOME)).length).toBeLessThanOrEqual(8);
   });
 
+  it("calls a calendar with nothing coming up empty, and noindex only when all of it says so", async () => {
+    const NOINDEX = '<meta name="robots" content="noindex">';
+    const site = (calendar: string, list: string) => ({
+      ...robots,
+      [HOME]: {
+        body: html(
+          '<a href="/events/">Events</a>',
+          '<link rel="alternate" type="text/calendar" href="https://museum.example.org/events/?ical=1">',
+        ),
+      },
+      "https://museum.example.org/events/": { body: calendar },
+      "https://museum.example.org/events/?ical=1": {
+        headers: { "content-type": "text/calendar", "x-robots-tag": "noindex" },
+        body: fixture("calendar.ics"),
+      },
+      "https://museum.example.org/events/list/": { body: list },
+      // The page of an event that is over.
+      "https://museum.example.org/event/gone/": { body: html("", NOINDEX) },
+    });
+    const look = async (routes: Record<string, FakeResponse>) =>
+      probe(
+        { url: HOME, host: "museum.example.org", origin: "osm", place_kind: "arts_venue" },
+        { fetcher: fetcherWith(routes).fetcher, region: ATL, now: NOW },
+      );
+    const quiet = await look(
+      site(
+        html('<div class="tribe-events"><a href="/event/gone/">Gone</a></div>'),
+        html("<p>There are no upcoming events.</p>"),
+      ),
+    );
+    expect(quiet.outcome).toBe("empty");
+    expect(quiet.notes).toContain("read_empty");
+    const closed = await look(site(html("", NOINDEX), html("", NOINDEX)));
+    expect(closed.outcome).toBe("noindex");
+    expect(closed.notes).toContain("read_noindex");
+  });
+
   it("marks Localist calendars needs_permission without reading their events", async () => {
     const cal = "https://calendar.example.edu/";
     const { fetcher, log } = fetcherWith({

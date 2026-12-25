@@ -210,6 +210,12 @@ export interface SourceBatch {
    * timeout, a budget). The discovery lifecycle reads "a complete read" as no gap (D-042 slice 8).
    */
   gap?: boolean;
+  /**
+   * The source's own page or feed says noindex (for a calendar plugin's export, the list view
+   * read in its place): not ours to read. A side feed or an event page that says so is only
+   * skipped, and never sets this.
+   */
+  noindex?: boolean;
   /** The feed_sources row this batch is for. */
   source: SourceInfo;
 }

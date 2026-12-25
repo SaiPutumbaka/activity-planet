@@ -140,6 +140,8 @@ interface PageRead {
   /** Event URLs the page's own markup gave (their pages need not be fetched). */
   eventUrls: string[];
   verdict: string;
+  /** The page (or the feed it turned out to be) says noindex. */
+  noindex: boolean;
 }
 
 export interface CollectResult {
@@ -186,6 +188,8 @@ interface SourceRun {
   strict?: boolean;
   /** A page of the source declared a news or tourism portal type (EU): the batch is dropped. */
   aggregator?: string;
+  /** The source's own page or feed says noindex (types.ts SourceBatch). */
+  noindex?: boolean;
 }
 
 async function pool<T>(items: T[], n: number, fn: (item: T) => Promise<void>): Promise<void> {
@@ -354,12 +358,12 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
   ): PageRead => {
     const type = detectBodyType(res.body, res.contentType);
     if (isFeedType(type)) {
-      const { verdict } = readFeed(
+      const { verdict, noindex } = readFeed(
         run,
         res,
         run.seed && res.url === run.seed.url ? "" : `f${shortHash(res.url, 8)}:`,
       );
-      return { feeds: [], pages: [], listings: [], eventUrls: [], verdict };
+      return { feeds: [], pages: [], listings: [], eventUrls: [], verdict, noindex };
     }
     const parts: string[] = [];
     // A feed export URL (?ical=1, .ics, iCalendar.aspx?catID=) that answered with a page.
@@ -375,12 +379,14 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
     parts.push(type);
     if (type === "html" && looksLikeChallenge(res.body)) parts.push("bot-challenge");
     const eventUrls: string[] = [];
+    let saysNoindex = false;
     const done = (): PageRead => ({
       feeds: [],
       pages: [],
       listings: [],
       eventUrls,
       verdict: parts.join(" "),
+      noindex: saysNoindex,
     });
     const scan = scanHtml(res.body, res.url);
     if (scan.loginForm) {
@@ -417,6 +423,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
     if (noindex) {
       errors.push({ sourceKey: run.key, url: redactUrl(res.url), reason: "noindex" });
       parts.push("noindex");
+      saysNoindex = true;
     } else {
       const ld = jsonLdEvents(scan.jsonLd, { pageUrl: res.url });
       const micro = schemaEvents(scan.microdata, { pageUrl: res.url });
@@ -451,6 +458,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
       listings: found.listings,
       eventUrls,
       verdict: parts.join(" "),
+      noindex: saysNoindex,
     };
   };
 
@@ -520,6 +528,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
         if (directives.noindex) {
           errors.push({ sourceKey: run.key, url: redactUrl(url), reason: "noindex" });
           diag(run.key, url, res, "noindex (x-robots-tag)");
+          run.noindex = true;
           return;
         }
         let parsed: ReturnType<typeof parseLocalist>;
@@ -555,14 +564,17 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
       diag(run.key, pageUrl, res, read.verdict);
       // A calendar-wide The Events Calendar export that says noindex is not read. The
       // calendar's own HTML list view may still be indexable: read it (lane 3) instead, with
-      // the same per-page noindex, nosnippet and nofollow checks.
+      // the same per-page noindex, nosnippet and nofollow checks. The plugin marks every export
+      // noindex, so that view, not the export, says whether the source is ours to read.
       const views = read.noindex ? tecListViewsFor(pageUrl) : null;
-      if (views) await crawlListings(run, seed, [views], [], new Set());
+      if (views) await crawlListings(run, seed, [views], [], new Set(), true);
+      else if (read.noindex) run.noindex = true;
       return;
     }
 
     const found = readPage(run, res, seed.discover !== false, pageUrl);
     diag(run.key, pageUrl, res, found.verdict);
+    if (found.noindex) run.noindex = true;
     const feeds = found.feeds.filter((u) => !visited.has(u)).slice(0, maxFeeds);
     // The source's own calendar-wide feed first; single-event exports and event pages are a
     // fallback for when it gives nothing.
@@ -610,6 +622,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
    * then the event pages found on the seed page and those views, within the seed's page
    * budget. Event pages whose events the listings' own markup already gave are not fetched
    * (unless the seed sets crawlPages). A host or run budget that runs out ends the seed.
+   * standIn: the views are read in place of the seed's own feed, so their noindex is its own.
    */
   const crawlListings = async (
     run: SourceRun,
@@ -617,6 +630,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
     groups: string[][],
     seedPages: string[],
     covered: Set<string>,
+    standIn = false,
   ) => {
     run.sampled = true;
     const pages: string[] = [...seedPages];
@@ -643,6 +657,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
         views++;
         const read = readPage(run, lr, seed.discover !== false, url);
         diag(run.key, url, lr, read.verdict);
+        if (standIn && read.noindex) run.noindex = true;
         pages.push(...read.pages);
         for (const u of read.eventUrls) covered.add(urlKey(u));
         continue groupLoop;
@@ -918,6 +933,7 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
         complete: run.sampled !== true && !gap,
         ...(run.sampled === true ? { sampled: true } : {}),
         ...(gap ? { gap: true } : {}),
+        ...(run.noindex === true ? { noindex: true } : {}),
         source: run.source,
       };
     });

@@ -265,6 +265,9 @@ const FEED_TYPES = new Set([
 const CALENDAR_HREF =
   /^webcal:|\.ics(?:$|[?#])|[?&](?:ical|ics|outlook-ical)=1\b|\/iCalendar\.aspx\?[^#]*\bcatID=|\/RSSFeed\.aspx\?[^#]*\bmodID=58\b|\/calendar\.ics|\/events?\.ics|\/(?:events|calendar)\/(?:feed|rss|ical)\/?(?:$|[?#])|\.rss(?:$|[?#])|\/rss(?:\/|$|[?#])|[?&]format=(?:rss|ical)\b/i;
 
+/** WordPress's feed of blog comments: never events, and often refused or marked noindex. */
+const COMMENTS_FEED = /\/comments\/feed\/?$/i;
+
 export interface DiscoveredLinks {
   /**
    * Feed URLs, best first: the page's own <link rel="alternate"> feeds, then calendar-wide
@@ -305,7 +308,7 @@ export function discoverLinks(scan: PageScan, sameSite: (url: string) => boolean
   for (const l of scan.links) {
     if (!l.rel.includes("alternate") || !l.type || !FEED_TYPES.has(l.type)) continue;
     const u = fetchableUrl(l.href, scan.baseUrl);
-    if (u) addFeed(u, documented);
+    if (u && !COMMENTS_FEED.test(new URL(u).pathname)) addFeed(u, documented);
   }
   for (const a of scan.anchors) {
     if (a.rel.includes("nofollow")) continue;

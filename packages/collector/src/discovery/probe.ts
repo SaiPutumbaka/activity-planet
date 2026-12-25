@@ -601,7 +601,7 @@ export async function probe(c: ProbeInput, ctx: ProbeContext): Promise<ProbeResu
     );
     for (const f of feeds) {
       if (isCalendarExport(f)) calendarFeeds.push(f);
-      else if (!/\/comments\/feed\/?$/i.test(new URL(f).pathname)) rssFeeds.push(f);
+      else rssFeeds.push(f);
     }
   }
   // The Events Calendar: its exports often say noindex, and its list views can too, while each
@@ -640,7 +640,10 @@ export async function probe(c: ProbeInput, ctx: ProbeContext): Promise<ProbeResu
 
   // Read them, one at a time, until one gives items inside the region.
   let best: { seed: Seed; items: number; inRegion: number; type: string } | null = null;
-  let anyNoindex = false;
+  // The site's own noindex: every calendar page or feed tried says so (an export or an ended
+  // event's page alone does not; see SourceBatch.noindex).
+  let tried = 0;
+  let refused = 0;
   for (const seed of seeds.slice(0, 4)) {
     if (pf.deadline) break;
     const run = await collect({
@@ -683,7 +686,8 @@ export async function probe(c: ProbeInput, ctx: ProbeContext): Promise<ProbeResu
     notes.push(
       `seed ${seed.kind}:${path} items=${batch.items.length} errs=${Object.keys(batch.errors ?? {}).join(",") || "-"}`,
     );
-    if (Object.keys(batch.errors ?? {}).some((k) => k === "noindex")) anyNoindex = true;
+    tried++;
+    if (batch.noindex === true) refused++;
     let inRegion = 0;
     for (const it of batch.items) {
       if (it.lat === null || it.lng === null) inRegion++;
@@ -698,10 +702,11 @@ export async function probe(c: ProbeInput, ctx: ProbeContext): Promise<ProbeResu
     ["tec", "trumba", "civicplus", "libcal", "communico", "gcal"].find((p) => platforms.has(p)) ??
     null;
   if (!best || best.items === 0) {
-    notes.push(anyNoindex ? "read_noindex" : "read_empty");
+    const allNoindex = tried > 0 && refused === tried;
+    notes.push(allNoindex ? "read_noindex" : "read_empty");
     const outcome: ProbeOutcome = pf.deadline
       ? "error"
-      : anyNoindex && !best?.items
+      : allNoindex
         ? "noindex"
         : pf.gaps > 0
           ? "error"

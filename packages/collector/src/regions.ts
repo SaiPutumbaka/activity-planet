@@ -335,7 +335,10 @@ export function sourceResults(
       else if (haversineKm(region.lat, region.lng, it.lat, it.lng) <= region.radiusKm) inRegion++;
     }
     const errs = batch.errors ?? {};
-    const keys = Object.keys(errs);
+    // A noindex among the errors is one address the run skipped, and no failure: calendar plugins
+    // mark every export noindex, blogs their feeds, and some calendars their past days. Only the
+    // source's own page or feed saying so (batch.noindex) is its no.
+    const keys = Object.keys(errs).filter((k) => k !== "noindex");
     const has = (reason: string) => keys.some((k) => k === reason || k.startsWith(`${reason}:`));
     const errors = Object.values(errs).reduce((n, v) => n + v, 0);
     let outcome: SourceResult["outcome"];
@@ -347,7 +350,7 @@ export function sourceResults(
     else if (has("tdm_reserved")) outcome = "robots";
     else if (has("eu_aggregator")) outcome = "blocked";
     else if (has("robots_disallowed")) outcome = "robots";
-    else if (has("noindex")) outcome = "noindex";
+    else if (batch.noindex === true) outcome = "noindex";
     // The page is a sign-in page now: not ours to read.
     else if (has("login_page")) outcome = "blocked";
     else if (keys.length === 0) outcome = "empty";

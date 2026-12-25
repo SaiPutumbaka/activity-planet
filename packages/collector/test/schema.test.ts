@@ -160,6 +160,21 @@ describe("discovery on CivicPlus and RSS index pages", () => {
     expect(pages).toEqual([]);
   });
 
+  it("never follows a blog's comments feed", () => {
+    const scan = scanHtml(
+      [
+        '<link rel="alternate" type="application/rss+xml" href="https://venue.example.org/feed/">',
+        '<link rel="alternate" type="application/rss+xml" href="https://venue.example.org/comments/feed/">',
+        '<link rel="alternate" type="text/calendar" href="https://venue.example.org/events/?ical=1">',
+      ].join(""),
+      "https://venue.example.org/events/",
+    );
+    expect(discoverLinks(scan, () => true).feeds).toEqual([
+      "https://venue.example.org/feed/",
+      "https://venue.example.org/events/?ical=1",
+    ]);
+  });
+
   it("finds nothing to follow when every anchor is rel=nofollow", () => {
     const scan = scanHtml(
       '<a rel="nofollow" href="/events/a">A</a><a rel="nofollow" href="/x.ics">B</a>',

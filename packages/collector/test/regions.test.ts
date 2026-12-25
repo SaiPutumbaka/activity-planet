@@ -311,15 +311,18 @@ describe("collector regions (D-042 slice 6)", () => {
     // One refused or unreadable night does not: it is an error run, and the database pauses the
     // source after three in a row (Dec 9: two city calendars were lost for 30 days to one lost
     // robots.txt request; Dec 24: five sites refused one machine).
-    const one = (errors: Record<string, number>) =>
+    const one = (errors: Record<string, number>, own: Partial<SourceBatch> = {}) =>
       sourceResults(
         { sources: [entry(C1, "disc-a")] },
         [collectorAtl],
-        [batch("disc-a", [], errors)],
+        [{ ...batch("disc-a", [], errors), ...own }],
       )[0]?.outcome;
     expect(one({ robots_disallowed: 1 })).toBe("robots");
     expect(one({ tdm_reserved: 1 })).toBe("robots");
-    expect(one({ noindex: 1 })).toBe("noindex");
+    expect(one({ noindex: 1 }, { noindex: true })).toBe("noindex");
+    // An export, a side feed or an event page that says noindex was only skipped.
+    expect(one({ noindex: 2 })).toBe("empty");
+    expect(one({ noindex: 1, timeout: 1 })).toBe("error");
     expect(one({ login_page: 1 })).toBe("blocked");
     expect(one({ eu_aggregator: 1 })).toBe("blocked");
     expect(one({ "auth_required:403": 1 })).toBe("error");
@@ -329,7 +332,7 @@ describe("collector regions (D-042 slice 6)", () => {
     expect(one({ http_error: 1 })).toBe("error");
     // A clear no wins over a failure in the same run.
     expect(one({ robots_unavailable: 1, robots_disallowed: 1 })).toBe("robots");
-    expect(one({ auth_required: 1, noindex: 1 })).toBe("noindex");
+    expect(one({ auth_required: 1, noindex: 1 }, { noindex: true })).toBe("noindex");
     // A sample of listing views is a whole read for the lifecycle unless a fetch left a gap.
     const sampled = (gap: boolean) =>
       ({
