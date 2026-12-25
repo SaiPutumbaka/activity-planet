@@ -1,0 +1,4 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "ignoreCommand": "VERCEL_ENV=production node ../../scripts/deploy-gate.mjs | grep -q 'ready for this commit'"
+}
