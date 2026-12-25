@@ -36,7 +36,7 @@ import { type Candidate, dedupe, inAnyRegion, windowReason } from "./filter.ts";
 import type { Fetcher, FetchOptions, FetchResult } from "./net/fetcher.ts";
 import { EU_EXCERPT_MAX, EXCERPT_MAX, normalize } from "./normalize.ts";
 import { parseFeed } from "./parse/feed.ts";
-import { discoverLinks, scanHtml, tecListViewsFor } from "./parse/html.ts";
+import { discoverLinks, isPastView, scanHtml, tecListViewsFor } from "./parse/html.ts";
 import { parseIcs } from "./parse/ics.ts";
 import { isPerEventExport } from "./parse/links.ts";
 import { jsonLdEvents, schemaEvents } from "./parse/schema.ts";
@@ -51,6 +51,7 @@ import { mergeDirectives, metaDirectives, parseXRobotsTag, snippetLimit } from "
 import { tdmMetaReserved } from "./policy/tdm.ts";
 import { isGap, type SourceInfo, sourceForApi, sourceForSeed } from "./sources.ts";
 import type { CityFile, ImportItem, RawEvent, Region, Seed, SourceBatch } from "./types.ts";
+import { utcToCivil } from "./util/time.ts";
 import { hostOf, shortHash, siteOf } from "./util/url.ts";
 
 export interface CollectOptions {
@@ -299,6 +300,11 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
   }
 
   const zoneFor = (run: SourceRun) => run.region.timezone ?? "UTC";
+  /** Today where the source is, as YYYY-MM-DD. */
+  const todayFor = (run: SourceRun) => {
+    const c = utcToCivil(now, zoneFor(run));
+    return [c.year, c.month, c.day].map((n) => String(n).padStart(2, "0")).join("-");
+  };
   /** Fetch options for a run's seed requests: the TDM check for strict EU sources. */
   const fo = (run: SourceRun, extra: FetchOptions = {}): FetchOptions =>
     run.strict ? { ...extra, tdm: true } : extra;
@@ -621,7 +627,8 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
    * view and its alternative addresses, tried in order while the previous one is missing),
    * then the event pages found on the seed page and those views, within the seed's page
    * budget. Event pages whose events the listings' own markup already gave are not fetched
-   * (unless the seed sets crawlPages). A host or run budget that runs out ends the seed.
+   * (unless the seed sets crawlPages). Views and pages of days that are over are never asked for.
+   * A host or run budget that runs out ends the seed.
    * standIn: the views are read in place of the seed's own feed, so their noindex is its own.
    */
   const crawlListings = async (
@@ -634,9 +641,11 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
   ) => {
     run.sampled = true;
     const pages: string[] = [...seedPages];
+    const today = todayFor(run);
     let views = 0;
     groupLoop: for (const group of groups) {
       if (views >= maxViews) break;
+      if (group.every((u) => isPastView(u, today))) continue;
       for (const url of group) {
         if (visited.has(url)) break;
         visited.add(url);
@@ -665,7 +674,8 @@ export async function collect(opts: CollectOptions): Promise<CollectResult> {
     }
     const crawlAll = seed.crawlPages === true;
     const todo = [...new Set(pages)]
-      .filter((u) => !visited.has(u) && (crawlAll || !covered.has(urlKey(u))))
+      .filter((u) => !visited.has(u) && !isPastView(u, today))
+      .filter((u) => crawlAll || !covered.has(urlKey(u)))
       // Single-event pages (/event/<slug>/) before category and other listing pages.
       .sort((a, b) => Number(isSingleEventPath(b)) - Number(isSingleEventPath(a)))
       .slice(0, seed.maxPages ?? maxPages);

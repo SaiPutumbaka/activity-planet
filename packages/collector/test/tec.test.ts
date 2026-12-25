@@ -8,7 +8,13 @@ import { describe, expect, it } from "vitest";
 import { collect } from "../src/collect.ts";
 import { loadCities } from "../src/config.ts";
 import { PoliteFetcher, type Transport } from "../src/net/fetcher.ts";
-import { discoverLinks, isListingView, scanHtml, tecListViewsFor } from "../src/parse/html.ts";
+import {
+  discoverLinks,
+  isListingView,
+  isPastView,
+  scanHtml,
+  tecListViewsFor,
+} from "../src/parse/html.ts";
 import { Denylist } from "../src/policy/denylist.ts";
 import { sourceResults } from "../src/regions.ts";
 import type { CityFile, Seed } from "../src/types.ts";
@@ -142,6 +148,55 @@ describe("The Events Calendar views", () => {
     const page = `<a class="tribe-events-calendar-list__event-title-link tribe-common-anchor-thin" href="/offstage/teen-acting-lab/">Teen Acting Lab</a><a href="/offstage/about/">About</a>`;
     const found = discoverLinks(scanHtml(page, `${ORIGIN}/offstage/`), () => true);
     expect(found.pages).toEqual([`${ORIGIN}/offstage/teen-acting-lab/`]);
+  });
+});
+
+describe("days that are over", () => {
+  it("tells them from today, later days and undated pages", () => {
+    const past = (path: string) => isPastView(`${ORIGIN}${path}`, "2026-11-04");
+    for (const path of [
+      "/events/list/?eventDisplay=past",
+      "/events/2026-11-03/",
+      "/event/market/2026-10-31/",
+      "/events/month/2026-10/",
+    ])
+      expect(past(path), path).toBe(true);
+    for (const path of [
+      "/events/list/",
+      "/events/list/?eventDisplay=list",
+      "/events/2026-11-04/",
+      "/events/2026-12-01",
+      "/event/market/2027-01-02/",
+      "/events/month/2026-11/",
+      "/event/class-of-1999-09/reunion/",
+    ])
+      expect(past(path), path).toBe(false);
+  });
+
+  it("are never asked for, so the page budget goes to what is coming", async () => {
+    // A comedy club's list of past shows timed out every night, and 45 upcoming ones were lost.
+    const link = (path: string) => `<a href="${path}">x</a>`;
+    const { paths } = await run(
+      {
+        [`${ORIGIN}/robots.txt`]: { status: 404 },
+        [`${ORIGIN}/events/`]: html(
+          [
+            "/events/list/?eventDisplay=past",
+            "/events/month/2026-10/",
+            "/events/list/",
+            "/events/2026-11-02/",
+            "/events/2026-11-03/",
+            "/events/2026-11-06/",
+          ]
+            .map(link)
+            .join(""),
+        ),
+        [`${ORIGIN}/events/list/`]: html("<p>Nothing here.</p>"),
+        [`${ORIGIN}/events/2026-11-06/`]: html("<p>Nothing here.</p>"),
+      },
+      PAGE_SEED,
+    );
+    expect(paths).toEqual(["/robots.txt", "/events/", "/events/list/", "/events/2026-11-06/"]);
   });
 });
 

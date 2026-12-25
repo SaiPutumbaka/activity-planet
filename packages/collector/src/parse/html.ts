@@ -387,6 +387,24 @@ export function isListingView(url: string): boolean {
 }
 
 /**
+ * A calendar address that can only hold events that are over: The Events Calendar's list of past
+ * events (?eventDisplay=past), or the page of one day or month before today ("YYYY-MM-DD"), such
+ * as /events/2026-12-01/, /event/<slug>/2026-12-01/ or /events/month/2026-11/.
+ */
+export function isPastView(url: string, today: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  const display = u.searchParams.get("eventDisplay") ?? u.searchParams.get("tribe_event_display");
+  if (display && /^past$/i.test(display)) return true;
+  const date = /\/(\d{4}-\d{2}(?:-\d{2})?)\/?$/.exec(u.pathname)?.[1];
+  return date !== undefined && date < today.slice(0, date.length);
+}
+
+/**
  * The listing views of The Events Calendar to try when a calendar-wide ?ical=1 export may not
  * be read (noindex): the export URL without its export parameter, as the list view
  * (/<slug>/list/) and then as ?eventDisplay=list. Null for anything that is not such an export.
