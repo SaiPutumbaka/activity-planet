@@ -7,7 +7,9 @@
 // which is faster and used to put the new version live first. So a production build is skipped while
 // the database it will talk to is older than the newest migration in the commit. Once the database
 // is ready, migrate.yml calls the deploy hooks and those builds pass. When a migration fails, no
-// hook is called and the version that is live stays live.
+// hook is called and the version that is live stays live. On GitHub a skipped build shows as
+// "Canceled by Ignored Build Step", with a green mark: the release is live only once a later
+// "Deployment has completed" follows it.
 //
 // Only a database known to be older skips a build. When its version cannot be read the build goes
 // on, as does every error in here (Node ends with 1): a fix for an outage must be able to go live.

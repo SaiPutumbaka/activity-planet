@@ -145,3 +145,12 @@ A job that GitHub accepts three times without one good recorded run is then star
 **What this cannot see.** An outage of the database itself (Supabase down, or the project paused): the check runs inside it. GitHub's `keepalive.yml` still asks from outside, hours late; UptimeRobot (FOUNDER-TODO) is the free on-time cover for that one case.
 
 **Do not expose the `net` schema** (Supabase, Project Settings, Data API, exposed schemas). pg_net's tables are readable by every database role and hold each waiting request with its headers, the tokens included, until it is sent; they are out of reach only because the schema is not served by the API.
+
+## 11. When a release does not go live
+
+A push to `main` with a migration is built twice. Vercel skips the first build on purpose while the database is behind the commit (`scripts/deploy-gate.mjs`; on GitHub it reads "Canceled by Ignored Build Step", with a green mark), and the last step of the "Migrate" run starts the second. The release is live when both projects say "Deployment has completed", normally two to three minutes after the push. A push without a migration goes live from the build at the push.
+
+- **"Migrate" failed before "Deploy web and app".** The version from before the push is still live and works with the database as it is; nothing has to be undone on Vercel. Read the failed step, push a fix to `main`, and that run deploys both projects.
+- **"Deploy web and app" failed.** Its error says which: a missing secret (`VERCEL_DEPLOY_HOOK_WEB` or `VERCEL_DEPLOY_HOOK_APP`, in the `production` environment), a hook that did not answer, or a database still behind the commit. Fix it and run "Migrate" by hand from `main` with nothing ticked: it applies only what is missing and starts both builds.
+- **An urgent fix while a migration is stuck.** Every later push is held back as well, because the commit still contains the migration. Revert that migration's commit on `main` together with the code that needs it, then push the fix: it goes live from the build at that push. ("Migrate" then ends red at staging, which already has the migration; staging's history has to be repaired before the corrected one goes in.) Vercel can also build a skipped deployment by hand (Deployments, Redeploy, "Use project's Ignore Build Step" unticked), but that puts the code live without its database change.
+- **Supabase does not answer.** Then nothing is held back: a build goes on when the version cannot be read.

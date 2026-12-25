@@ -2,7 +2,9 @@ name: Migrate database then deploy
 
 # Code must never reach production ahead of its migration (the July 2026 outage class).
 # On push to main: apply supabase/migrations to staging, then to production, deploy the
-# delete-account function to production, then trigger the Vercel deploy hooks. Turned on by
+# delete-account function to production, then trigger the Vercel deploy hooks. Vercel also starts
+# a build at the push itself; scripts/deploy-gate.mjs skips that one while the database is behind
+# the commit, so a migration that fails here leaves the old version live. Turned on by
 # setting the repository variable MIGRATIONS_ENABLED to "true" (kept unset until the production
 # cutover in docs/ops/production-cutover.md).
 #
@@ -149,6 +151,12 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The gate knows a migration by the schema_version it writes, so one that does not raise it
+      # stops here, before staging.
+      - name: Check the deploy gate, and that every migration raises schema_version
+        run: node --test scripts/deploy-gate.test.mjs
+
       - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
         with:
           version: 2.122.0
@@ -674,16 +682,36 @@ jobs:
         run: |
           supabase functions deploy geo-search --project-ref "$PROD_PROJECT_REF" --use-api
 
+      # After a migration these two hooks are all that puts the new version live (Vercel skipped the
+      # build of the push itself, see the top), so a hook that is missing or fails ends the run red.
       - name: Deploy web and app
         if: inputs.dry_run != true && inputs.staging_only != true && github.ref == 'refs/heads/main'
         env:
           HOOK_WEB: ${{ secrets.VERCEL_DEPLOY_HOOK_WEB }}
           HOOK_APP: ${{ secrets.VERCEL_DEPLOY_HOOK_APP }}
+          VERCEL_ENV: production
+          VITE_SUPABASE_URL: ${{ vars.SUPABASE_PROD_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.SUPABASE_PROD_PUBLISHABLE_KEY }}
         run: |
-          # Secrets cannot be tested in an `if:` expression, so the check lives in the shell.
-          if [ -z "$HOOK_WEB" ]; then echo "No deploy hooks configured; skipping."; exit 0; fi
-          curl -fsS -X POST "$HOOK_WEB" >/dev/null
-          if [ -n "$HOOK_APP" ]; then curl -fsS -X POST "$HOOK_APP" >/dev/null; fi
+          # What Vercel will ask before these two builds as well; 0 means it would skip them.
+          if node scripts/deploy-gate.mjs; then
+            echo "::error::The migrations ran, but the database is still behind this commit: the new version was not deployed."
+            exit 1
+          fi
+          failed=0
+          for site in WEB APP; do
+            hook="HOOK_$site"
+            if [ -z "${!hook}" ]; then
+              echo "::error::The secret VERCEL_DEPLOY_HOOK_$site is missing: that project was not deployed."
+              failed=1
+            elif curl -fsS --retry 4 --retry-all-errors --max-time 60 -o /dev/null -X POST "${!hook}"; then
+              echo "$site: build started."
+            else
+              echo "::error::The deploy hook of $site did not answer: that project was not deployed."
+              failed=1
+            fi
+          done
+          exit "$failed"
 
       # Launch audit M6: the deploy steps above are continue-on-error so one failure does not stop
       # the rest; this step turns any of them red at the end, so a failed deploy is never a green run.

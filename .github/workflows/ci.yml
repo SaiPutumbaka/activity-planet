@@ -36,6 +36,8 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test
+      # What keeps a release off the live site until its migration is in (Vercel's ignoreCommand).
+      - run: node --test scripts/deploy-gate.test.mjs
       - run: pnpm build
 
   # Deno unit tests for the import-feed adapters (fixture payloads; no network) and the collector
