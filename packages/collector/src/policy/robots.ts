@@ -116,8 +116,9 @@ export const DISALLOW_ALL: Robots = {
   unavailable: true,
 };
 
-/** The rules to use for a robots.txt response status. */
+/** The rules to use for a robots.txt response status. A 202 is a bot check: rules unknown. */
 export function robotsForStatus(status: number, body: string): Robots {
+  if (status === 202) return DISALLOW_ALL;
   if (status >= 200 && status < 300) return parseRobots(body);
   if (status >= 400 && status < 500) return ALLOW_ALL;
   return DISALLOW_ALL;

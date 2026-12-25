@@ -98,7 +98,11 @@ const CITY: CityFile = {
   ],
 };
 
-async function run(env: Record<string, string> = {}, routes: Record<string, FakeResponse> = SITE) {
+async function run(
+  env: Record<string, string> = {},
+  routes: Record<string, FakeResponse> = SITE,
+  city: CityFile = CITY,
+) {
   const c = fakeClock();
   const { transport, log } = fakeTransport(routes, c.clock);
   const fetcher = new PoliteFetcher({
@@ -109,7 +113,7 @@ async function run(env: Record<string, string> = {}, routes: Record<string, Fake
   });
   const result = await collect({
     regions: [ATL],
-    cities: [CITY],
+    cities: [city],
     fetcher,
     env,
     now: NOW,
@@ -319,6 +323,39 @@ describe("collect (fixtures, no network)", () => {
     // robots.txt Disallow and a denylisted seed are answers, not gaps.
     expect(byKey["test-blocked"]!.complete).toBe(true);
     expect(byKey["test-meetup"]!.complete).toBe(true);
+  });
+
+  it("treats the web host's bot check (202, noindex) as a failed night, not as an empty calendar", async () => {
+    const url = "https://venue.example.org/cal.ics";
+    const { result } = await run(
+      {},
+      {
+        [url]: {
+          status: 202,
+          body: "<html></html>",
+          headers: { "content-type": "text/html", "x-robots-tag": "noindex" },
+        },
+      },
+      {
+        region: ATL,
+        seeds: [
+          {
+            id: "test-venue",
+            kind: "ics",
+            url,
+            name: "Venue",
+            attribution: "Listed from the venue calendar (venue.example.org).",
+          },
+        ],
+      },
+    );
+    // A complete read with nothing in it would count toward the two missed runs that cancel events.
+    expect(result.batches[0]).toMatchObject({
+      items: [],
+      errors: { http_error: 1 },
+      complete: false,
+      gap: true,
+    });
   });
 
   it("posts a large batch in chunks: partial ones first, the last complete with the earlier ids as seen", async () => {

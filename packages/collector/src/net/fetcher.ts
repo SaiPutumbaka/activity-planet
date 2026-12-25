@@ -311,7 +311,7 @@ export class PoliteFetcher {
             accept: "text/plain",
             onRequest,
           });
-          // A status (4xx: no rules; 5xx: disallow) or a network failure (disallow).
+          // A status (4xx: no rules; 5xx, 202: disallow) or a network failure (disallow).
           if (!res.ok)
             return res.status !== undefined ? robotsForStatus(res.status, "") : DISALLOW_ALL;
           if (res.redirect === null) return robotsForStatus(200, res.result.body);
@@ -517,7 +517,10 @@ export class PoliteFetcher {
       await response.body?.cancel().catch(() => undefined);
       return { ok: false, url, reason: "auth_required", status };
     }
-    if (status < 200 || status >= 300) {
+    // A 202 is never the page: it is the web host's bot check (SiteGround, AWS WAF), sent with
+    // noindex for that check alone. Nothing was read, so it is a failed request, not the site's
+    // own no: another night, from another machine, the site usually answers.
+    if (status < 200 || status >= 300 || status === 202) {
       await response.body?.cancel().catch(() => undefined);
       return { ok: false, url, reason: "http_error", status };
     }

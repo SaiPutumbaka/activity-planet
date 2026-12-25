@@ -546,6 +546,8 @@ describe("probe", () => {
         "robots",
       ],
       [{ ...robots, [HOME]: { status: 403 } }, "blocked"],
+      // The web host's bot check in place of the page: tried again, not the site's own noindex.
+      [{ ...robots, [HOME]: { status: 202, headers: { "x-robots-tag": "noindex" } } }, "error"],
       [
         { ...robots, [HOME]: { body: html("", '<meta name="robots" content="noindex">') } },
         "noindex",

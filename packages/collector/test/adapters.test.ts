@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { collect } from "../src/collect.ts";
-import { formatDiagnostic } from "../src/diagnose.ts";
+import { formatDiagnostic, redactForLog } from "../src/diagnose.ts";
 import { PoliteFetcher } from "../src/net/fetcher.ts";
 import { Denylist } from "../src/policy/denylist.ts";
 import {
@@ -43,6 +43,25 @@ describe("API keys", () => {
     expect(redactUrl("https://api.seatgeek.com/2/events?client_id=SECRET")).toContain(
       "client_id=REDACTED",
     );
+  });
+  it("hides the point each API is asked about: a region can be one member's home area", () => {
+    const region = { ...ATL, lat: 40.7, lng: -74, radiusKm: 25 };
+    for (const [adapter, params] of [
+      [ticketmaster, ["geoPoint"]],
+      [seatgeek, ["lat", "lon"]],
+    ] as const) {
+      const url = adapter.firstUrl(region, window, "k");
+      const sent = new URL(url).searchParams;
+      for (const print of [redactUrl, redactForLog]) {
+        const shown = print(url);
+        for (const p of params) {
+          expect(sent.get(p)).toBeTruthy();
+          expect(shown).toContain(`${p}=REDACTED`);
+        }
+        expect(shown).not.toMatch(/40\.7|-74/);
+        expect(shown).not.toContain(geohash(region.lat, region.lng, 7).slice(0, 4));
+      }
+    }
   });
 });
 

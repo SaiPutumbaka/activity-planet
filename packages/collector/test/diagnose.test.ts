@@ -72,7 +72,7 @@ describe("formatDiagnostic", () => {
     expect(line).toContain("apikey=REDACTED");
     expect(line).toContain("client_id=REDACTED");
     expect(line).toContain("access_token=REDACTED");
-    expect(line).toContain("geoPoint=dn5bp");
+    expect(line).toContain("geoPoint=REDACTED");
     // Feed switches stay visible.
     expect(redactForLog("https://parkpride.org/events/?ical=1")).toBe(
       "https://parkpride.org/events/?ical=1",

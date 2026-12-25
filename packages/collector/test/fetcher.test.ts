@@ -147,6 +147,30 @@ describe("PoliteFetcher", () => {
     });
   });
 
+  it("reads a 202 as the host's bot check: a failed request, and unknown robots.txt rules", async () => {
+    const check: FakeResponse = {
+      status: 202,
+      body: '<html><head><meta http-equiv="refresh" content="0;/.well-known/sgcaptcha/?r=%2F"></meta></head></html>',
+      headers: { "content-type": "text/html", "x-robots-tag": "noindex" },
+    };
+    const { fetcher, log } = setup({
+      "https://a.example.org/robots.txt": OK_ROBOTS,
+      "https://a.example.org/events": check,
+      "https://b.example.org/robots.txt": check,
+      "https://b.example.org/events": { body: "<html></html>" },
+    });
+    expect(await fetcher.get("https://a.example.org/events")).toMatchObject({
+      ok: false,
+      reason: "http_error",
+      status: 202,
+    });
+    expect(await fetcher.get("https://b.example.org/events")).toMatchObject({
+      ok: false,
+      reason: "robots_unavailable",
+    });
+    expect(log.map((l) => l.url)).not.toContain("https://b.example.org/events");
+  });
+
   it("sends conditional GET headers and serves 304 from the cache", async () => {
     const cache = new MemoryHttpCache();
     let calls = 0;

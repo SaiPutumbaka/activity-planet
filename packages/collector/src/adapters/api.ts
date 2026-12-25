@@ -242,7 +242,10 @@ export function enabledAdapters(
     .filter((a) => a.key !== "");
 }
 
-/** A URL safe to print: API keys and client ids replaced. */
+/**
+ * A URL safe to print: API keys and client ids replaced, and so is the point an API is asked
+ * about. A collector region can come from one member's home area, and the job logs are public.
+ */
 export function redactUrl(url: string): string {
   try {
     const u = new URL(url);
@@ -254,6 +257,9 @@ export function redactUrl(url: string): string {
       "key",
       "token",
       "$$app_token",
+      "geoPoint",
+      "lat",
+      "lon",
     ]) {
       if (u.searchParams.has(k)) u.searchParams.set(k, "REDACTED");
     }

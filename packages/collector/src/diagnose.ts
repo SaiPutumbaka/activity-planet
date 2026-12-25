@@ -79,10 +79,11 @@ export function isOrganizerSourceKey(sourceKey: string): boolean {
 }
 
 /**
- * The URL as it may appear in a public log: the API-key redaction, plus every query value
- * whose key looks like a secret, with no user info and no fragment, capped in length. With
- * hidePath (a member-submitted URL, such as an organizer-connected feed) or for a hosted
- * calendar service, only the scheme and host are kept: those paths can hold an email address.
+ * The URL as it may appear in a public log: redactUrl (API keys, an API query's point), plus
+ * every query value whose key looks like a secret, with no user info and no fragment, capped in
+ * length. With hidePath (a member-submitted URL, such as an organizer-connected feed) or for a
+ * hosted calendar service, only the scheme and host are kept: those paths can hold an email
+ * address.
  */
 export function redactForLog(url: string, opts: { hidePath?: boolean } = {}): string {
   let u: URL;
