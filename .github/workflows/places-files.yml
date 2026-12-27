@@ -262,6 +262,12 @@ jobs:
           cd ..
           python3 -I repo/scripts/places/build_place_files.py publish --site pages --build-dir site --keep-days 7
           cp site/headers.json pages/headers.json
+          # This branch holds map data only, so Vercel must not try to deploy it: without these its
+          # two projects find no root directory here and email a failure on every publish.
+          for d in apps/app apps/web; do
+            mkdir -p "pages/$d"
+            printf '%s\n' '{"git":{"deploymentEnabled":{"gh-pages":false}}}' > "pages/$d/vercel.json"
+          done
           du -sb pages
           cd pages
           git checkout -q --orphan gh-pages-next

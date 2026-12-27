@@ -357,6 +357,29 @@ describe("candidates", () => {
   });
 });
 
+describe("site names", () => {
+  const nameOf = (kind: string, name: string, url: string) =>
+    osmCandidates([row("n1", kind, name, url)], ATL, { denylist }).candidates[0]?.name;
+
+  it("a marker does not name the site of whoever put it up", () => {
+    expect(
+      nameOf("historic", "Leo Frank Lynching", "https://www.georgiahistory.com/"),
+    ).toBeUndefined();
+    expect(
+      nameOf("historic", "Crypt of Civilization time capsule", "https://oglethorpe.edu/"),
+    ).toBeUndefined();
+  });
+
+  it("a historic place names its own site, and other kinds are untouched", () => {
+    expect(nameOf("historic", "Oakland Cemetery", "https://oaklandcemetery.com/")).toBe(
+      "Oakland Cemetery",
+    );
+    expect(nameOf("arts_venue", "Atlanta Symphony Orchestra", "https://www.aso.org/")).toBe(
+      "Atlanta Symphony Orchestra",
+    );
+  });
+});
+
 describe("platform marks", () => {
   it("recognises calendar platforms from markup and links only", () => {
     expect(platformsIn('<div class="tribe-events-calendar-list">')).toEqual(["tec"]);

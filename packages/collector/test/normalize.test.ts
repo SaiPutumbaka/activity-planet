@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { type Candidate, dedupe, inAnyRegion, windowReason } from "../src/filter.ts";
-import { normalize, type NormalizeContext } from "../src/normalize.ts";
+import { closureNotice, normalize, type NormalizeContext } from "../src/normalize.ts";
 import type { ImportItem, RawEvent } from "../src/types.ts";
 import { ATL, NOW, WINDOW_END } from "./helpers.ts";
 
@@ -233,5 +233,43 @@ describe("radius, window and dedupe", () => {
       { sourceKey: "s1", item: withPoint, order: 0 },
     ]);
     expect(kept.map((k) => k.item.external_id)).toEqual(["b"]);
+  });
+});
+
+describe("closure notices", () => {
+  it.each([
+    "Club Closed",
+    "Nature Center Closed",
+    "Holiday Closure: Christmas",
+    "ACD: NO DANCE",
+    "ACD: NO DANCE: Happy Holidays!",
+    "Closed in Observance of Christmas Day",
+    "City Buildings Closed in Observance of New Year\u2019s Day",
+    "Offices in Atlanta/Savannah and Research Center Closed: December 25",
+    "Christmas Day-City Hall & Marietta Power & Water Offices Closed - ALL DAY",
+    "Martin Luther King, Jr. Holiday (School Closed)",
+    "GHS Research Center Closed to the Public: December 24",
+    "Avondale is Closing Early",
+    "Board of Zoning Appeals Meeting (CANCELLED)",
+    "Presidents\u2019 Day Holiday \u2013 College Closed",
+  ])("%s is a notice, sent as cancelled", (title) => {
+    expect(closureNotice(title)).toBe(true);
+    expect(ok(normalize(raw({ title }), ctx)).cancelled).toBe(true);
+  });
+
+  it.each([
+    "Behind Closed Doors",
+    "Closed Captioned Screening: Elf",
+    "Closing Reception: \u201cOne Size Fits Most\u201d",
+    "No Class Reunion Comedy Show",
+    "No Dance Experience Needed: Salsa Night",
+    "Beginner Swing, No Partner Needed",
+    "Disclosure",
+  ])("%s is an event", (title) => {
+    expect(ok(normalize(raw({ title }), ctx)).cancelled).toBe(false);
+  });
+
+  it("never reads a ticket seller's title as a notice", () => {
+    expect(ok(normalize(raw({ title: "Closed", lane: "api" }), ctx)).cancelled).toBe(false);
   });
 });

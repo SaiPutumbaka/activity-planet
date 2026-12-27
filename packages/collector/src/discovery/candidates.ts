@@ -158,6 +158,37 @@ export function siteKind(host: string, kind: string | undefined): string | undef
 }
 
 /**
+ * Whether a place may name the site it links to. A historical marker or memorial links the site of
+ * whoever put it up (a marker about the Leo Frank lynching links georgiahistory.com), so its name
+ * would credit that organisation's whole calendar to the marker's subject. A "historic" place names
+ * a site only when the host carries a word of the name (Oakland Cemetery, oaklandcemetery.com);
+ * otherwise the site goes by its host.
+ */
+export function namesSite(kind: string, name: string, host: string): boolean {
+  if (kind !== "historic") return true;
+  const h = normalHost(host).replace(/[^a-z0-9]/g, "");
+  const words = name
+    .normalize("NFKD")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/);
+  return words.some((w) => w.length >= 5 && !GENERIC_NAME_WORDS.has(w) && h.includes(w));
+}
+
+const GENERIC_NAME_WORDS = new Set([
+  "history",
+  "historic",
+  "historical",
+  "georgia",
+  "atlanta",
+  "house",
+  "museum",
+  "memorial",
+  "monument",
+  "marker",
+  "county",
+]);
+
+/**
  * Candidates from OSM tile rows inside the region: event-likely kinds with a website, one per
  * host. Denylisted hosts (Facebook pages and the like) are dropped and counted.
  */
@@ -214,10 +245,11 @@ export function osmCandidates(
     a.kinds.add(kind);
     if (!c.place_kind || better(c, kind)) {
       c.place_kind = kind;
-      if (name && name.length >= 2) c.name = name.slice(0, 80);
+      if (name && name.length >= 2 && namesSite(kind, name, s.host)) c.name = name.slice(0, 80);
       c.lat = lat;
       c.lng = lng;
-    } else if (!c.name && name && name.length >= 2) c.name = name.slice(0, 80);
+    } else if (!c.name && name && name.length >= 2 && namesSite(kind, name, s.host))
+      c.name = name.slice(0, 80);
     if (wd && !c.wikidata_id) {
       c.wikidata_id = wd;
       wikidataIds.set(wd, s.host);
